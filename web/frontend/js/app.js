@@ -34,11 +34,12 @@ const state = {
     isCustomPackage: false,
     suggestedRepos: [],
     repos: new Set(),
+    repoChannels: {},
     aliases: [],
   },
 
   wizardPatches: {
-    repoPatches: {}, // owner -> { repoUrl, owner, patches: [] }
+    repoPatches: {}, // owner -> { repoUrl, owner, channel, patches: [] }
     selectedRepoOwner: 'all',
     patchFilter: 'all',
     scopeFilter: 'all',
@@ -50,9 +51,10 @@ const state = {
     appName: '',
     iconUrl: '',
     repos: new Set(),
+    repoChannels: {},
     aliases: [],
     activeTab: 'repos',
-    repoPatches: {}, // owner -> { repoUrl, owner, patches: [] }
+    repoPatches: {}, // owner -> { repoUrl, owner, channel, patches: [] }
     selectedRepoOwner: 'all',
     patchFilter: 'all',
     scopeFilter: 'all',
@@ -1411,19 +1413,20 @@ function renderConfiguredApps() {
       : `<span class="material-symbols-rounded" style="font-size: 26px;">android</span>`;
 
     // 1. Clean Front Summary Chips for Repositories (Clickable links to repositories)
+    const repoChannels = app.repo_channels || {};
+    const renderRepoChip = (r) => {
+      const rUrl = formatRepoUrl(r);
+      const isPre = repoChannels[r] === 'pre-release';
+      const preTag = isPre ? `<span style="font-size: 0.65rem; font-weight: 700; opacity: 0.85; margin-left: 2px;">(pre)</span>` : '';
+      return `<a href="${escapeHtml(rUrl)}" target="_blank" rel="noopener noreferrer" class="meta-chip repo clickable" title="Open repository: ${escapeHtml(rUrl)}${isPre ? ' (pre-release)' : ''}" onclick="event.stopPropagation()"><span class="material-symbols-rounded" style="font-size: 13px;">source</span> ${escapeHtml(cleanRepoSlug(r))}${preTag}</a>`;
+    };
     let repoSummaryChip = '';
     if (repos.length === 0) {
       repoSummaryChip = `<span class="meta-chip" title="Uses no configured patch repositories"><span class="material-symbols-rounded" style="font-size: 13px;">public_off</span> No Repos</span>`;
     } else if (repos.length <= 2) {
-      repoSummaryChip = repos.map(r => {
-        const rUrl = formatRepoUrl(r);
-        return `<a href="${escapeHtml(rUrl)}" target="_blank" rel="noopener noreferrer" class="meta-chip repo clickable" title="Open repository: ${escapeHtml(rUrl)}" onclick="event.stopPropagation()"><span class="material-symbols-rounded" style="font-size: 13px;">source</span> ${escapeHtml(cleanRepoSlug(r))}</a>`;
-      }).join('');
+      repoSummaryChip = repos.map(renderRepoChip).join('');
     } else {
-      const firstTwo = repos.slice(0, 2).map(r => {
-        const rUrl = formatRepoUrl(r);
-        return `<a href="${escapeHtml(rUrl)}" target="_blank" rel="noopener noreferrer" class="meta-chip repo clickable" title="Open repository: ${escapeHtml(rUrl)}" onclick="event.stopPropagation()"><span class="material-symbols-rounded" style="font-size: 13px;">source</span> ${escapeHtml(cleanRepoSlug(r))}</a>`;
-      }).join('');
+      const firstTwo = repos.slice(0, 2).map(renderRepoChip).join('');
       repoSummaryChip = `${firstTwo}<span class="meta-chip clickable" style="cursor: pointer;" title="View all ${repos.length} repositories in details drawer" onclick="event.stopPropagation(); togglePatchDrawer('${pkg}')">+${repos.length - 2} more</span>`;
     }
 
@@ -2944,6 +2947,7 @@ function openAddPackageWizard() {
     isCustomPackage: false,
     suggestedRepos: [],
     repos: new Set(),
+    repoChannels: {},
     aliases: [],
     lastLoadedPackage: '',
   };
@@ -3060,14 +3064,20 @@ async function wizardNextStep() {
     updateWizardStepView(2);
 
   } else if (step === 2) {
-    // Step 2 -> Step 3: Explicitly sync state.wizard.repos from the checked checkboxes in the DOM
-    const checkedInputs = Array.from(document.querySelectorAll('#wiz-suggested-repos-list input[type="checkbox"]:checked'));
+    // Step 2 -> Step 3: Explicitly sync state.wizard.repos and repoChannels from the DOM
+    const checkedInputs = Array.from(document.querySelectorAll('#wiz-suggested-repos-list .repo-select-checkbox:checked'));
     const checkedUrls = checkedInputs.map(input => input.value).filter(Boolean);
     if (checkedUrls.length === 0) {
       showToast('Please select at least one repository.', 'warning');
       return;
     }
     state.wizard.repos = new Set(checkedUrls);
+    state.wizard.repoChannels = state.wizard.repoChannels || {};
+    document.querySelectorAll('#wiz-suggested-repos-list .repo-prerelease-checkbox').forEach(cb => {
+      if (cb.value) {
+        state.wizard.repoChannels[cb.value] = cb.checked ? 'pre-release' : 'latest';
+      }
+    });
 
     const btnNext = document.getElementById('btn-wiz-next');
     const originalNextHtml = btnNext ? btnNext.innerHTML : '';
@@ -3542,7 +3552,7 @@ async function loadSuggestedReposForPackage(pkg) {
       const el = createRepoCheckboxElement(repo.repo_url, cleanRepoSlug(repo.repo_url), badgeText, isChecked, () => {
         updateWizMasterCheckboxes();
       });
-      suggestedInputs.push(el.querySelector('input'));
+      suggestedInputs.push(el.querySelector('.repo-select-checkbox'));
       suggestedWrap.appendChild(el);
     });
   }
@@ -3576,7 +3586,7 @@ async function loadSuggestedReposForPackage(pkg) {
     const item = createRepoCheckboxElement(gUrl, cleanRepoSlug(gUrl), 'Repository', isChecked, () => {
       updateWizMasterCheckboxes();
     });
-    globalInputs.push(item.querySelector('input'));
+    globalInputs.push(item.querySelector('.repo-select-checkbox'));
     globalWrap.appendChild(item);
   });
   globalSection.appendChild(globalWrap);
@@ -3651,31 +3661,48 @@ function addSuggestedRepoItem(repo, isChecked = true) {
   if (isChecked) state.wizard.repos.add(repo.repo_url);
 }
 
-function createRepoCheckboxElement(url, label, badgeText, isChecked = false, onToggleChange = null) {
-  const div = document.createElement('label');
-  div.style.cssText = 'display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer; gap: 8px;';
+function buildRepoRowElement(targetState, url, label, badgeText, isChecked = false, onToggleChange = null) {
+  const isPre = (targetState.repoChannels || {})[url] === 'pre-release';
+  const div = document.createElement('div');
+  div.className = 'repo-select-row';
+  div.style.cssText = 'display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); gap: 10px;';
 
   div.innerHTML = `
-    <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
-      <input type="checkbox" value="${url}" ${isChecked ? 'checked' : ''} style="flex-shrink: 0;">
+    <label style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; cursor: pointer;">
+      <input type="checkbox" class="repo-select-checkbox" value="${escapeHtml(url)}" ${isChecked ? 'checked' : ''} style="flex-shrink: 0;">
       <span class="repo-row-label" style="font-weight: 600; font-size: 0.875rem;">${escapeHtml(label)}</span>
       <a href="${escapeHtml(formatRepoUrl(url))}" target="_blank" rel="noopener noreferrer" class="repo-row-link" title="Open repository in new tab" onclick="event.stopPropagation()" style="flex-shrink: 0; display: inline-flex; align-items: center;">
         <span class="material-symbols-rounded" style="font-size: 14px;">open_in_new</span>
       </a>
+    </label>
+    <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+      <label title="Use pre-release patches from this repository" onclick="event.stopPropagation()" style="display: inline-flex; align-items: center; gap: 4px; font-size: 0.75rem; color: var(--text-dim); cursor: pointer; user-select: none;">
+        <input type="checkbox" class="repo-prerelease-checkbox" value="${escapeHtml(url)}" ${isPre ? 'checked' : ''}>
+        <span>Pre-release</span>
+      </label>
+      <span class="badge badge-info" style="flex-shrink: 0;">${badgeText}</span>
     </div>
-    <span class="badge badge-info" style="flex-shrink: 0;">${badgeText}</span>
   `;
 
-  div.querySelector('input').addEventListener('change', (e) => {
+  div.querySelector('.repo-select-checkbox').addEventListener('change', (e) => {
     if (e.target.checked) {
-      state.wizard.repos.add(url);
+      targetState.repos.add(url);
     } else {
-      state.wizard.repos.delete(url);
+      targetState.repos.delete(url);
     }
     if (typeof onToggleChange === 'function') onToggleChange();
   });
 
+  div.querySelector('.repo-prerelease-checkbox').addEventListener('change', (e) => {
+    targetState.repoChannels = targetState.repoChannels || {};
+    targetState.repoChannels[url] = e.target.checked ? 'pre-release' : 'latest';
+  });
+
   return div;
+}
+
+function createRepoCheckboxElement(url, label, badgeText, isChecked = false, onToggleChange = null) {
+  return buildRepoRowElement(state.wizard, url, label, badgeText, isChecked, onToggleChange);
 }
 
 function refreshWizardAliases() {
@@ -3724,9 +3751,12 @@ function generateYamlPreview() {
   }
 
   if (repos.length > 0) {
+    const repoChannels = state.wizard.repoChannels || {};
     yaml += `    repos:\n`;
     repos.forEach(r => {
-      yaml += `      - ${r}\n`;
+      const isPre = repoChannels[r] === 'pre-release' ? 'True' : 'False';
+      yaml += `      - url: ${r}\n`;
+      yaml += `        pre-release: ${isPre}\n`;
     });
   }
 
@@ -3760,7 +3790,9 @@ async function fetchAppOptions(pkg) {
 
 async function wizardSubmitApp() {
   const pkg = state.wizard.selectedPackage;
-  const repos = Array.from(state.wizard.repos);
+  const repoUrls = Array.from(state.wizard.repos);
+  const repoChannels = state.wizard.repoChannels || {};
+  const repos = repoUrls.map(u => ({ url: u, 'pre-release': repoChannels[u] === 'pre-release' }));
   const aliases = collectAliasData(true);
   const sysArch = state.systemArch || 'arm64-v8a';
   const selectedArch = document.getElementById('wiz-app-arch')?.value || sysArch;
@@ -3768,6 +3800,7 @@ async function wizardSubmitApp() {
   const payload = {
     package: pkg,
     repos: repos,
+    repo_channels: repoChannels,
     patch_aliases: aliases,
     override_arch: selectedArch,
   };
@@ -3805,7 +3838,8 @@ async function wizardSubmitApp() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          meta: { package: pkg, repo: repoData.repoUrl },
+          channel: repoData.channel || 'latest',
+          meta: { package: pkg, repo: repoData.repoUrl, channel: repoData.channel || 'latest' },
           patches: patchesPayload
         })
       });
@@ -4734,11 +4768,14 @@ async function loadWizardPatches() {
     fetchMorpheCatalog()
   ]);
 
-  // Only trigger backend CLI/download options-fetch if a repo is missing BOTH options file AND catalog patch definitions
+  // Only trigger backend CLI/download options-fetch if a repo is missing matching channel options AND (for latest) catalog patch definitions
+  const wizChannels = state.wizard.repoChannels || {};
   const missingRepos = activeRepos.filter(repoUrl => {
     const owner = extractRepoOwner(repoUrl);
-    const hasOptions = Boolean(existingOptions.files && existingOptions.files[owner]);
-    const hasCatalogPatches = Boolean(catalog?.[pkg]?.patches_by_repo?.[repoUrl]?.length > 0);
+    const desiredChannel = wizChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
+    const loadedFile = existingOptions.files?.[owner];
+    const hasOptions = Boolean(loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel));
+    const hasCatalogPatches = desiredChannel === 'latest' && Boolean(catalog?.[pkg]?.patches_by_repo?.[repoUrl]?.length > 0);
     return !hasOptions && !hasCatalogPatches;
   });
 
@@ -4752,10 +4789,11 @@ async function loadWizardPatches() {
       const fetchRes = await fetch(`/api/options-fetch/${encodeURIComponent(pkg)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repos: missingRepos, force: false })
+        body: JSON.stringify({ repos: missingRepos, repo_channels: wizChannels, force: false })
       });
       if (fetchRes.ok) {
-        existingOptions = await fetchAppOptions(pkg);
+        const fetchedData = await fetchRes.json();
+        existingOptions.files = { ...(existingOptions.files || {}), ...(fetchedData.files || {}) };
       }
     } catch (e) {
       console.warn('Auto options-fetch failed, proceeding with catalog fallback:', e);
@@ -4766,8 +4804,10 @@ async function loadWizardPatches() {
 
   activeRepos.forEach(repoUrl => {
     const owner = extractRepoOwner(repoUrl);
-    const savedPatches = existingOptions.files?.[owner]?.patches || {};
-    const catPatches = catalog?.[pkg]?.patches_by_repo?.[repoUrl] || [];
+    const desiredChannel = wizChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
+    const loadedFile = existingOptions.files?.[owner];
+    const savedPatches = (loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel)) ? (loadedFile.patches || {}) : {};
+    const catPatches = desiredChannel === 'latest' ? (catalog?.[pkg]?.patches_by_repo?.[repoUrl] || []) : [];
 
     const patchList = [];
     const seenNames = new Set();
@@ -4829,6 +4869,7 @@ async function loadWizardPatches() {
     state.wizardPatches.repoPatches[owner] = {
       repoUrl: repoUrl,
       owner: owner,
+      channel: desiredChannel,
       patches: patchList
     };
   });
@@ -4963,6 +5004,10 @@ async function openEditAppModal(pkg) {
 
   const appRepos = app.repos || [];
   const activeReposSet = new Set(appRepos);
+  const appRepoChannels = { ...(app.repo_channels || {}) };
+  appRepos.forEach(r => {
+    if (!appRepoChannels[r]) appRepoChannels[r] = 'latest';
+  });
 
   const sysArch = state.systemArch || 'arm64-v8a';
   const currentArch = app.override_arch || app.architecture || sysArch;
@@ -4986,7 +5031,9 @@ async function openEditAppModal(pkg) {
     appName: friendlyName,
     iconUrl: iconUrl,
     repos: activeReposSet,
+    repoChannels: { ...appRepoChannels },
     initialRepos: new Set(appRepos),
+    initialRepoChannels: { ...appRepoChannels },
     initialAliases: JSON.stringify(app.patch_aliases || []),
     aliases: JSON.parse(JSON.stringify(app.patch_aliases || [])),
     initialArch: currentArch,
@@ -5032,8 +5079,13 @@ function switchEditTab(tabName) {
     const currentActiveRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos;
     const currentOwners = currentActiveRepos.map(extractRepoOwner);
     const existingLoadedOwners = Object.keys(state.editApp.repoPatches);
-    const needsReload = currentOwners.some(o => !existingLoadedOwners.includes(o)) ||
-                        existingLoadedOwners.some(o => !currentOwners.includes(o));
+    const editChannels = state.editApp.repoChannels || {};
+    const needsReload = currentActiveRepos.some(r => {
+      const o = extractRepoOwner(r);
+      const loaded = state.editApp.repoPatches[o];
+      const desiredCh = editChannels[r] === 'pre-release' ? 'pre-release' : 'latest';
+      return !loaded || (loaded.channel && loaded.channel !== desiredCh);
+    }) || existingLoadedOwners.some(o => !currentOwners.includes(o));
 
     if (needsReload || existingLoadedOwners.length === 0) {
       loadEditAppPatches();
@@ -5097,7 +5149,7 @@ function renderEditReposTab() {
       const el = createEditRepoCheckboxElement(r.repo_url, cleanRepoSlug(r.repo_url), r.patch_count ? `${r.patch_count} patches` : 'Compatible', isChecked, () => {
         updateEditMasterCheckboxes();
       });
-      suggestedInputs.push(el.querySelector('input'));
+      suggestedInputs.push(el.querySelector('.repo-select-checkbox'));
       suggestedWrap.appendChild(el);
     });
   } else {
@@ -5133,7 +5185,7 @@ function renderEditReposTab() {
     const item = createEditRepoCheckboxElement(gUrl, cleanRepoSlug(gUrl), 'Repository', isChecked, () => {
       updateEditMasterCheckboxes();
     });
-    globalInputs.push(item.querySelector('input'));
+    globalInputs.push(item.querySelector('.repo-select-checkbox'));
     globalWrap.appendChild(item);
   });
   globalSection.appendChild(globalWrap);
@@ -5233,30 +5285,7 @@ function addEditSuggestedRepoItem(repo, isChecked = true) {
 }
 
 function createEditRepoCheckboxElement(url, label, badgeText, isChecked = false, onToggleChange = null) {
-  const div = document.createElement('label');
-  div.style.cssText = 'display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer;';
-
-  div.innerHTML = `
-    <div style="display: flex; align-items: center; gap: 8px;">
-      <input type="checkbox" value="${url}" ${isChecked ? 'checked' : ''}>
-      <span style="font-weight: 600; font-size: 0.875rem;">${escapeHtml(label)}</span>
-      <a href="${escapeHtml(formatRepoUrl(url))}" target="_blank" rel="noopener noreferrer" class="repo-row-link" title="Open repository in new tab" onclick="event.stopPropagation()">
-        <span class="material-symbols-rounded" style="font-size: 14px;">open_in_new</span>
-      </a>
-    </div>
-    <span class="badge badge-info">${badgeText}</span>
-  `;
-
-  div.querySelector('input').addEventListener('change', (e) => {
-    if (e.target.checked) {
-      state.editApp.repos.add(url);
-    } else {
-      state.editApp.repos.delete(url);
-    }
-    if (typeof onToggleChange === 'function') onToggleChange();
-  });
-
-  return div;
+  return buildRepoRowElement(state.editApp, url, label, badgeText, isChecked, onToggleChange);
 }
 
 
@@ -5311,11 +5340,14 @@ async function loadEditAppPatches() {
     fetchMorpheCatalog()
   ]);
 
-  // Only trigger backend CLI/download options-fetch if a repo is missing BOTH options file AND catalog patch definitions
+  // Only trigger backend CLI/download options-fetch if a repo is missing matching channel options AND (for latest) catalog patch definitions
+  const editChannels = state.editApp.repoChannels || {};
   const missingRepos = activeRepos.filter(repoUrl => {
     const owner = extractRepoOwner(repoUrl);
-    const hasOptions = Boolean(existingOptions.files && existingOptions.files[owner]);
-    const hasCatalogPatches = Boolean(catalog?.[pkg]?.patches_by_repo?.[repoUrl]?.length > 0);
+    const desiredChannel = editChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
+    const loadedFile = existingOptions.files?.[owner];
+    const hasOptions = Boolean(loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel));
+    const hasCatalogPatches = desiredChannel === 'latest' && Boolean(catalog?.[pkg]?.patches_by_repo?.[repoUrl]?.length > 0);
     return !hasOptions && !hasCatalogPatches;
   });
 
@@ -5324,10 +5356,11 @@ async function loadEditAppPatches() {
       const fetchRes = await fetch(`/api/options-fetch/${encodeURIComponent(pkg)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repos: missingRepos, force: false })
+        body: JSON.stringify({ repos: missingRepos, repo_channels: editChannels, force: false })
       });
       if (fetchRes.ok) {
-        existingOptions = await fetchAppOptions(pkg);
+        const fetchedData = await fetchRes.json();
+        existingOptions.files = { ...(existingOptions.files || {}), ...(fetchedData.files || {}) };
       }
     } catch (e) {
       console.warn('Auto options-fetch in edit modal failed:', e);
@@ -5338,8 +5371,10 @@ async function loadEditAppPatches() {
 
   activeRepos.forEach(repoUrl => {
     const owner = extractRepoOwner(repoUrl);
-    const savedPatches = existingOptions.files?.[owner]?.patches || {};
-    const catPatches = catalog?.[pkg]?.patches_by_repo?.[repoUrl] || [];
+    const desiredChannel = editChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
+    const loadedFile = existingOptions.files?.[owner];
+    const savedPatches = (loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel)) ? (loadedFile.patches || {}) : {};
+    const catPatches = desiredChannel === 'latest' ? (catalog?.[pkg]?.patches_by_repo?.[repoUrl] || []) : [];
 
     const patchList = [];
     const seenNames = new Set();
@@ -5401,6 +5436,7 @@ async function loadEditAppPatches() {
     state.editApp.repoPatches[owner] = {
       repoUrl: repoUrl,
       owner: owner,
+      channel: desiredChannel,
       patches: patchList
     };
   });
@@ -5532,17 +5568,20 @@ async function saveEditAppModal() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          meta: { package: pkg, repo: repoData.repoUrl },
+          channel: repoData.channel || 'latest',
+          meta: { package: pkg, repo: repoData.repoUrl, channel: repoData.channel || 'latest' },
           patches: patchesPayload
         })
       });
       if (optRes.ok) savedOptionsCount++;
     }
 
-    // 2. Only update config.yaml if Repositories, Aliases, or Architecture were modified
+    // 2. Only update config.yaml if Repositories, Channels, Aliases, or Architecture were modified
     const aliases = collectAliasData(false);
-    const finalRepos = Array.from(state.editApp.repos || []);
-    const initialRepos = Array.from(state.editApp.initialRepos || []);
+    const finalRepoUrls = Array.from(state.editApp.repos || []);
+    const initialRepoUrls = Array.from(state.editApp.initialRepos || []);
+    const finalChannels = state.editApp.repoChannels || {};
+    const initialChannels = state.editApp.initialRepoChannels || {};
     const initialAliasesStr = state.editApp.initialAliases || '[]';
     const currentAliasesStr = JSON.stringify(aliases);
 
@@ -5550,15 +5589,18 @@ async function saveEditAppModal() {
     const selectedArch = document.getElementById('edit-app-arch')?.value || state.editApp.initialArch || sysArch;
     const archChanged = selectedArch !== (state.editApp.initialArch || sysArch);
 
-    const reposChanged = finalRepos.length !== initialRepos.length ||
-      !finalRepos.every(r => initialRepos.includes(r));
+    const reposChanged = finalRepoUrls.length !== initialRepoUrls.length ||
+      !finalRepoUrls.every(r => initialRepoUrls.includes(r));
+    const channelsChanged = finalRepoUrls.some(r => (finalChannels[r] || 'latest') !== (initialChannels[r] || 'latest'));
     const aliasesChanged = currentAliasesStr !== initialAliasesStr;
 
     let configUpdated = false;
-    if (reposChanged || aliasesChanged || archChanged) {
+    if (reposChanged || channelsChanged || aliasesChanged || archChanged) {
+      const finalRepos = finalRepoUrls.map(u => ({ url: u, 'pre-release': finalChannels[u] === 'pre-release' }));
       const payload = {
         package: pkg,
         repos: finalRepos,
+        repo_channels: finalChannels,
         patch_aliases: aliases,
         override_arch: selectedArch,
       };

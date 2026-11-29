@@ -12,6 +12,10 @@ import sys
 import apkpure_fetcher
 import logging
 import manager
+try:
+    from migrate_config_yaml import migrate_all as migrate_config_and_options
+except ImportError:
+    migrate_config_and_options = None
 
 logger = logging.getLogger(__name__)
 
@@ -404,6 +408,9 @@ if __name__ == "__main__":
 
     if not config_file.is_file():
         raise FileNotFoundError(f"config.yaml not found at: {config_file}")
+
+    if migrate_config_and_options:
+        migrate_config_and_options(config_file, project_root / "tools" / "automorph-data" / "options")
     
     with config_file.open("r", encoding="utf-8") as f:
       conf = yaml.safe_load(f) or {}

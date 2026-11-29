@@ -423,8 +423,10 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
     patch_owners: dict[str, str] = {}
     options_app_dir = PROJECT_ROOT / "tools" / "automorph-data" / "options" / package
     if options_app_dir.is_dir():
-        for opt_file in options_app_dir.glob("*_options.json"):
-            owner = opt_file.name.replace("_options.json", "")
+        for opt_file in options_app_dir.glob("*_options_*.json"):
+            if "_merge_options" in opt_file.name:
+                continue
+            owner = re.sub(r"_options_(latest|pre-release)\.json$", "", opt_file.name)
             try:
                 with opt_file.open("r", encoding="utf-8") as f:
                     opt_data = json.load(f)
@@ -838,10 +840,15 @@ def _format_app_entry(
     patched_registry: dict[str, Any] | None = None,
     global_arch: str = "arm64-v8a",
 ) -> dict[str, Any]:
-    repos = item.get("repos") or []
-    if isinstance(repos, str):
-        repos = [repos]
-    repos = [r.strip() for r in repos if isinstance(r, str) and r.strip()]
+    raw_repos = item.get("repos") or []
+    repos: list[str] = []
+    repo_channels: dict[str, str] = {}
+    for r in raw_repos:
+        if isinstance(r, dict):
+            url = str(r.get("url") or "").strip()
+            if url:
+                repos.append(url)
+                repo_channels[url] = "pre-release" if r.get("pre-release") else "latest"
 
     aliases = item.get("patch_aliases") or []
     raw_override = item.get("override_arch") or item.get("arch") or None
@@ -850,7 +857,8 @@ def _format_app_entry(
     return {
         "package": pkg,
         "package_name": pkg,
-        "repos": list(repos),
+        "repos": repos,
+        "repo_channels": repo_channels,
         "patch_aliases": list(aliases) if isinstance(aliases, list) else [],
         "enabled": is_enabled,
         "override_arch": override_arch,
@@ -949,10 +957,17 @@ def add_or_update_app(app_data: dict[str, Any]) -> dict[str, Any]:
     if not package:
         raise ValueError("App package name is required.")
 
-    repos = app_data.get("repos") or []
-    if isinstance(repos, str):
-        repos = [repos]
-    repos = [r.strip() for r in repos if isinstance(r, str) and r.strip()]
+    raw_repos = app_data.get("repos") or []
+    repo_channels = app_data.get("repo_channels") or {}
+    repo_entries: list[tuple[str, bool]] = []
+    for r in raw_repos:
+        if isinstance(r, dict):
+            url = str(r.get("url") or "").strip()
+            if url:
+                repo_entries.append((url, bool(r.get("pre-release"))))
+        elif isinstance(r, str) and r.strip():
+            url = r.strip()
+            repo_entries.append((url, repo_channels.get(url) == "pre-release"))
 
     patch_aliases = app_data.get("patch_aliases") or []
 
@@ -971,10 +986,11 @@ def add_or_update_app(app_data: dict[str, Any]) -> dict[str, Any]:
     new_block_lines = [f"  - package_name: {package}\n"]
     if selected_arch and selected_arch.lower() not in ("", "default", "none", "null") and selected_arch != global_arch:
         new_block_lines.append(f"    override_arch: {selected_arch}\n")
-    if repos:
+    if repo_entries:
         new_block_lines.append("    repos:\n")
-        for r in repos:
-            new_block_lines.append(f"      - {r}\n")
+        for url, is_pre in repo_entries:
+            new_block_lines.append(f"      - url: {url}\n")
+            new_block_lines.append(f"        pre-release: {is_pre}\n")
     if patch_aliases:
         new_block_lines.append("    patch_aliases:\n")
         for item in patch_aliases:
