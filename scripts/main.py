@@ -66,8 +66,7 @@ def main(project_root: Path, conf: dict) -> None:
 
         for package_name, details in download_list.items():
             scanned_repos = detailed_app_list[package_name]['repos']
-            channel = "pre-release" if detailed_app_list[package_name]['pre-release'] else "latest"
-            result, attempt_details, patched_details = patch_piepline(package_name, details, downlader, morphe, enabled_patches, patched_dir, striplibs, force, channel)            
+            result, attempt_details, patched_details = patch_piepline(package_name, details, downlader, morphe, enabled_patches, patched_dir, striplibs, force)            
 
             resolved_applied = list(patched_details['repos']) if patched_details['repos'] else list(scanned_repos)
                 
@@ -152,7 +151,6 @@ def parse_yaml(conf: dict) -> tuple:
     max_original_packages = conf.get('max_original_packages')
     max_patched_packages = conf.get('max_patched_packages')
     global_arch = conf.get("architecture", None)
-
     detailed_app_list = {}
     repo_details = {}
 
@@ -162,9 +160,9 @@ def parse_yaml(conf: dict) -> tuple:
             continue
 
         aliase_map = {}
+        reps = {}
         package_name = package.get('package_name')
         repos = package.get('repos') or []
-        pre_release = package.get('pre-release') or False
         patch_aliases = package.get('patch_aliases') or []
         override_arch = package.get('override_arch') or conf["architecture"]
 
@@ -177,9 +175,10 @@ def parse_yaml(conf: dict) -> tuple:
                 if al:
                     aliase_map[al] = aliase_name
 
-        for repo in repos:
+        for r in repos:
+            repo = r['url']            
             match = re.findall(r"https://(.+?).com/(.+?)/(.+)", repo)
-
+            
             if not match:
                 logger.warning(f"[!] Invalid GitHub or GitLab URL: {repo}")
                 continue
@@ -187,18 +186,20 @@ def parse_yaml(conf: dict) -> tuple:
             repo_type = match[0][0]
             owner = match[0][1]
             repo_name = match[0][2]
-
+            channel = 'pre-release' if r.get('pre-release') else 'latest'
+            reps[repo] = channel
+            
             repo_details.setdefault(repo, {
                 'owner': owner,
                 'repo_name': repo_name,
                 'repo_type': repo_type,
-                'repo_options': {}
+                'channels': {}
             })
 
-            key = 'pre-release' if pre_release else 'latest'
-            repo_details[repo].setdefault('repo_options', {}).setdefault(key, [])
+            channel_key = 'pre-release' if r.get('pre-release') else 'latest'
+            repo_details[repo]['channels'][channel_key] = True
 
-        detailed_app_list.setdefault(package_name, {}).update({'repos': repos, 'patch_aliases': aliase_map, 'pre-release': pre_release, 'override_arch': override_arch}) 
+        detailed_app_list.setdefault(package_name, {}).update({'repos': reps, 'patch_aliases': aliase_map, 'override_arch': override_arch}) 
 
     return striplibs, detailed_app_list, repo_details, low_spec_mode, max_original_packages, max_patched_packages, global_arch
 
@@ -288,7 +289,7 @@ def check_patched_version(package_req: dict | list, patched: Path, sources: Path
 
     return needs_patching
 
-def patch_piepline(package_name: str, details: dict, downloader: Downloader, morphe: Morphe, enabled_patches: dict, patched_dir: Path, striplibs: bool, force: bool, channel: str) -> tuple[bool, list[dict], dict]:
+def patch_piepline(package_name: str, details: dict, downloader: Downloader, morphe: Morphe, enabled_patches: dict, patched_dir: Path, striplibs: bool, force: bool) -> tuple[bool, list[dict], dict]:
     targets = details['target_versions']
     patch_attempt = details.get('patch_attempt', 0)
     arch = details['arch']
@@ -356,7 +357,6 @@ def patch_piepline(package_name: str, details: dict, downloader: Downloader, mor
             patched = {
                 'version_name': target_version, 
                 'arch': arch,
-                'channel': channel, 
                 'repos': repos, 
                 'strat': run, 
                 'attempt': winning_attempt, 

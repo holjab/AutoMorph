@@ -49,6 +49,8 @@ class Morphe:
                 self.repo_details[repo].setdefault('cached_repos', {})[channel] = cached_repo
                 return cached_repo
 
+        return None
+
 #################################
 #             MAIN              #
 #################################
@@ -58,8 +60,7 @@ class Morphe:
 
         if self.force:
             (package_name, details), = self.detailed_patch_list.items()
-            channel = 'pre-release' if self.detailed_patch_list[package_name]['pre-release'] else 'latest'
-            self.repo_search = dict.fromkeys(details["repos"], {channel: {package_name}})
+            self.repo_search = {repo: {ch: {package_name}} for repo, ch in details["repos"].items()}
         
         if not self.repo_search:
             logger.info("\n[✓] No updated option files or new/updated repos found.\n Exiting...")
@@ -76,10 +77,11 @@ class Morphe:
     def scan_updates(self) -> dict[str, set[str]]:
         new_repo_versions = self.find_repo_version()
         updated_repos = self.check_repo_update(new_repo_versions)
+        # self.write_repo_versions_json(new_repo_versions)
 
         if updated_repos:
             self.build_repo_cache(updated_repos)  
-            # self.write_repo_versions_json(new_repo_versions)
+            self.write_repo_versions_json(new_repo_versions)
 
         # if all(repo in updated_repos for repo in self.repo_details):
         #     return updated_repos
@@ -108,12 +110,12 @@ class Morphe:
                         if "latest" in api_url:
                             version = re.findall(r"\d+", response.json().get("tag_name", ""))
                             repo_version.setdefault(repo, {})['latest'] = version
-                            self.repo_details[repo]['repo_options']['latest'] = version
+                            self.repo_details[repo]['channels']['latest'] = version
 
                         else:
                             version = re.findall(r"\d+", js[0].get("tag_name", "")) if (js := response.json()) else []
                             repo_version.setdefault(repo, {})['pre-release'] = version
-                            self.repo_details[repo]['repo_options']['pre-release'] = version
+                            self.repo_details[repo]['channels']['pre-release'] = version
 
                     elif response.status_code == 404:
                         logger.warning(" └── [!] 404 error")
@@ -128,7 +130,7 @@ class Morphe:
         owner = self.repo_details[repo]['owner']
         repo_name = self.repo_details[repo]['repo_name']
         repo_type = self.repo_details[repo]['repo_type']
-        repo_options = self.repo_details[repo]['repo_options']
+        repo_options = self.repo_details[repo]['channels']
 
         if repo_type == 'github' or repo_type == 'gitlab':
             headers = {
@@ -183,29 +185,38 @@ class Morphe:
 
         if self.repo_versions_json.is_file():
             logger.info("[*] Checking for repo updates...")
+
             with open(self.repo_versions_json, "r", encoding="utf-8") as f:
-                cached_data = {k: v if isinstance(v, dict) else {'latest': v} for k, v in json.load(f).items()}
+                cached_data = json.load(f)
+                
                 for repo in self.repo_details:
                     owner = self.repo_details[repo]['owner']
+
                     if repo not in cached_data:
                         logger.info(f" └── [!] {owner} repo is new. Will add to updated repos list")
                         repo_search.setdefault(repo, {}).update(self.check_repo("new", repo))
-                    elif repo not in new_repo_versions:
-                        logger.warning(f" └── [✗] {owner} repo missing from parsed versions. Skipping.")
-                    else:
-                        latest_cached_version = tuple(int(n) for n in cached_data[repo].get('latest', ""))
-                        pre_release_cached_version = tuple(int(n) for n in cached_data[repo].get('pre-release', ""))
-                        latest_new_version = tuple(int(n) for n in new_repo_versions[repo].get('latest', []))
-                        pre_release_new_version = tuple(int(n) for n in new_repo_versions[repo].get('pre-release', []))
+                        continue
 
-                        if latest_new_version and latest_new_version > latest_cached_version:
-                            logger.info(f" └── [!] New repo version for {owner} repo - latest branch. Will add to updated repos list.")
-                            repo_search.setdefault(repo, {}).update(self.check_repo("latest", repo))
-                        if pre_release_new_version and pre_release_new_version > pre_release_cached_version:
-                            logger.info(f" └── [!] New repo version for {owner} repo - pre-release branch. Will add to updated repos list.")
-                            repo_search.setdefault(repo, {}).update(self.check_repo("pre-release", repo))
+                    if repo not in new_repo_versions:
+                        logger.warning(f" └── [✗] {owner} repo missing from parsed versions. Skipping.")
+                        continue
+
+                    for channel in self.repo_details[repo]['channels']:
+                        if channel not in cached_data[repo]:
+                            logger.info(f" └── [!] {owner} repo channel: {channel} is new. Will add to updated repos list")
+                            repo_search.setdefault(repo, {}).update(self.check_repo(channel, repo))
+                            continue
+
+                        cached_version = tuple(int(n) for n in cached_data[repo].get(channel, ""))
+                        new_version = tuple(int(n) for n in new_repo_versions[repo].get(channel, []))
+
+                        if new_version and new_version > cached_version:
+                            logger.info(f" └── [!] New repo version for {owner} repo - {channel} branch. Will add to updated repos list.")
+                            repo_search.setdefault(repo, {}).update(self.check_repo(channel, repo))
+                            continue
+
                         if repo not in repo_search:
-                            logger.info(f" └── [✓] Latest versions of {owner} already used.")
+                            logger.info(f" └── [✓] Latest versions of {owner} - {channel} already used.")
       
         else:
             logger.info(f"[*] No repo_versions.json found. Adding all repos to updated repos list...")
@@ -262,11 +273,11 @@ class Morphe:
                     continue    
 
                 if channel == 'pre-release':
-                    ver = self.repo_details[repo]['repo_options']['pre-release']
+                    ver = self.repo_details[repo]['channels']['pre-release']
                     id = ".".join(ver)
                     dest = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}" / f"{id}_pre-release_{file_name}"
                 else:
-                    ver = self.repo_details[repo]['repo_options']['latest']
+                    ver = self.repo_details[repo]['channels']['latest']
                     id = ".".join(ver)
                     dest = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}" / f"{id}_latest_{file_name}"
 
@@ -275,7 +286,7 @@ class Morphe:
                 for item in dest.parent.iterdir():
                     if item.is_file():
                         item_id = item.name.split("_")[0]
-                        if item_id.split(".") not in self.repo_details[repo]['repo_options'].values():
+                        if item_id.split(".") not in self.repo_details[repo]['channels'].values():
                             item.unlink(missing_ok=True)
 
                 dl_headers = {"User-Agent": "MorpheDownloader"}
@@ -303,17 +314,14 @@ class Morphe:
         for app, details in self.detailed_patch_list.items():
             app_options_dir = self.options_dir / app
             expected_repos = details.get('repos', [])
-            channel = "latest"
-            if details['pre-release']:
-                channel = "pre-release"
 
-            for repo in expected_repos:
+            for repo, channel in expected_repos.items():
                 if repo in self.repo_details:
                     expected_options = app_options_dir / f"{self.repo_details[repo]['owner']}_options_{channel}.json"
                     if not expected_options.is_file():
                         updated_repos.setdefault(repo, {}).setdefault(channel, set()).add(app)
-            
-            repo_options_list.extend(app_options_dir.glob('*.json'))
+                    else:
+                        repo_options_list.append(expected_options)
 
         checksums = self.generate_checksum(repo_options_list)
 
@@ -335,21 +343,20 @@ class Morphe:
                         cached_checksum = v
                         break
 
-            if cached_checksum is not None:
-                if not checksum == cached_checksum:
-                    options_file = options_json.split("/")[-1]
-                    package_name = options_json.split("/")[-2]
-                    options_owner = re.sub(r"_options_(latest|pre-release)\.json$", "", options_file)
-                    owner_to_repo = {d['owner']: r for r, d in self.repo_details.items()}
+            if checksum != cached_checksum:
+                options_file = options_json.split("/")[-1]
+                package_name = options_json.split("/")[-2]
+                options_owner = re.sub(r"_options_(latest|pre-release)\.json$", "", options_file)
+                owner_to_repo = {d['owner']: r for r, d in self.repo_details.items()}
 
-                    logger.info(f" └── [!] Options file '{package_name}/{options_file}' has changed. Will add to update repos list.")
-          
-                    if options_owner not in owner_to_repo:
-                        logger.warning(f" └── [!] Could not locate repo for '{options_owner}'. Skipping...")
-                        continue
-                    matched_repo = owner_to_repo[options_owner]
-                    channel = "pre-release" if self.detailed_patch_list[package_name].get('pre-release') else "latest"
-                    updated_repos.setdefault(matched_repo, {}).setdefault(channel, set()).add(package_name)
+                logger.info(f" └── [!] Options file '{package_name}/{options_file}' has changed. Will add to update repos list.")
+        
+                if options_owner not in owner_to_repo:
+                    logger.warning(f" └── [!] Could not locate repo for '{options_owner}'. Skipping...")
+                    continue
+                matched_repo = owner_to_repo[options_owner]
+                channel = self.detailed_patch_list[package_name]['repos'][matched_repo]
+                updated_repos.setdefault(matched_repo, {}).setdefault(channel, set()).add(package_name)
 
         return updated_repos
                     
@@ -364,36 +371,33 @@ class Morphe:
             self.repo_versions_json.parent.mkdir(parents=True, exist_ok=True)
             data = {}
 
-        data.update(new_repo_versions)
+        data = {k: v for k, v in data.items() if isinstance(v, dict)} # only needed for migration
+
+        for repo, channels in new_repo_versions.items():
+            if not isinstance(data.get(repo), dict):
+                data[repo] = {}
+
+            for channel, version in channels.items():
+                if version:
+                    data[repo][channel] = version
 
         try:
             with open(self.repo_versions_json, "w", encoding="utf-8") as fi:
-                fi.write("{\n")
-                entries = [f'  {json.dumps(repo)}: {json.dumps(version)}' for repo, version in data.items()]
-                fi.write(",\n".join(entries))
-                fi.write("\n}\n") 
+                json.dump(data, fi, indent=2)
             logger.info(f" └── [✓] '{self.repo_versions_json}' successfully updated.")
 
         except OSError as e:
             logger.error(f" └── [!] Failed to write {self.repo_versions_json.name}: {e}")
 
-    def check_repo(self, channel: str, repo: str | None = None) -> set[str]:
-        apps = {'latest': set(), 'pre-release': set()}
+    def check_repo(self, channel: str, repo: str | None = None) -> dict[str, set[str]]:
+        apps = {}
 
         for package_name, details in self.detailed_patch_list.items():
-            if repo in details['repos']:
-                pre_release = details['pre-release']
-                if channel == "latest" and not pre_release:
-                    apps['latest'].add(package_name)
-                elif channel == 'pre-release' and pre_release:
-                    apps['pre-release'].add(package_name)
-                elif channel == "new":
-                    if not pre_release:
-                        apps['latest'].add(package_name)
-                    else:
-                        apps['pre-release'].add(package_name)
+            ch = details['repos'].get(repo)
+            if ch in ('latest', 'pre-release') and channel in (ch, 'new'):
+                apps.setdefault(ch, set()).add(package_name)
 
-        return {ch: ap for ch, ap in apps.items() if ap}
+        return apps
 
 #################################
 #           OPTIONS             #
@@ -462,11 +466,7 @@ class Morphe:
 
         for app, details in self.detailed_patch_list.items():
             app_options_dir = self.options_dir / app
-            for repo in details.get('repos', []):
-                channel = "latest"
-                if details['pre-release']:
-                    channel = "pre-release"
-
+            for repo, channel in details.get('repos', {}).items():
                 owner = self.repo_details.get(repo, {}).get('owner')
                 options_file_name = app_options_dir / f"{owner}_options_{channel}.json"
 
@@ -589,9 +589,10 @@ class Morphe:
 
         for alias, details in enabled_patches_per_app_versions.items():
             if len(details) > 1:
-                channel = "pre-release" if self.detailed_patch_list[package_name]['pre-release'] else "latest"
+                # channel = "pre-release" if self.detailed_patch_list[package_name]['pre-release'] else "latest"
                 logger.info(f" └── [!] Alias found {alias}")
                 for repo, patch_info in details.items():
+                    channel = self.detailed_patch_list[package_name]['repos'][repo]
                     shas = self.get_sha(repo, package_name, channel)
                     patch_name = patch_info['patch_name']
                     patch_version_name = patch_info['version_name_str']
@@ -711,9 +712,9 @@ class Morphe:
                                     abi_version_codes = {normalised_abis.get(abi, abi.lower()): int(vc) for abi, vc in abi_codes}
 
                                 if pkg in enabled_patches_per_app:
-                                    pkg_channel = "pre-release" if self.detailed_patch_list[pkg]['pre-release'] else "latest"
+                                    repo_pkg_channel = self.detailed_patch_list[pkg]['repos'][repo]
 
-                                    if pkg_channel != repo_channel:
+                                    if repo_pkg_channel != repo_channel:
                                         continue
 
                                     for alias, details in enabled_patches_per_app[pkg].items():
@@ -725,7 +726,7 @@ class Morphe:
                                                 'version_name_tuple': tup_ver,
                                                 'version_name_str': ver_str,
                                                 'abi_version_codes': abi_version_codes,   
-                                                'channel': pkg_channel                                         
+                                                'channel': repo_pkg_channel                                     
                                             }
 
                         else:
