@@ -35,19 +35,24 @@ class Morphe:
         self.repo_search: dict[str, set[str]] = {}
         self.enabled_patches_per_app: dict[str, dict[str, dict[str, str]]]
 
-    def get_cached_repo(self, repo: str, channel: str) -> Path | None:
+    def get_cached_repo(self, repo: str, channel: str, warn_missing: bool = True) -> Path | None:
         owner = self.repo_details[repo]['owner']
         repo_name = self.repo_details[repo]['repo_name']
         cached_repo_dir = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}"
 
         if not cached_repo_dir.is_dir():
-            logger.error(f"\n[!] Skipping options for '{owner}/{repo_name}': cache directory does not exist.")
+            if warn_missing:
+                logger.error(f"\n[!] Skipping options for '{owner}/{repo_name}': cache directory does not exist.")
             return None
 
+        pattern = re.compile(rf"^\d+(?:\.\d+)*_{re.escape(channel)}_.+\.mpp$")
         for cached_repo in cached_repo_dir.glob("*.mpp"):
-            if channel in cached_repo.name:
+            if pattern.match(cached_repo.name):
                 self.repo_details[repo].setdefault('cached_repos', {})[channel] = cached_repo
                 return cached_repo
+            
+        if warn_missing:
+            logger.warning(f" └── [!] No cached {channel} .mpp bundle found for '{owner}/{repo_name}'.")
 
         return None
 
@@ -107,7 +112,7 @@ class Morphe:
                     headers = self.repo_details[repo]['headers']
                     response = requests.get(api_url, headers=headers, timeout=10)
                     if response.status_code == 200:
-                        if "latest" in api_url:
+                        if api_url.endswith("/latest"):
                             version = re.findall(r"\d+", response.json().get("tag_name", ""))
                             repo_version.setdefault(repo, {})['latest'] = version
                             self.repo_details[repo]['channels']['latest'] = version
@@ -210,12 +215,21 @@ class Morphe:
                         cached_version = tuple(int(n) for n in cached_data[repo].get(channel, ""))
                         new_version = tuple(int(n) for n in new_repo_versions[repo].get(channel, []))
 
-                        if new_version and new_version > cached_version:
+                        cached_mpp = self.get_cached_repo(repo, channel, warn_missing=False)
+
+                        if cached_mpp is None:
+                            logger.info(f" └── [!] Missing or legacy cached bundle for {owner} - {channel}. Will add to updated repos list.")
+                            repo_search.setdefault(repo, {}).update(self.check_repo(channel, repo))
+                            continue
+
+                        disk_version = tuple(int(n) for n in cached_mpp.name.split("_", 1)[0].split("."))
+
+                        if new_version and (new_version > cached_version or new_version > disk_version):
                             logger.info(f" └── [!] New repo version for {owner} repo - {channel} branch. Will add to updated repos list.")
                             repo_search.setdefault(repo, {}).update(self.check_repo(channel, repo))
                             continue
 
-                        if repo not in repo_search:
+                        if channel not in repo_search.get(repo, {}):
                             logger.info(f" └── [✓] Latest versions of {owner} - {channel} already used.")
       
         else:
@@ -232,11 +246,12 @@ class Morphe:
             repo_type = self.repo_details[repo]['repo_type']
             api_urls = self.repo_details[repo]['api_urls']
             headers = self.repo_details[repo]['headers']
-            channel = 'latest'
 
             for api_url in api_urls:
-                if "latest" not in api_url:
-                    channel = 'pre-release'
+                channel = 'latest' if api_url.endswith("/latest") else 'pre-release'
+                
+                if channel not in updated_repos[repo]:
+                    continue
 
                 try:
                     res = (requests.get(api_url, headers=headers, timeout=15))
@@ -272,24 +287,17 @@ class Morphe:
                     logger.error("No .mpp asset found in release.")
                     continue    
 
-                if channel == 'pre-release':
-                    ver = self.repo_details[repo]['channels']['pre-release']
-                    id = ".".join(ver)
-                    dest = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}" / f"{id}_pre-release_{file_name}"
-                else:
-                    ver = self.repo_details[repo]['channels']['latest']
-                    id = ".".join(ver)
-                    dest = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}" / f"{id}_latest_{file_name}"
+                ver = self.repo_details[repo]['channels'].get(channel)
+
+                if not isinstance(ver, list) or not ver:
+                    ver = re.findall(r"\d+", tag_name) if repo_type == 'github' else []
+
+                id = ".".join(ver)
+                dest = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}" / f"{id}_{channel}_{file_name}"
 
                 dest.parent.mkdir(parents=True, exist_ok=True)
-
-                for item in dest.parent.iterdir():
-                    if item.is_file():
-                        item_id = item.name.split("_")[0]
-                        if item_id.split(".") not in self.repo_details[repo]['channels'].values():
-                            item.unlink(missing_ok=True)
-
                 dl_headers = {"User-Agent": "MorpheDownloader"}
+
                 try:
                     with requests.get(download_url, headers=dl_headers, stream=True, timeout=60) as r:
                         r.raise_for_status()
@@ -298,13 +306,25 @@ class Morphe:
                             for chunk in r.iter_content(chunk_size=128 * 1024):
                                 if chunk:
                                     f.write(chunk)
+                    
                         tmp_path.replace(dest)
+
+                        channel_pattern = re.compile(rf"^\d+(?:\.\d+)*_{re.escape(channel)}_.+\.mpp$")
+                        legacy_pattern = re.compile(r"^v?\d+(?:\.\d+)*__.*\.mpp$")
+                        for item in dest.parent.iterdir():
+                            if item.is_file() and item != dest:
+                                if channel_pattern.match(item.name) or legacy_pattern.match(item.name):
+                                    item.unlink(missing_ok=True)
+
                         logger.info(f" └── [✓] Download complete for '{owner}': {dest.name}")
                         self.repo_details[repo].setdefault('cached_repos', {})[channel] = dest
+                
                 except requests.exceptions.RequestException as e:
                     logger.error(f" └── [!] Download failed for '{file_name}': {e}")
+                    
                     if "tmp_path" in locals() and tmp_path.exists():
                         tmp_path.unlink(missing_ok=True)
+                    
                     continue
 
     def check_options_change(self, updated_repos: dict[str, set[str]]) -> dict[str, set[str]]:
