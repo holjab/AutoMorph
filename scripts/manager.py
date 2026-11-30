@@ -23,9 +23,9 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 class Patched:
-    def __init__(self, repo_details, detailed_patch_list, base_url: str, morphe_location: Path, patched_data: dict, enabled_patches_per_app: dict) -> None:
+    def __init__(self, repo_details, detailed_package_list, base_url: str, morphe_location: Path, patched_data: dict, enabled_patches_per_app: dict) -> None:
         self.repo_details = repo_details
-        self.detailed_patch_list = detailed_patch_list
+        self.detailed_package_list = detailed_package_list
         self.base_url = base_url
         self.morphe_location = morphe_location
         self.patched_data = patched_data
@@ -35,12 +35,16 @@ class Patched:
         applied_patches = {}
         patch_aliases = {}
         target_shas = {}
+        repos = {}
 
         bundles = read_json(details['options'])
         results = read_json(details['results_dest'])
-        repos = {}
+        applied_repos = details['repos']
+        scanned_repos = details.get('scanned_repos', applied_repos)
+        
 
-        for r, ch in details['repos'].items():
+        for r, ch in scanned_repos.items():
+            is_applied = r in applied_repos
             cached_repos = self.repo_details.get(r, {}).get('cached_repos', {})
             cached_mpp = cached_repos.get(ch) or next(iter(cached_repos.values()), None)
             cached_mpp_path = cached_mpp.get('location') if isinstance(cached_mpp, dict) else cached_mpp
@@ -56,9 +60,10 @@ class Patched:
                 'path': str(cached_mpp_path) if cached_mpp_path else None,
                 'version': cached_mpp_version,
                 'sha': sha,
+                'applied': is_applied
             }
 
-            if sha:
+            if is_applied and sha:
                 target_shas[sha] = r
 
         if results:
@@ -88,7 +93,7 @@ class Patched:
         else:
             logger.warning(f"Unable to open results file for {package_name} v{details['version_name']}")    
 
-        for p, alias in self.detailed_patch_list[package_name].get("patch_aliases", {}).items():
+        for p, alias in self.detailed_package_list[package_name].get("patch_aliases", {}).items():
             if alias:
                 patch_aliases.setdefault(alias, []).append(p)    
 
@@ -431,7 +436,7 @@ class FDroid:
 
         return index
 
-def main(patched: dict, repo_details: dict, detailed_patch_list, base_url: str, morphe_location: Path, state_dir: Path, enabled_patches_per_app: dict):
+def main(patched: dict, repo_details: dict, detailed_package_list, base_url: str, morphe_location: Path, state_dir: Path, enabled_patches_per_app: dict):
     patched_data = {}
     patched_json = state_dir / "patched.json"
     morphe_catalogue = state_dir / "morphe_catalog.json"
@@ -441,7 +446,7 @@ def main(patched: dict, repo_details: dict, detailed_patch_list, base_url: str, 
             migrate_patched_json(patched_json)
         patched_data = read_json(patched_json) or {}
     
-    p = Patched(repo_details, detailed_patch_list, base_url, morphe_location, patched_data, enabled_patches_per_app)
+    p = Patched(repo_details, detailed_package_list, base_url, morphe_location, patched_data, enabled_patches_per_app)
     
     if not morphe_catalogue.is_file():
         apkpure_fetcher.get_morphe_catalog(force_refresh=True)
@@ -534,7 +539,6 @@ def remake_patched(project_root: Path, base_url: str, patched_json: Path, patche
         return True
 
     return False
-
 
 def clean(max_original_packages: int, max_patched_packages:int, original_dir: Path, patched_dir: Path, patched_json: Path) -> None:
     if migrate_patched_json and patched_json.is_file():

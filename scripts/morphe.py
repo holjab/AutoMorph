@@ -15,17 +15,17 @@ logger = logging.getLogger(__name__)
 
 class Morphe:
 
-    def __init__(self, project_root: Path, original_dir: Path, patched_dir: Path, detailed_app_list: dict[str, dict], repo_details: dict[str, dict], low_spec_mode: bool, force: bool, base_url: str) -> None:
+    def __init__(self, project_root: Path, original_dir: Path, detailed_app_list: dict[str, dict], repo_details: dict[str, dict], low_spec_mode: bool, force: bool, base_url: str, patched_data: data) -> None:
         self.project_root = project_root
         self.repo_details = repo_details
         self.low_spec_mode = low_spec_mode
-        self.detailed_patch_list = detailed_app_list
+        self.detailed_package_list = detailed_app_list
         self.force = force
         self.base_url = base_url
+        self.patched_data = patched_data
         
         self.options_dir = project_root / "tools" / "automorph-data" / "options"
         self.original_dir = original_dir
-        self.patched_dir = patched_dir
         self.state_dir = project_root / "tools" / "automorph-data" / "state" 
         self.morphe_location = project_root / "tools" / "morphe.jar"
         
@@ -68,7 +68,7 @@ class Morphe:
         self.repo_search = self.scan_updates()
 
         if self.force:
-            (package_name, details), = self.detailed_patch_list.items()
+            (package_name, details), = self.detailed_package_list.items()
             self.repo_search = {repo: {ch: {package_name}} for repo, ch in details["repos"].items()}
         
         if not self.repo_search:
@@ -94,6 +94,11 @@ class Morphe:
         for repo, details in self.repo_details.items():
             for channel in details['channels']:
                 self.get_cached_repo(repo, channel, warn_missing=False)
+
+        for package in self.detailed_package_list:
+            if self.check_repo_version(package):
+                for repo, channel in self.detailed_package_list[package]['repos'].items():
+                    updated_repos.setdefault(repo, {}).setdefault(channel, set()).add(package)
 
         if all(repo in updated_repos for repo in self.repo_details):
             return updated_repos
@@ -337,7 +342,7 @@ class Morphe:
         logger.info(f"\n[*] Checking for updates to options files...")
 
         repo_options_list = []
-        for app, details in self.detailed_patch_list.items():
+        for app, details in self.detailed_package_list.items():
             app_options_dir = self.options_dir / app
             expected_repos = details.get('repos', [])
 
@@ -381,7 +386,7 @@ class Morphe:
                     logger.warning(f" └── [!] Could not locate repo for '{options_owner}'. Skipping...")
                     continue
                 matched_repo = owner_to_repo[options_owner]
-                channel = self.detailed_patch_list[package_name]['repos'][matched_repo]
+                channel = self.detailed_package_list[package_name]['repos'][matched_repo]
                 updated_repos.setdefault(matched_repo, {}).setdefault(channel, set()).add(package_name)
 
         return updated_repos
@@ -418,13 +423,51 @@ class Morphe:
     def check_repo(self, channel: str, repo: str | None = None) -> dict[str, set[str]]:
         apps = {}
 
-        for package_name, details in self.detailed_patch_list.items():
+        for package_name, details in self.detailed_package_list.items():
             ch = details['repos'].get(repo)
             if ch in ('latest', 'pre-release') and channel in (ch, 'new'):
                 apps.setdefault(ch, set()).add(package_name)
 
         return apps
 
+    def check_repo_version(self, package: str, version: str | None = None) -> bool:
+        entries = self.patched_data.get(package)
+
+        if not isinstance(entries, dict) or not entries:
+            return True
+
+        if version is not None:
+            entry = entries.get(version)
+        else:
+            entry = max(entries.values(), key=lambda e: e.get('metadata', {}).get('time_ms', 0))
+
+        if not isinstance(entry, dict):
+            return True
+
+        built_repos = entry.get("patch", {}).get('repos', {})
+        if not isinstance(built_repos, dict) or not built_repos:
+            return True
+
+        def int_ver(v):
+            return tuple(int(d) for d in v.split(".")) if v else (0, 0, 0)
+
+        required_repos = self.detailed_package_list[package]['repos']
+
+        for r, chs in built_repos.items():
+            if r not in required_repos and isinstance(chs, dict):
+                for details in chs.values():
+                    if isinstance(details, dict) and details.get('applied', True):
+                        return True
+                
+        for repo, channel in required_repos.items():
+            cached_version = self.repo_details.get(repo, {}).get('cached_repos', {}).get(channel, {}).get('version', None)
+            patched_version = built_repos.get(repo, {}).get(channel, {}).get('version', None)
+
+            if cached_version and (patched_version is None or int_ver(cached_version) != int_ver(patched_version)):
+                return True
+
+        return False
+    
 #################################
 #           OPTIONS             #
 #################################
@@ -490,7 +533,7 @@ class Morphe:
         enabled_patches_per_app = {}
         all_enabled_repos = {}
 
-        for app, details in self.detailed_patch_list.items():
+        for app, details in self.detailed_package_list.items():
             app_options_dir = self.options_dir / app
             for repo, channel in details.get('repos', {}).items():
                 owner = self.repo_details.get(repo, {}).get('owner')
@@ -511,7 +554,7 @@ class Morphe:
 
                     for patch, values in patches_dict.items():
                         alias = patch
-                        alias_map = self.detailed_patch_list[app].get('patch_aliases', {})
+                        alias_map = self.detailed_package_list[app].get('patch_aliases', {})
                         if patch in alias_map:
                             alias = alias_map[patch]
 
@@ -615,10 +658,10 @@ class Morphe:
 
         for alias, details in enabled_patches_per_app_versions.items():
             if len(details) > 1:
-                # channel = "pre-release" if self.detailed_patch_list[package_name]['pre-release'] else "latest"
+                # channel = "pre-release" if self.detailed_package_list[package_name]['pre-release'] else "latest"
                 logger.info(f" └── [!] Alias found {alias}")
                 for repo, patch_info in details.items():
-                    channel = self.detailed_patch_list[package_name]['repos'][repo]
+                    channel = self.detailed_package_list[package_name]['repos'][repo]
                     shas = self.get_sha(repo, package_name, channel)
                     patch_name = patch_info['patch_name']
                     patch_version_name = patch_info['version_name_str']
@@ -707,7 +750,7 @@ class Morphe:
                     raise KeyboardInterrupt("Cancelled by user")
 
                 if result.returncode == 0:
-                    logger.info(f" │     └── [✓] Success!")
+                    logger.info(f" │     └── [✓] Channel: {repo_channel} - Success!")
                     for block in result.stdout.split('Index: ')[1:]:
                         patch_search = re.search(r"Name:\s*(.+)", block)
                         if not patch_search:
@@ -738,7 +781,7 @@ class Morphe:
                                     abi_version_codes = {normalised_abis.get(abi, abi.lower()): int(vc) for abi, vc in abi_codes}
 
                                 if pkg in enabled_patches_per_app:
-                                    repo_pkg_channel = self.detailed_patch_list[pkg]['repos'].get(repo)
+                                    repo_pkg_channel = self.detailed_package_list[pkg]['repos'].get(repo)
 
                                     if repo_pkg_channel != repo_channel:
                                         continue

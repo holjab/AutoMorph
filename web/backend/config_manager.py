@@ -236,6 +236,23 @@ def _extract_patch_details(item: Any) -> tuple[str, str]:
     return name_str, reason_str
 
 
+def _extract_applied_repos(raw_repos: Any) -> list[str]:
+    """Returns applied repository URLs from either a nested repo-channel dict or a legacy list."""
+    if not isinstance(raw_repos, dict):
+        return list(raw_repos)
+
+    applied: list[str] = []
+    for repo, channels in raw_repos.items():
+        if not isinstance(channels, dict):
+            applied.append(repo)
+            continue
+        for details in channels.values():
+            if not isinstance(details, dict) or details.get("applied", True):
+                applied.append(repo)
+                break
+    return applied
+
+
 def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """
     Retrieves latest patch status for a package.
@@ -355,8 +372,7 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
             attempt_num = patch_data.get("attempt") or best_info.get("attempt", 1)
             attempt_val = int(attempt_num) if str(attempt_num).isdigit() else 1
             raw_repos = patch_data.get("repos") or best_info.get("repos") or []
-            repo_iter = raw_repos.keys() if isinstance(raw_repos, dict) else raw_repos
-            repos = [str(r).strip() for r in repo_iter if str(r).strip()]
+            repos = [str(r).strip() for r in _extract_applied_repos(raw_repos) if str(r).strip()]
 
             detailed_attempts = []
             if report_attempts:

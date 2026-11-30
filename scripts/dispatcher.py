@@ -232,6 +232,23 @@ def load_patched_registry(state_dir: Path) -> dict[str, Any]:
         return {}
 
 
+def _extract_applied_repos(raw_repos: Any) -> list[str]:
+    """Returns applied repository URLs from either a nested repo-channel dict or a legacy list."""
+    if not isinstance(raw_repos, dict):
+        return list(raw_repos)
+
+    applied: list[str] = []
+    for repo, channels in raw_repos.items():
+        if not isinstance(channels, dict):
+            applied.append(repo)
+            continue
+        for details in channels.values():
+            if not isinstance(details, dict) or details.get("applied", True):
+                applied.append(repo)
+                break
+    return applied
+
+
 def build_app_success_record(
     pkg_name: str,
     raw_val: Any,
@@ -284,7 +301,7 @@ def build_app_success_record(
 
     # Repositories & Patches
     raw_repos = patch_meta.get("repos") or reg_ver_info.get("repos") or raw_dict.get("applied_repos") or raw_dict.get("scanned_repos") or []
-    repos = list(raw_repos.keys()) if isinstance(raw_repos, dict) else list(raw_repos)
+    repos = _extract_applied_repos(raw_repos)
     applied_patches_raw = patch_meta.get("applied_patches") or reg_ver_info.get("applied_patches") or {}
     applied_patches = []
     if isinstance(applied_patches_raw, dict):

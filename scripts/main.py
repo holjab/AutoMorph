@@ -12,6 +12,7 @@ import sys
 import apkpure_fetcher
 import logging
 import manager
+import json
 try:
     from migrate_config_yaml import migrate_all as migrate_config_and_options
 except ImportError:
@@ -41,6 +42,14 @@ def main(project_root: Path, conf: dict) -> None:
         if not patched_json.is_file():
             manager.remake_patched(project_root, base_url, patched_json, patched_dir)
 
+        patched_data = {}
+        if patched_json.is_file():
+            try:
+                with open(patched_json, "r", encoding="utf-8") as f:
+                    patched_data = json.load(f) or {}
+            except (OSError, json.JSONDecodeError):
+                logger.warning("[!] Failed to read patched.json; treating as empty.")
+
         target_pkg = os.getenv("TARGET_PACKAGE") or (sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None)
 
         if target_pkg:
@@ -53,7 +62,7 @@ def main(project_root: Path, conf: dict) -> None:
             else:
                 logger.warning(f"[!] Target package '{target_pkg}' not found in configured apps list.")
         
-        morphe = Morphe(project_root, original_dir, patched_dir, detailed_app_list, repo_details, low_spec_mode, force, base_url)
+        morphe = Morphe(project_root, original_dir, detailed_app_list, repo_details, low_spec_mode, force, base_url, patched_data)
         downlader = Downloader(original_dir, project_root)
         
         result = morphe.package_req_main()
@@ -63,7 +72,7 @@ def main(project_root: Path, conf: dict) -> None:
 
         package_version_req, enabled_patches = result
         sources = project_root / "tools" / "automorph-data" / "app_sources.yaml"
-        download_list = check_patched_version(package_version_req, patched_dir, sources, force, detailed_app_list)
+        download_list = check_patched_version(package_version_req, patched_dir, sources, force, detailed_app_list, morphe)
 
         if target_pkg:
             download_list = {k: v for k, v in download_list.items() if k == target_pkg}
@@ -84,6 +93,7 @@ def main(project_root: Path, conf: dict) -> None:
             patch_success[package_name] = {'dest': patched_details['output_dest'], 'arch': details.get('arch', None), 'scanned_repos': scanned_repos, 'applied_repos': resolved_applied, 'strategy': patched_details['strat'], 'attempt': patched_details['attempt'], 'attempts': attempt_details}
             
             if patched_details['attempt'] is not None:
+                patched_details['scanned_repos'] = scanned_repos
                 patched[package_name] = patched_details
                 patch_executed = True
     
@@ -97,7 +107,7 @@ def main(project_root: Path, conf: dict) -> None:
             duration_seconds = time.perf_counter() - start_time
 
             if patch_executed:
-                manager.main(patched, morphe.repo_details, morphe.detailed_patch_list, base_url, morphe.morphe_location, state_dir, morphe.enabled_patches_per_app)
+                manager.main(patched, morphe.repo_details, morphe.detailed_package_list, base_url, morphe.morphe_location, state_dir, morphe.enabled_patches_per_app)
             
             manager.clean(max_original_packages, max_patched_packages, original_dir, patched_dir, patched_json)
             manager.build_all_jsons(state_dir, patched_json, base_url)
@@ -207,7 +217,7 @@ def parse_yaml(conf: dict) -> tuple:
 
     return striplibs, detailed_app_list, repo_details, low_spec_mode, max_original_packages, max_patched_packages, global_arch
 
-def check_patched_version(package_req: dict | list, patched: Path, sources: Path, force: bool, detailed_app_list: dict):
+def check_patched_version(package_req: dict | list, patched: Path, sources: Path, force: bool, detailed_app_list: dict, morphe: Morphe):
     logger.debug(f"\npackage_req:\n{package_req}\n")
     needs_patching = {}
 
@@ -265,9 +275,15 @@ def check_patched_version(package_req: dict | list, patched: Path, sources: Path
             if file_path.is_file():
                 
                 if first_it:
-                    logger.info(f" └── [✓] {filename} latest version {version} already patched. Skipping package...")
-                    target_versions = {}
-                    break
+                    if not morphe.check_repo_version(package_name, version):
+                        logger.info(f" └── [✓] {filename} latest version {version} already patched. Skipping package...")
+                        target_versions = {}
+                        break
+
+                    logger.info(f" └── [!] {filename} already exists, but patch repo version changed. Added to needs patching list.")
+                    target_versions[version_tup] = {'version_str': version, 'version_code': target_vc, 'repatch': True}
+                    first_it = False
+                    continue
 
                 logger.info(f" └── [✓] {filename} already exists - not proceeding with patch.")
                 first_it = False
@@ -323,7 +339,7 @@ def patch_piepline(package_name: str, details: dict, downloader: Downloader, mor
                 patch_attempt += 1
                 continue
 
-        if patched_package.is_file() and not force:
+        if patched_package.is_file() and not force and not target_details.get('repatch'):
             logger.info(f" └── [✓] {package_name} {arch} v{target_version} is already patched.")
             return True, attempt_details, {'arch': arch, 'repos': None, "strat": run, 'output_dest': patched_package, 'attempt': None}
 
