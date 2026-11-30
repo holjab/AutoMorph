@@ -38,25 +38,33 @@ class Patched:
 
         bundles = read_json(details['options'])
         results = read_json(details['results_dest'])
+        repos = {}
+
+        for r, ch in details['repos'].items():
+            cached_repos = self.repo_details.get(r, {}).get('cached_repos', {})
+            cached_mpp = cached_repos.get(ch) or next(iter(cached_repos.values()), None)
+            cached_mpp_path = cached_mpp.get('location') if isinstance(cached_mpp, dict) else cached_mpp
+            cached_mpp_version = cached_mpp.get('version') if isinstance(cached_mpp, dict) else None
+            shas = self.repo_details.setdefault(r, {}).setdefault("shas", {})
+            sha = shas.get(ch)
+
+            if not sha and cached_mpp_path:
+                sha = self.make_sha(cached_mpp_path)
+                shas[ch] = sha
+
+            repos.setdefault(r, {})[ch] = {
+                'path': str(cached_mpp_path) if cached_mpp_path else None,
+                'version': cached_mpp_version,
+                'sha': sha,
+            }
+
+            if sha:
+                target_shas[sha] = r
 
         if results:
             applied_patches_res = results.get('appliedPatches')
             
             if applied_patches_res:  
-                if bundles:
-                    for r, ch in details['repos'].items():
-                        cached_repos = self.repo_details[r].get('cached_repos', {})
-                        cached_mpp_path = cached_repos.get(ch) or next(iter(cached_repos.values()), None)
-                        shas = self.repo_details[r].setdefault("shas", {})
-                        sha = shas.get(ch)
-
-                        if not sha and cached_mpp_path:
-                            sha = self.make_sha(cached_mpp_path)
-                            shas[ch] = sha
-
-                        if sha:
-                            target_shas[sha] = r
-
                 for patch_name in applied_patches_res:
                     repo = None
                     alias = "Unable to detemine alias"
@@ -159,13 +167,13 @@ class Patched:
             'patch': {
                 'applied_patches': applied_patches,
                 'patch_aliases': patch_aliases,
-                'repos': list(details['repos']),
-                'channels': dict(details['repos']),
+                'repos': repos,
                 'strat': details['strat'],
                 'attempt': details['attempt'],
                 'morphe_desktop_version': morphe_version
             }
         }
+
         
     def find_repo(self, patch: str, bundles: list[dict], target_shas: dict[str, str]) -> str:
         for bundle in bundles:
@@ -512,8 +520,7 @@ def remake_patched(project_root: Path, base_url: str, patched_json: Path, patche
                 "patch": {
                     "applied_patches": {},
                     "patch_aliases": {},
-                    "repos": [],
-                    'channels': {},
+                    "repos": {},
                     "strat": 1,
                     "attempt": 1,
                     "morphe_desktop_version": rec.get("patchedWithMorpheVersion", "Unknown"),

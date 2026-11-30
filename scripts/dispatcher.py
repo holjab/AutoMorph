@@ -283,7 +283,8 @@ def build_app_success_record(
     checksum_str = file_meta.get("sha256") or reg_ver_info.get("sha256") or raw_dict.get("sha256")
 
     # Repositories & Patches
-    repos = patch_meta.get("repos") or reg_ver_info.get("repos") or raw_dict.get("applied_repos") or raw_dict.get("scanned_repos") or []
+    raw_repos = patch_meta.get("repos") or reg_ver_info.get("repos") or raw_dict.get("applied_repos") or raw_dict.get("scanned_repos") or []
+    repos = list(raw_repos.keys()) if isinstance(raw_repos, dict) else list(raw_repos)
     applied_patches_raw = patch_meta.get("applied_patches") or reg_ver_info.get("applied_patches") or {}
     applied_patches = []
     if isinstance(applied_patches_raw, dict):

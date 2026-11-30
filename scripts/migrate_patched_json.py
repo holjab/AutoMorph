@@ -83,7 +83,7 @@ def migrate_version_entry(pkg_name: str, ver_name: str, old: dict[str, Any]) -> 
 
     # 4. Patch domain
     repos = old_patch.get("repos") or old.get("repos") or []
-    if not isinstance(repos, list):
+    if not isinstance(repos, (dict, list)):
         repos = list(repos)
 
     strat = old_patch.get("strat") or old.get("strat") or 1

@@ -354,7 +354,9 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
             strat_name = "Strategy 1 (All Repos)" if strat_num == 1 else "Strategy 2 (Version-Compatible)"
             attempt_num = patch_data.get("attempt") or best_info.get("attempt", 1)
             attempt_val = int(attempt_num) if str(attempt_num).isdigit() else 1
-            repos = [str(r).strip() for r in (patch_data.get("repos") or best_info.get("repos") or []) if str(r).strip()]
+            raw_repos = patch_data.get("repos") or best_info.get("repos") or []
+            repo_iter = raw_repos.keys() if isinstance(raw_repos, dict) else raw_repos
+            repos = [str(r).strip() for r in repo_iter if str(r).strip()]
 
             detailed_attempts = []
             if report_attempts:

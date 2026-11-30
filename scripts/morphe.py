@@ -48,7 +48,11 @@ class Morphe:
         pattern = re.compile(rf"^\d+(?:\.\d+)*_{re.escape(channel)}_.+\.mpp$")
         for cached_repo in cached_repo_dir.glob("*.mpp"):
             if pattern.match(cached_repo.name):
-                self.repo_details[repo].setdefault('cached_repos', {})[channel] = cached_repo
+                version = cached_repo.name.split("_", 1)[0]
+                self.repo_details[repo].setdefault('cached_repos', {})[channel] = {
+                    'location': cached_repo,
+                    'version': version                    
+                }
                 return cached_repo
             
         if warn_missing:
@@ -70,7 +74,7 @@ class Morphe:
         if not self.repo_search:
             logger.info("\n[✓] No updated option files or new/updated repos found.\n Exiting...")
             return None
-        
+
         enabled_patches_per_app, all_enabled_repos = self.options_main()
         package_version_req, enabled_patches_per_app_versions = self.get_patch_versions_main(enabled_patches_per_app, all_enabled_repos)
         return package_version_req, enabled_patches_per_app_versions
@@ -86,6 +90,10 @@ class Morphe:
         if updated_repos:
             self.build_repo_cache(updated_repos)  
             self.write_repo_versions_json(new_repo_versions)
+        
+        for repo, details in self.repo_details.items():
+            for channel in details['channels']:
+                self.get_cached_repo(repo, channel, warn_missing=False)
 
         if all(repo in updated_repos for repo in self.repo_details):
             return updated_repos
@@ -316,7 +324,6 @@ class Morphe:
                                     item.unlink(missing_ok=True)
 
                         logger.info(f" └── [✓] Download complete for '{owner}': {dest.name}")
-                        self.repo_details[repo].setdefault('cached_repos', {})[channel] = dest
                 
                 except requests.exceptions.RequestException as e:
                     logger.error(f" └── [!] Download failed for '{file_name}': {e}")
