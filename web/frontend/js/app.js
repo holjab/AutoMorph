@@ -25,6 +25,8 @@ const state = {
   streamStartTime: null,
   streamTimerInterval: null,
   updateInfo: null,
+  repoVersions: null,
+  repoVersionsLoading: false,
 
   wizard: {
     step: 1,
@@ -101,6 +103,10 @@ document.addEventListener('DOMContentLoaded', () => {
   // Background update check on startup and every 30 minutes
   checkAppUpdates(false);
   setInterval(() => checkAppUpdates(false), 30 * 60 * 1000);
+
+  // Background patch repo version check on startup and every 30 minutes
+  checkRepoVersions(false);
+  setInterval(() => checkRepoVersions(false), 30 * 60 * 1000);
 
   // Hash routing for deep links (e.g., #/files or #/files/pkg)
   handleHashRouting();
@@ -526,6 +532,7 @@ function setupEventListeners() {
 
   // Repos Tab Actions
   document.getElementById('btn-add-repo')?.addEventListener('click', promptAddGlobalRepo);
+  document.getElementById('btn-check-repo-updates')?.addEventListener('click', () => checkRepoVersions(true));
 
   // Discover Available Patches Modal Actions
   document.getElementById('btn-patch-fetch-close')?.addEventListener('click', closePatchFetchModal);
@@ -659,6 +666,7 @@ async function loadAllData(isManualClick = false) {
     });
 
     if (isManualClick) {
+      checkRepoVersions(false);
       showToast('Dashboard refreshed', 'success');
     }
   } catch (err) {
@@ -699,6 +707,7 @@ async function loadStatus() {
 
     if (runJustFinished) {
       loadConfig();
+      checkRepoVersions(false);
     }
   } catch (err) {
     console.warn('Could not load status:', err);
@@ -1044,6 +1053,9 @@ function switchTab(tabName, targetPath = null) {
     const pathToLoad = targetPath !== null ? targetPath : '';
     loadFiles(pathToLoad);
   } else {
+    if (tabName === 'repos' && !state.repoVersions && !state.repoVersionsLoading) {
+      checkRepoVersions(false);
+    }
     if (window.location.hash.startsWith('#files') || window.location.hash.startsWith('#/files')) {
       history.replaceState(null, '', window.location.pathname + window.location.search);
     }
@@ -1836,8 +1848,181 @@ function extractRepoOwner(repoUrl) {
 }
 
 // ---------------------------------------------------------------------------
-// Global Patch Repositories View
+// Global Patch Repositories View & Version Tracking
 // ---------------------------------------------------------------------------
+async function checkRepoVersions(force = false) {
+  const checkBtn = document.getElementById('btn-check-repo-updates');
+  const checkIcon = document.getElementById('icon-check-repo-updates');
+  const lastCheckedEl = document.getElementById('repos-last-checked');
+
+  state.repoVersionsLoading = true;
+  if (force && checkBtn) {
+    checkBtn.disabled = true;
+    if (checkIcon) checkIcon.style.animation = 'spin 0.8s linear infinite';
+  }
+  if (!state.repoVersions && state.activeTab === 'repos') {
+    renderGlobalRepos();
+  }
+
+  try {
+    const res = await fetch(`/api/repos/versions?force=${force}&_t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+    const data = await res.json();
+    state.repoVersions = data;
+
+    const badgeEl = document.getElementById('repos-update-badge');
+    const updatesCount = data?.summary?.updates_available || 0;
+    if (badgeEl) {
+      if (updatesCount > 0) {
+        badgeEl.textContent = String(updatesCount);
+        badgeEl.title = `${updatesCount} patch repositor${updatesCount === 1 ? 'y has' : 'ies have'} an update available`;
+        badgeEl.classList.remove('hidden');
+      } else {
+        badgeEl.classList.add('hidden');
+      }
+    }
+
+    if (lastCheckedEl) {
+      const checkedStr = data.checked_at ? new Date(data.checked_at).toLocaleTimeString() : 'Just now';
+      if (data.cooldown) {
+        lastCheckedEl.textContent = `Checked at ${checkedStr} • Cooldown active (${data.cooldown_remaining || 60}s)`;
+      } else if (data.cached) {
+        lastCheckedEl.textContent = `Last checked: ${checkedStr} (cached)`;
+      } else {
+        lastCheckedEl.textContent = `Last checked: ${checkedStr}`;
+      }
+    }
+
+    renderGlobalRepos();
+
+    if (force) {
+      if (data.cooldown) {
+        showToast(`Checked recently. Please wait ${data.cooldown_remaining || 60}s before checking again.`, 'warning');
+      } else if (data.summary?.errors > 0 && data.summary?.total_repos === data.summary?.errors) {
+        showToast('Could not reach GitHub/GitLab for patch repo updates.', 'error');
+      } else if (updatesCount > 0) {
+        showToast(`${updatesCount} patch repositor${updatesCount === 1 ? 'y has' : 'ies have'} an update available.`, 'info');
+      } else {
+        showToast('All patch repositories are up to date.', 'success');
+      }
+    }
+
+    return data;
+  } catch (err) {
+    console.warn('Failed to check patch repo versions:', err);
+    if (lastCheckedEl) {
+      lastCheckedEl.textContent = `Upstream check failed: ${err.message || 'Network error'}`;
+    }
+    if (force) {
+      showToast(`Failed to check repo versions: ${err.message || 'Network error'}`, 'error');
+    }
+  } finally {
+    state.repoVersionsLoading = false;
+    if (force && checkBtn) {
+      setTimeout(() => {
+        checkBtn.disabled = false;
+        if (checkIcon) checkIcon.style.animation = '';
+      }, 500);
+    } else if (state.activeTab === 'repos') {
+      renderGlobalRepos();
+    }
+  }
+}
+
+function findRepoVersionInfo(repoUrl) {
+  const reposMap = state.repoVersions?.repos;
+  if (!reposMap || typeof reposMap !== 'object') return null;
+
+  if (reposMap[repoUrl]) return reposMap[repoUrl];
+  const targetSlug = cleanRepoSlug(repoUrl).toLowerCase();
+
+  for (const entry of Object.values(reposMap)) {
+    if (Array.isArray(entry.raw_urls) && entry.raw_urls.includes(repoUrl)) {
+      return entry;
+    }
+    if (entry.slug && entry.slug.toLowerCase() === targetSlug) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function formatRepoUpstreamDisplay(chData) {
+  if (!chData) return '';
+  if (chData.upstream_tag) return chData.upstream_tag;
+  if (chData.upstream_version) return `v${chData.upstream_version}`;
+  return '';
+}
+
+function renderRepoChannelRow(channelKey, label, chData, isActive, activeApps, hostLabel, repoError) {
+  const isLoading = !state.repoVersions && state.repoVersionsLoading;
+  const diskVer = chData?.disk_version || null;
+  const diskText = diskVer ? `v${diskVer}` : 'Not cached';
+  const diskClass = diskVer ? 'repo-version-pill' : 'repo-version-pill is-muted';
+  const diskTitle = chData?.disk_filename
+    ? `Cached file: ${chData.disk_filename}`
+    : `No ${channelKey} bundle cached on disk yet`;
+
+  const upDisplay = formatRepoUpstreamDisplay(chData);
+  const relUrl = chData?.release_url;
+  const isSafeRelUrl = typeof relUrl === 'string' && (relUrl.startsWith('https://github.com/') || relUrl.startsWith('https://gitlab.com/'));
+
+  let upstreamHtml = '';
+  if (isLoading && !chData) {
+    upstreamHtml = `<span class="repo-version-pill is-muted">Checking...</span>`;
+  } else if (upDisplay) {
+    const sameNote = channelKey === 'pre-release' && chData?.is_prerelease === false ? ' (latest release)' : '';
+    const pubDate = chData?.published_at ? ` • Published ${new Date(chData.published_at).toLocaleDateString()}` : '';
+    const upTitle = `${hostLabel} release: ${upDisplay}${sameNote}${pubDate}`;
+    if (isSafeRelUrl) {
+      upstreamHtml = `<a href="${escapeHtml(relUrl)}" target="_blank" rel="noopener noreferrer" class="repo-version-pill" title="${escapeHtml(upTitle)}" onclick="event.stopPropagation()"><span>${escapeHtml(upDisplay)}</span><span class="material-symbols-rounded" style="font-size: 11px; opacity: 0.75;">open_in_new</span></a>`;
+    } else {
+      upstreamHtml = `<span class="repo-version-pill" title="${escapeHtml(upTitle)}">${escapeHtml(upDisplay)}</span>`;
+    }
+  } else if (repoError) {
+    upstreamHtml = `<span class="repo-version-pill is-muted" title="${escapeHtml(repoError)}">Unavailable</span>`;
+  } else {
+    upstreamHtml = `<span class="repo-version-pill is-muted">None</span>`;
+  }
+
+  let statusHtml = '';
+  const status = chData?.status;
+  if (status === 'update_available') {
+    statusHtml = `<span class="badge badge-warning repo-status-pill" title="Newer version available on ${escapeHtml(hostLabel)}"><span class="material-symbols-rounded" style="font-size: 12px;">arrow_upward</span> Update</span>`;
+  } else if (status === 'up_to_date') {
+    statusHtml = `<span class="badge badge-success repo-status-pill" title="On-disk bundle matches latest ${escapeHtml(hostLabel)} release"><span class="material-symbols-rounded" style="font-size: 12px;">check</span> Up to date</span>`;
+  } else if (status === 'not_cached') {
+    statusHtml = `<span class="badge badge-neutral repo-status-pill" title="Not downloaded to local patch cache yet">Not cached</span>`;
+  } else if (status === 'error') {
+    statusHtml = `<span class="badge badge-danger repo-status-pill" title="${escapeHtml(repoError || 'Check failed')}">Error</span>`;
+  }
+
+  const appsTitle = activeApps.length > 0 ? `Used by: ${activeApps.join(', ')}` : '';
+  const inUseBadge = isActive
+    ? `<span class="repo-channel-inuse" title="${escapeHtml(appsTitle)}">In use${activeApps.length > 1 ? ` (${activeApps.length})` : ''}</span>`
+    : '';
+
+  return `
+    <div class="repo-channel-row ${isActive ? 'is-active-channel' : ''}">
+      <div class="repo-channel-label-group">
+        <span class="repo-channel-name">${escapeHtml(label)}</span>
+        ${inUseBadge}
+      </div>
+      <div class="repo-versions-compare">
+        <span class="repo-ver-pair">
+          <span class="repo-ver-label">Disk:</span>
+          <span class="${diskClass}" title="${escapeHtml(diskTitle)}">${escapeHtml(diskText)}</span>
+        </span>
+        <span class="repo-ver-pair">
+          <span class="repo-ver-label">${escapeHtml(hostLabel)}:</span>
+          ${upstreamHtml}
+        </span>
+        ${statusHtml}
+      </div>
+    </div>
+  `;
+}
+
 function renderGlobalRepos() {
   const container = document.getElementById('repos-container');
   if (!container) return;
@@ -1851,23 +2036,59 @@ function renderGlobalRepos() {
   container.innerHTML = repos.map(repo => {
     const slug = cleanRepoSlug(repo);
     const isGitLab = repo.includes('gitlab.com');
+    const hostLabel = isGitLab ? 'GitLab' : 'GitHub';
     const repoUrl = formatRepoUrl(isGitLab ? 'gitlab' : 'github', repo);
+    const versionInfo = findRepoVersionInfo(repo);
+    const activeChannels = versionInfo?.active_channels || [];
+    const appsByChannel = versionInfo?.apps_by_channel || {};
+    const channelsMap = versionInfo?.channels || {};
+    const repoErr = versionInfo?.error || null;
+
+    const latestRow = renderRepoChannelRow(
+      'latest',
+      'Stable',
+      channelsMap['latest'],
+      activeChannels.includes('latest'),
+      appsByChannel['latest'] || [],
+      hostLabel,
+      repoErr
+    );
+    const preRow = renderRepoChannelRow(
+      'pre-release',
+      'Pre-release',
+      channelsMap['pre-release'],
+      activeChannels.includes('pre-release'),
+      appsByChannel['pre-release'] || [],
+      hostLabel,
+      repoErr
+    );
+
+    const errorBanner = repoErr
+      ? `<div class="repo-card-error"><span class="material-symbols-rounded" style="font-size: 14px; flex-shrink: 0; margin-top: 1px;">warning</span><span>${escapeHtml(repoErr)}</span></div>`
+      : '';
 
     return `
-      <div class="stat-card" style="padding: 16px; align-items: center;">
-        <div class="stat-icon-wrap" style="width: 38px; height: 38px;">
-          <span class="material-symbols-rounded">${isGitLab ? 'code' : 'hub'}</span>
+      <div class="stat-card repo-card">
+        <div class="repo-card-header">
+          <div class="stat-icon-wrap" style="width: 38px; height: 38px;">
+            <span class="material-symbols-rounded">${isGitLab ? 'code' : 'hub'}</span>
+          </div>
+          <div class="stat-info" style="min-width: 0;">
+            <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" class="repo-card-title-link" title="${escapeHtml(repoUrl)}" onclick="event.stopPropagation()">
+              <span>${escapeHtml(slug)}</span>
+              <span class="material-symbols-rounded" style="font-size: 14px; opacity: 0.7;">open_in_new</span>
+            </a>
+            <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" class="repo-card-url-link" title="${escapeHtml(repoUrl)}" onclick="event.stopPropagation()">${escapeHtml(repo)}</a>
+          </div>
+          <button onclick="deleteGlobalRepo('${escapeHtml(repo)}')" class="btn btn-danger btn-sm btn-icon-only" title="Delete repository">
+            <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+          </button>
         </div>
-        <div class="stat-info" style="min-width: 0;">
-          <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" style="font-weight: 600; font-size: 0.9375rem; color: var(--text-main); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px;" title="${escapeHtml(repoUrl)}" onclick="event.stopPropagation()">
-            <span>${escapeHtml(slug)}</span>
-            <span class="material-symbols-rounded" style="font-size: 14px; opacity: 0.7;">open_in_new</span>
-          </a>
-          <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" style="font-size: 0.75rem; color: var(--text-dim); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block;" title="${escapeHtml(repoUrl)}" onclick="event.stopPropagation()">${escapeHtml(repo)}</a>
+        <div class="repo-channels-list">
+          ${latestRow}
+          ${preRow}
         </div>
-        <button onclick="deleteGlobalRepo('${escapeHtml(repo)}')" class="btn btn-danger btn-sm btn-icon-only" title="Delete repository">
-          <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
-        </button>
+        ${errorBanner}
       </div>
     `;
   }).join('');
@@ -1888,7 +2109,8 @@ async function promptAddGlobalRepo() {
       throw new Error(err.detail || 'Failed to add repo');
     }
     showToast('Repository added to config.yaml', 'success');
-    loadConfig();
+    await loadConfig();
+    checkRepoVersions(false);
   } catch (e) {
     showToast(e.message, 'error');
   }
@@ -1927,7 +2149,8 @@ async function deleteGlobalRepo(repoUrl) {
       throw new Error(detail);
     }
     showToast('Repository removed', 'success');
-    loadConfig();
+    await loadConfig();
+    checkRepoVersions(false);
   } catch (e) {
     showToast(e.message, 'error');
   }

@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 from pydantic import BaseModel
 
-from . import config_manager, mutex, options_manager, update_checker
+from . import config_manager, mutex, options_manager, repo_version_checker, update_checker
 from .runner import runner
 
 
@@ -626,6 +626,15 @@ async def delete_app(package: str) -> dict[str, Any]:
 @app.get("/api/config/repos")
 async def get_repos() -> list[str]:
     return config_manager.get_patch_repos()
+
+
+@app.get("/api/repos/versions")
+async def get_repo_versions(force: bool = False) -> dict[str, Any]:
+    """
+    Returns on-disk cached versions and upstream GitHub/GitLab versions
+    (stable and pre-release) for all configured patch repositories.
+    """
+    return await asyncio.to_thread(repo_version_checker.check_repo_versions, force=force)
 
 
 @app.post("/api/config/repos")

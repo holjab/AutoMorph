@@ -1999,9 +1999,200 @@ a.drawer-patch-owner-chip:hover,
 
 .repos-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
   gap: 18px;
   margin-bottom: 48px;
+}
+
+.repos-tab-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.repo-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.repo-card {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+  padding: 18px;
+}
+
+.repo-card-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.repo-card-title-link {
+  font-weight: 600;
+  font-size: 0.9375rem;
+  color: var(--text-main);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.repo-card-title-link:hover {
+  color: var(--primary-cyan);
+}
+
+.repo-card-url-link {
+  font-size: 0.75rem;
+  color: var(--text-dim);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+
+.repo-card-url-link:hover {
+  color: var(--text-muted);
+}
+
+.repo-channels-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 12px;
+}
+
+.repo-channel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.repo-channel-row.is-active-channel {
+  border-color: rgba(32, 207, 206, 0.28);
+}
+
+.repo-channel-label-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 115px;
+}
+
+.repo-channel-name {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.repo-channel-inuse {
+  font-size: 0.625rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  background: rgba(32, 207, 206, 0.14);
+  color: var(--primary-cyan);
+  border: 1px solid rgba(32, 207, 206, 0.3);
+}
+
+.repo-versions-compare {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.repo-ver-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.75rem;
+}
+
+.repo-ver-label {
+  color: var(--text-dim);
+  font-size: 0.6875rem;
+}
+
+.repo-version-pill {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-main);
+  border: 1px solid var(--border-subtle);
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+a.repo-version-pill:hover {
+  border-color: var(--primary-cyan);
+  color: var(--primary-cyan);
+}
+
+.repo-version-pill.is-muted {
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.repo-status-pill {
+  font-size: 0.6875rem;
+  padding: 2px 8px;
+  text-transform: none;
+  letter-spacing: 0.01em;
+}
+
+.badge-neutral {
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
+}
+
+.repo-card-error {
+  font-size: 0.75rem;
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
 }
 
 .settings-grid-3 {
@@ -2348,6 +2539,21 @@ body {
     box-sizing: border-box !important;
     gap: 12px !important;
     margin-bottom: 28px !important;
+  }
+
+  .repo-card {
+    padding: 14px !important;
+  }
+
+  .repo-channel-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .repo-versions-compare {
+    width: 100%;
+    justify-content: flex-start;
   }
 
   .app-card {
