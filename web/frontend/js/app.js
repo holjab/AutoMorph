@@ -159,6 +159,7 @@ function setupEventListeners() {
 
   // Manual Base Package Upload Modal Controls
   initUploadPackageModalListeners();
+  initCardMoreMenuListeners();
 
   // Docker Image Update Modal Controls
   document.getElementById('site-update-btn')?.addEventListener('click', openUpdateModal);
@@ -1698,18 +1699,29 @@ function renderConfiguredApps() {
                 <span class="material-symbols-rounded" style="font-size: 16px;">download</span>
               </a>
             ` : ''}
-            <button onclick="openUploadPackageModal('${pkg}')" class="btn btn-secondary btn-sm" title="Upload base APK/XAPK for ${pkg}">
-              <span class="material-symbols-rounded" style="font-size: 16px;">upload</span>
-            </button>
-            <button onclick="navigateToPackageFiles('${pkg}')" class="btn btn-secondary btn-sm" title="Browse files for ${pkg}">
-              <span class="material-symbols-rounded" style="font-size: 16px;">folder_open</span>
-            </button>
             <button onclick="openEditAppModal('${pkg}')" class="btn btn-secondary btn-sm" title="Configure App & Patches">
               <span class="material-symbols-rounded" style="font-size: 16px;">tune</span>
             </button>
-            <button onclick="deleteConfigApp('${pkg}')" class="btn btn-danger btn-sm btn-icon-only" title="Remove from config.yaml">
-              <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
-            </button>
+            <div class="card-more-wrap">
+              <button type="button" id="more-btn-${pkg}" onclick="toggleCardMoreMenu('${pkg}', event)" class="btn btn-secondary btn-sm btn-icon-only" title="More actions for ${pkg}" aria-haspopup="true" aria-expanded="false">
+                <span class="material-symbols-rounded" style="font-size: 16px;">more_vert</span>
+              </button>
+              <div id="more-menu-${pkg}" class="card-more-menu" role="menu" onclick="event.stopPropagation()">
+                <button type="button" class="card-more-item" role="menuitem" onclick="closeAllCardMoreMenus(); openUploadPackageModal('${pkg}')">
+                  <span class="material-symbols-rounded">upload</span>
+                  <span>Upload Base APK / XAPK</span>
+                </button>
+                <button type="button" class="card-more-item" role="menuitem" onclick="closeAllCardMoreMenus(); navigateToPackageFiles('${pkg}')">
+                  <span class="material-symbols-rounded">folder_open</span>
+                  <span>Browse Files</span>
+                </button>
+                <div class="card-more-divider"></div>
+                <button type="button" class="card-more-item danger" role="menuitem" onclick="closeAllCardMoreMenus(); deleteConfigApp('${pkg}')">
+                  <span class="material-symbols-rounded">delete</span>
+                  <span>Remove App</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -6730,6 +6742,53 @@ function copyFdroidRepoUrl() {
   }).catch(() => {
     showToast('Failed to copy URL', 'error');
   });
+}
+
+// ============================================================================
+// Card Overflow Menu (⋮)
+// ============================================================================
+
+function initCardMoreMenuListeners() {
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.card-more-wrap')) {
+      closeAllCardMoreMenus();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeAllCardMoreMenus();
+    }
+  });
+}
+
+function closeAllCardMoreMenus(exceptPkg = null) {
+  document.querySelectorAll('.card-more-menu.open').forEach((menu) => {
+    if (exceptPkg && menu.id === `more-menu-${exceptPkg}`) return;
+    menu.classList.remove('open');
+    menu.closest('.app-card')?.classList.remove('menu-open');
+    const btn = menu.parentElement?.querySelector('[aria-haspopup="true"]');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  });
+}
+
+function toggleCardMoreMenu(pkg, event) {
+  if (event) event.stopPropagation();
+  const menu = document.getElementById(`more-menu-${pkg}`);
+  const btn = document.getElementById(`more-btn-${pkg}`);
+  if (!menu) return;
+
+  const willOpen = !menu.classList.contains('open');
+  closeAllCardMoreMenus(pkg);
+
+  if (willOpen) {
+    menu.classList.add('open');
+    menu.closest('.app-card')?.classList.add('menu-open');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+  } else {
+    menu.classList.remove('open');
+    menu.closest('.app-card')?.classList.remove('menu-open');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
 }
 
 // ============================================================================
