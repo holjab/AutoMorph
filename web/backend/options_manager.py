@@ -1,6 +1,6 @@
 """
 Morphe Patch Options Manager for AutoMorph.
-Handles reading, creating, and updating options files under options/<package>/<owner>_options.json.
+Handles reading, creating, and updating options files under options/<package>/<owner>_options_<channel>.json.
 Provides path validation, atomic file writes, and .bak backups.
 """
 
@@ -80,30 +80,91 @@ def get_app_options_dir(package: str) -> Path:
     return app_dir
 
 
-def get_owner_options_path(package: str, owner: str) -> Path:
+VALID_CHANNELS = ("latest", "pre-release")
+
+
+def normalize_channel(channel: str | None) -> str:
+    return "pre-release" if channel == "pre-release" else "latest"
+
+
+def get_package_repo_channels(package: str) -> tuple[dict[str, str], dict[str, str]]:
+    """
+    Returns (owner_to_channel, url_to_channel) for a package from config.yaml.
+    """
+    owner_channels: dict[str, str] = {}
+    url_channels: dict[str, str] = {}
+    try:
+        from . import config_manager
+        for app_entry in config_manager.get_apps_list():
+            if app_entry.get("package") == package:
+                raw_ch = app_entry.get("repo_channels") or {}
+                for url, ch in raw_ch.items():
+                    norm_ch = normalize_channel(ch)
+                    url_channels[url] = norm_ch
+                    owner_channels[extract_repo_owner(url)] = norm_ch
+                break
+    except Exception as e:
+        logger.debug(f"Could not resolve channels for {package} from config.yaml: {e}")
+    return owner_channels, url_channels
+
+
+def resolve_repo_channel(
+    package: str,
+    owner: str | None = None,
+    repo_url: str | None = None,
+    channel: str | None = None,
+) -> str:
+    if channel in VALID_CHANNELS:
+        return channel
+    owner_channels, url_channels = get_package_repo_channels(package)
+    if repo_url and repo_url in url_channels:
+        return url_channels[repo_url]
+    if owner and owner in owner_channels:
+        return owner_channels[owner]
+    return "latest"
+
+
+def get_owner_options_path(package: str, owner: str, channel: str = "latest") -> Path:
     safe_pkg = validate_safe_name(package, "package")
     safe_owner = validate_safe_name(owner, "owner")
-    return OPTIONS_DIR / safe_pkg / f"{safe_owner}_options.json"
+    safe_channel = normalize_channel(channel)
+    return OPTIONS_DIR / safe_pkg / f"{safe_owner}_options_{safe_channel}.json"
 
 
-def get_app_options(package: str) -> dict[str, Any]:
+def get_app_options(package: str, repo_channels: dict[str, str] | None = None) -> dict[str, Any]:
     """
-    Returns all options files and their parsed contents for a given package.
+    Returns all options files and their parsed contents for a given package,
+    matching the active channel per repo when configured.
     """
     safe_pkg = validate_safe_name(package, "package")
     app_dir = OPTIONS_DIR / safe_pkg
     if not app_dir.is_dir():
         return {"package": safe_pkg, "files": {}}
 
+    owner_channels, _ = get_package_repo_channels(safe_pkg)
+    if repo_channels:
+        for url_or_owner, ch in repo_channels.items():
+            owner_key = extract_repo_owner(url_or_owner) if "://" in str(url_or_owner) or "/" in str(url_or_owner) else str(url_or_owner)
+            owner_channels[owner_key] = normalize_channel(ch)
+
+    options_re = re.compile(r"^(.+)_options_(latest|pre-release)\.json$")
     result: dict[str, Any] = {"package": safe_pkg, "files": {}}
-    for json_file in sorted(app_dir.glob("*_options.json")):
-        if json_file.name.endswith("_merge_options.json"):
+
+    for json_file in sorted(app_dir.glob("*_options_*.json")):
+        if "_merge_options" in json_file.name:
             continue
-        owner = json_file.name.replace("_options.json", "")
+        match = options_re.match(json_file.name)
+        if not match:
+            continue
+        owner, file_channel = match.groups()
+        configured_channel = owner_channels.get(owner)
+        if configured_channel and file_channel != configured_channel:
+            continue
+
         try:
             with json_file.open("r", encoding="utf-8") as f:
                 data = json.load(f)
-            
+
             # Normalize structure: Morphe uses list of blocks [{meta: ..., patches: {...}}]
             patches: dict[str, Any] = {}
             meta: dict[str, Any] = {}
@@ -116,6 +177,7 @@ def get_app_options(package: str) -> dict[str, Any]:
 
             result["files"][owner] = {
                 "owner": owner,
+                "channel": file_channel,
                 "filename": json_file.name,
                 "meta": meta,
                 "patches": patches,
@@ -128,18 +190,19 @@ def get_app_options(package: str) -> dict[str, Any]:
     return result
 
 
-def get_owner_options(package: str, owner: str) -> dict[str, Any] | None:
+def get_owner_options(package: str, owner: str, channel: str | None = None) -> dict[str, Any] | None:
     """
-    Returns the parsed options for a specific package and repo owner.
+    Returns the parsed options for a specific package, repo owner, and channel.
     """
-    file_path = get_owner_options_path(package, owner)
+    resolved_channel = resolve_repo_channel(package, owner=owner, channel=channel)
+    file_path = get_owner_options_path(package, owner, resolved_channel)
     if not file_path.is_file():
         return None
 
     try:
         with file_path.open("r", encoding="utf-8") as f:
             data = json.load(f)
-        
+
         meta = {}
         patches = {}
         if isinstance(data, list) and len(data) > 0 and isinstance(data[-1], dict):
@@ -152,6 +215,7 @@ def get_owner_options(package: str, owner: str) -> dict[str, Any] | None:
         return {
             "package": package,
             "owner": owner,
+            "channel": resolved_channel,
             "filename": file_path.name,
             "meta": meta,
             "patches": patches,
@@ -161,35 +225,44 @@ def get_owner_options(package: str, owner: str) -> dict[str, Any] | None:
         raise
 
 
-def save_owner_options(package: str, owner: str, patches: dict[str, Any], meta: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Saves options/<package>/<owner>_options.json directly."""
+def save_owner_options(
+    package: str,
+    owner: str,
+    patches: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+    channel: str | None = None,
+) -> dict[str, Any]:
+    """Saves options/<package>/<owner>_options_<channel>.json directly."""
     safe_pkg = validate_safe_name(package, "package")
     safe_owner = validate_safe_name(owner, "owner")
     app_dir = get_app_options_dir(safe_pkg)
     app_dir.mkdir(parents=True, exist_ok=True)
-    target_path = app_dir / f"{safe_owner}_options.json"
+
+    repo_url = meta.get("repo") if isinstance(meta, dict) else None
+    explicit_ch = channel or (meta.get("channel") if isinstance(meta, dict) else None)
+    resolved_channel = resolve_repo_channel(safe_pkg, owner=safe_owner, repo_url=repo_url, channel=explicit_ch)
+    target_path = get_owner_options_path(safe_pkg, safe_owner, resolved_channel)
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     # If the file does not exist, first try running options-create via Morphe CLI workflow
     if not target_path.is_file():
-        repo_url = meta.get("repo") if isinstance(meta, dict) else None
         mpp = None
         if repo_url and isinstance(repo_url, str):
             try:
                 r_owner, r_name = extract_repo_info(repo_url)
-                mpp = find_cached_mpp(r_owner, r_name)
+                mpp = find_cached_mpp(r_owner, r_name, channel=resolved_channel)
             except Exception:
                 pass
         if not mpp:
-            mpp = find_any_cached_mpp_for_owner(safe_owner)
+            mpp = find_any_cached_mpp_for_owner(safe_owner, channel=resolved_channel)
 
         if mpp:
-            logger.info(f"Target options file missing for {safe_pkg}/{safe_owner}. Generating via morphe options-create using {mpp.name}...")
+            logger.info(f"Target options file missing for {safe_pkg}/{safe_owner} ({resolved_channel}). Generating via morphe options-create using {mpp.name}...")
             generate_options_via_cli(mpp, safe_pkg, target_path)
         elif repo_url and isinstance(repo_url, str):
             try:
-                ensure_app_options(safe_pkg, repos=[repo_url])
+                ensure_app_options(safe_pkg, repos=[repo_url], repo_channels={repo_url: resolved_channel})
             except Exception as e:
                 logger.warning(f"Could not auto-generate options via ensure_app_options for {safe_pkg}/{safe_owner}: {e}")
 
@@ -252,12 +325,13 @@ def save_owner_options(package: str, owner: str, patches: dict[str, Any], meta: 
         json.dump(payload, f, indent=4, ensure_ascii=False)
         f.write("\n")
 
-    logger.info(f"Saved options for {safe_pkg}/{safe_owner} successfully ({len(patches)} patches).")
+    logger.info(f"Saved options for {safe_pkg}/{safe_owner} ({resolved_channel}) successfully ({len(patches)} patches).")
 
     return {
         "status": "success",
         "package": safe_pkg,
         "owner": safe_owner,
+        "channel": resolved_channel,
         "patch_count": len(patches),
         "enabled_count": sum(1 for p in patches.values() if isinstance(p, dict) and p.get("enabled") is True),
         "updated_at": now_iso,
@@ -276,8 +350,9 @@ def get_morphe_jar_path() -> Path | None:
     return None
 
 
-def find_cached_mpp(owner: str, repo_name: str, log_fn: Any = None) -> Path | None:
-    """Tier 2: Checks if a .mpp or .jar bundle is already cached locally."""
+def find_cached_mpp(owner: str, repo_name: str, channel: str = "latest", log_fn: Any = None) -> Path | None:
+    """Tier 2: Checks if a channel-matching .mpp or .jar bundle is already cached locally."""
+    safe_channel = normalize_channel(channel)
     repo_dir = PATCHES_CACHE_DIR / f"{owner}-{repo_name}"
     if not repo_dir.is_dir() and PATCHES_CACHE_DIR.is_dir():
         # Case-insensitive directory lookup fallback on Linux
@@ -291,40 +366,29 @@ def find_cached_mpp(owner: str, repo_name: str, log_fn: Any = None) -> Path | No
             log_fn(f"[Cache] No local directory found for {owner}-{repo_name}")
         return None
 
+    bundle_pattern = re.compile(rf"^\d+(?:\.\d+)*_{re.escape(safe_channel)}_.+\.(?:mpp|jar)$")
     for item in sorted(repo_dir.iterdir(), reverse=True):
         if not item.is_file():
             continue
-        # Direct match for .mpp or .jar
-        if item.suffix in (".mpp", ".jar"):
+        if bundle_pattern.match(item.name):
             if log_fn:
-                log_fn(f"[Cache] Found cached patch bundle '{item.name}' ({item.stat().st_size:,} bytes)")
+                log_fn(f"[Cache] Found cached {safe_channel} bundle '{item.name}' ({item.stat().st_size:,} bytes)")
             return item
-        # Recover interrupted/downloaded .tmp file if size is valid
-        if item.suffix == ".tmp" and item.stat().st_size > 1024:
-            target_mpp = item.with_suffix(".mpp")
-            try:
-                item.rename(target_mpp)
-                if log_fn:
-                    log_fn(f"[Cache] Recovered cached bundle: renamed '{item.name}' -> '{target_mpp.name}' ({target_mpp.stat().st_size:,} bytes)")
-                return target_mpp
-            except Exception as e:
-                logger.warning(f"Could not rename {item.name}: {e}")
-                return item
 
     if log_fn:
-        log_fn(f"[Cache] No cached .mpp or .jar found in {repo_dir.name}")
+        log_fn(f"[Cache] No cached {safe_channel} .mpp or .jar found in {repo_dir.name}")
     return None
 
 
-def find_any_cached_mpp_for_owner(owner: str, log_fn: Any = None) -> Path | None:
-    """Finds any cached .mpp or .jar bundle in PATCHES_CACHE_DIR matching owner."""
+def find_any_cached_mpp_for_owner(owner: str, channel: str = "latest", log_fn: Any = None) -> Path | None:
+    """Finds any cached .mpp or .jar bundle in PATCHES_CACHE_DIR matching owner and channel."""
     safe_owner = owner.lower().strip()
     if not PATCHES_CACHE_DIR.is_dir():
         return None
     for item in sorted(PATCHES_CACHE_DIR.iterdir()):
         if item.is_dir() and item.name.lower().startswith(f"{safe_owner}-"):
             repo_name = item.name[len(safe_owner) + 1:]
-            mpp = find_cached_mpp(owner, repo_name, log_fn=log_fn)
+            mpp = find_cached_mpp(owner, repo_name, channel=channel, log_fn=log_fn)
             if mpp:
                 return mpp
     return None
@@ -364,8 +428,9 @@ def sanitize_options_blocks(existing_data: Any) -> list[dict[str, Any]]:
     return valid_blocks
 
 
-def download_repo_mpp(owner: str, repo_name: str, log_fn: Any = None) -> Path | None:
-    """Tier 3: Downloads the latest .mpp or .jar release asset from GitHub for owner/repo_name."""
+def download_repo_mpp(owner: str, repo_name: str, channel: str = "latest", log_fn: Any = None) -> Path | None:
+    """Tier 3: Downloads the latest or pre-release .mpp/.jar release asset from GitHub."""
+    safe_channel = normalize_channel(channel)
     headers = {
         "User-Agent": "AutoMorphOptionsFetcher",
         "Accept": "application/vnd.github+json",
@@ -374,9 +439,13 @@ def download_repo_mpp(owner: str, repo_name: str, log_fn: Any = None) -> Path | 
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    api_url = f"https://api.github.com/repos/{owner}/{repo_name}/releases/latest"
+    if safe_channel == "pre-release":
+        api_url = f"https://api.github.com/repos/{owner}/{repo_name}/releases"
+    else:
+        api_url = f"https://api.github.com/repos/{owner}/{repo_name}/releases/latest"
+
     if log_fn:
-        log_fn(f"[GitHub] Querying latest release from {owner}/{repo_name}...")
+        log_fn(f"[GitHub] Querying {safe_channel} release from {owner}/{repo_name}...")
 
     try:
         res = requests.get(api_url, headers=headers, timeout=12)
@@ -387,8 +456,13 @@ def download_repo_mpp(owner: str, repo_name: str, log_fn: Any = None) -> Path | 
                 log_fn(f"[GitHub] Warning: {msg}")
             return None
 
-        data = res.json()
-        tag_name = data.get("tag_name", "latest")
+        raw_json = res.json()
+        if safe_channel == "pre-release":
+            data = raw_json[0] if isinstance(raw_json, list) and raw_json else {}
+        else:
+            data = raw_json if isinstance(raw_json, dict) else {}
+
+        tag_name = data.get("tag_name", "0.0.0")
         assets = data.get("assets", [])
 
         # Look for .mpp first, then .jar
@@ -407,12 +481,15 @@ def download_repo_mpp(owner: str, repo_name: str, log_fn: Any = None) -> Path | 
         file_name = mpp_asset.get("name")
         asset_size = mpp_asset.get("size", 0)
 
+        ver_digits = re.findall(r"\d+", str(tag_name))
+        ver_id = ".".join(ver_digits) if ver_digits else str(tag_name).lstrip("v")
+
         target_dir = PATCHES_CACHE_DIR / f"{owner}-{repo_name}"
         target_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = target_dir / f"{tag_name}__{file_name}"
+        dest_path = target_dir / f"{ver_id}_{safe_channel}_{file_name}"
 
         if log_fn:
-            log_fn(f"[GitHub] Downloading '{file_name}' ({asset_size:,} bytes) from {tag_name}...")
+            log_fn(f"[GitHub] Downloading '{file_name}' ({asset_size:,} bytes) from {tag_name} ({safe_channel})...")
 
         with requests.get(download_url, headers={"User-Agent": "AutoMorphDownloader"}, stream=True, timeout=90) as r:
             r.raise_for_status()
@@ -422,9 +499,10 @@ def download_repo_mpp(owner: str, repo_name: str, log_fn: Any = None) -> Path | 
                     f.write(chunk)
             tmp_dest.replace(dest_path)
 
-        # Clear older files in cache dir
+        # Clear older files for this channel in cache dir (preserve the other channel)
+        channel_pattern = re.compile(rf"^\d+(?:\.\d+)*_{re.escape(safe_channel)}_.+\.(?:mpp|jar)$")
         for item in target_dir.iterdir():
-            if item.is_file() and item != dest_path:
+            if item.is_file() and item != dest_path and channel_pattern.match(item.name):
                 try:
                     item.unlink(missing_ok=True)
                 except Exception:
@@ -502,7 +580,12 @@ def generate_options_via_cli(mpp_path: Path, package: str, target_file: Path, lo
         return False
 
 
-def ensure_app_options(package: str, repos: list[str] | None = None, force: bool = False) -> dict[str, Any]:
+def ensure_app_options(
+    package: str,
+    repos: list[str | dict[str, Any]] | None = None,
+    force: bool = False,
+    repo_channels: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """
     Ensures options files exist for package across specified repos by running options-create directly.
     """
@@ -559,9 +642,20 @@ def ensure_app_options(package: str, repos: list[str] | None = None, force: bool
     if not repos:
         log("Warning: No repositories specified or configured for this application.")
 
-    valid_urls = [r.strip() for r in (repos or []) if isinstance(r, str) and r.strip()]
+    provided_channels = repo_channels or {}
+    repo_targets: list[tuple[str, str]] = []
+    for r in (repos or []):
+        if isinstance(r, dict):
+            url = str(r.get("url") or "").strip()
+            if url:
+                ch = "pre-release" if r.get("pre-release") else normalize_channel(provided_channels.get(url))
+                repo_targets.append((url, ch))
+        elif isinstance(r, str) and r.strip():
+            url = r.strip()
+            ch = resolve_repo_channel(safe_pkg, repo_url=url, channel=provided_channels.get(url))
+            repo_targets.append((url, ch))
 
-    def process_single_repo(clean_url: str) -> tuple[str, dict[str, str], list[str]]:
+    def process_single_repo(clean_url: str, channel: str) -> tuple[str, dict[str, str], list[str]]:
         repo_logs: list[str] = []
         def sub_log(msg: str):
             tz_obj = None
@@ -579,44 +673,44 @@ def ensure_app_options(package: str, repos: list[str] | None = None, force: bool
 
         try:
             owner, repo_name = extract_repo_info(clean_url)
-            target_path = get_owner_options_path(safe_pkg, owner)
+            target_path = get_owner_options_path(safe_pkg, owner, channel)
         except Exception as e:
             sub_log(f"Error parsing repository URL '{clean_url}': {e}")
             return "error", {"status": "error", "error": str(e)}, repo_logs
 
-        sub_log(f"--- Processing repository: {owner}/{repo_name} ---")
+        sub_log(f"--- Processing repository: {owner}/{repo_name} ({channel}) ---")
 
         if not force and target_path.is_file() and target_path.stat().st_size > 10:
             sub_log(f"[Options File] Options file already exists: {target_path.name}. Reusing.")
-            return owner, {"status": "existing", "source": "options_file"}, repo_logs
+            return owner, {"status": "existing", "source": "options_file", "channel": channel}, repo_logs
 
         # Check local cached bundle first
-        cached_mpp = find_cached_mpp(owner, repo_name, log_fn=sub_log)
+        cached_mpp = find_cached_mpp(owner, repo_name, channel=channel, log_fn=sub_log)
         if cached_mpp:
             sub_log(f"[Local Bundle] Found cached bundle '{cached_mpp.name}'. Running options-create...")
             if generate_options_via_cli(cached_mpp, safe_pkg, target_path, log_fn=sub_log):
-                return owner, {"status": "generated", "source": "cached_mpp"}, repo_logs
+                return owner, {"status": "generated", "source": "cached_mpp", "channel": channel}, repo_logs
 
         # Download bundle from release
-        sub_log(f"[Network] Downloading release bundle for {owner}/{repo_name}...")
-        downloaded_mpp = download_repo_mpp(owner, repo_name, log_fn=sub_log)
+        sub_log(f"[Network] Downloading {channel} release bundle for {owner}/{repo_name}...")
+        downloaded_mpp = download_repo_mpp(owner, repo_name, channel=channel, log_fn=sub_log)
         if downloaded_mpp:
             sub_log(f"[Network] Obtained '{downloaded_mpp.name}'. Running options-create...")
             if generate_options_via_cli(downloaded_mpp, safe_pkg, target_path, log_fn=sub_log):
-                return owner, {"status": "generated", "source": "downloaded_mpp"}, repo_logs
+                return owner, {"status": "generated", "source": "downloaded_mpp", "channel": channel}, repo_logs
 
-        return owner, {"status": "not_found", "source": "none"}, repo_logs
+        return owner, {"status": "not_found", "source": "none", "channel": channel}, repo_logs
 
     repo_statuses: dict[str, Any] = {}
-    if len(valid_urls) <= 1:
-        for u in valid_urls:
-            owner, status_info, r_logs = process_single_repo(u)
+    if len(repo_targets) <= 1:
+        for u, ch in repo_targets:
+            owner, status_info, r_logs = process_single_repo(u, ch)
             if owner != "error":
                 repo_statuses[owner] = status_info
             logs.extend(r_logs)
     else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(valid_urls))) as executor:
-            future_to_url = {executor.submit(process_single_repo, u): u for u in valid_urls}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(repo_targets))) as executor:
+            future_to_url = {executor.submit(process_single_repo, u, ch): u for u, ch in repo_targets}
             for future in concurrent.futures.as_completed(future_to_url):
                 try:
                     owner, status_info, r_logs = future.result()
@@ -626,7 +720,8 @@ def ensure_app_options(package: str, repos: list[str] | None = None, force: bool
                 except Exception as ex:
                     log(f"Error processing repo {future_to_url[future]}: {ex}")
 
-    result = get_app_options(safe_pkg)
+    effective_channels = {u: ch for u, ch in repo_targets}
+    result = get_app_options(safe_pkg, repo_channels=effective_channels)
     result["repo_statuses"] = repo_statuses
     result["logs"] = logs
 

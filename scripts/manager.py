@@ -44,13 +44,18 @@ class Patched:
             
             if applied_patches_res:  
                 if bundles:
-                    for r in details['repos']:
-                        cached_mpp_path = self.repo_details[r]['cached_repo']['cached_mpp_path']
-                        sha = self.repo_details[r].get("sha")
-                        if not sha:
+                    for r, ch in details['repos'].items():
+                        cached_repos = self.repo_details[r].get('cached_repos', {})
+                        cached_mpp_path = cached_repos.get(ch) or next(iter(cached_repos.values()), None)
+                        shas = self.repo_details[r].setdefault("shas", {})
+                        sha = shas.get(ch)
+
+                        if not sha and cached_mpp_path:
                             sha = self.make_sha(cached_mpp_path)
-                            self.repo_details[r]["sha"] = sha
-                        target_shas[sha] = r
+                            shas[ch] = sha
+
+                        if sha:
+                            target_shas[sha] = r
 
                 for patch_name in applied_patches_res:
                     repo = None
@@ -155,6 +160,7 @@ class Patched:
                 'applied_patches': applied_patches,
                 'patch_aliases': patch_aliases,
                 'repos': list(details['repos']),
+                'channels': dict(details['repos']),
                 'strat': details['strat'],
                 'attempt': details['attempt'],
                 'morphe_desktop_version': morphe_version
@@ -507,6 +513,7 @@ def remake_patched(project_root: Path, base_url: str, patched_json: Path, patche
                     "applied_patches": {},
                     "patch_aliases": {},
                     "repos": [],
+                    'channels': {},
                     "strat": 1,
                     "attempt": 1,
                     "morphe_desktop_version": rec.get("patchedWithMorpheVersion", "Unknown"),

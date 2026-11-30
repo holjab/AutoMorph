@@ -77,7 +77,8 @@ if (PROJECT_ROOT / ".env").is_file():
 class AppConfigRequest(BaseModel):
     package: str
     package_name: str | None = None
-    repos: list[str] = []
+    repos: list[str | dict[str, Any]] = []
+    repo_channels: dict[str, str] = {}
     patch_aliases: list[dict[str, Any]] = []
     override_arch: str | None = None
     architecture: str | None = None
@@ -103,7 +104,8 @@ class OptionsSaveRequest(BaseModel):
 
 
 class DownloadOptionsRequest(BaseModel):
-    repos: list[str] = []
+    repos: list[str | dict[str, Any]] = []
+    repo_channels: dict[str, str] = {}
     force: bool = False
 
 
@@ -344,7 +346,7 @@ async def startup_event() -> None:
     # Ensure default config.yaml and app_sources.yaml exist
     config_manager.ensure_config_exists()
 
-    # Check and migrate legacy patched.json schema if present (pre-v1.0 migration)
+    # Check and migrate legacy patched.json and config.yaml schemas if present (pre-v1.0 migration)
     try:
         scripts_dir = str(PROJECT_ROOT / "scripts")
         if scripts_dir not in sys.path:
@@ -355,6 +357,15 @@ async def startup_event() -> None:
             migrate_patched_json.migrate_patched_json(patched_json_file)
     except Exception as e:
         logger.warning(f"Could not check/migrate patched.json on startup: {e}")
+
+    try:
+        import migrate_config_yaml
+        config_yaml_file = PROJECT_ROOT / "tools" / "automorph-data" / "config.yaml"
+        options_dir = PROJECT_ROOT / "tools" / "automorph-data" / "options"
+        if config_yaml_file.is_file():
+            migrate_config_yaml.migrate_all(config_yaml_file, options_dir)
+    except Exception as e:
+        logger.warning(f"Could not check/migrate config.yaml on startup: {e}")
 
     # Apply configured system timezone
     config_manager.apply_timezone()
@@ -427,8 +438,9 @@ async def get_status() -> dict[str, Any]:
         for p in packages:
             if isinstance(p, dict):
                 for r in p.get("repos", []):
-                    if r and isinstance(r, str):
-                        all_repos.add(r.strip())
+                    url = r.get("url") if isinstance(r, dict) else None
+                    if url and isinstance(url, str):
+                        all_repos.add(url.strip())
         repos_count = len(all_repos)
     except Exception:
         configured_apps_count = 0
@@ -622,9 +634,9 @@ async def get_app_options(package: str) -> dict[str, Any]:
 
 
 @app.get("/api/options/{package}/{owner}")
-async def get_owner_options(package: str, owner: str) -> dict[str, Any]:
+async def get_owner_options(package: str, owner: str, channel: str | None = None) -> dict[str, Any]:
     try:
-        opt = options_manager.get_owner_options(package, owner)
+        opt = options_manager.get_owner_options(package, owner, channel=channel)
         if opt is None:
             raise HTTPException(status_code=404, detail=f"No options found for {package}/{owner}")
         return opt
@@ -643,8 +655,15 @@ async def get_owner_options(package: str, owner: str) -> dict[str, Any]:
 async def download_server_options(package: str, req: DownloadOptionsRequest | None = None) -> dict[str, Any]:
     try:
         repos = req.repos if req else []
+        repo_channels = req.repo_channels if req else {}
         force = req.force if req else False
-        res = await asyncio.to_thread(options_manager.ensure_app_options, package, repos=repos, force=force)
+        res = await asyncio.to_thread(
+            options_manager.ensure_app_options,
+            package,
+            repos=repos,
+            force=force,
+            repo_channels=repo_channels,
+        )
         return res
     except Exception as e:
         logger.error(f"Error ensuring options on server for {package}: {e}", exc_info=True)
@@ -659,12 +678,13 @@ async def download_server_options(package: str, req: DownloadOptionsRequest | No
 
 
 @app.post("/api/options/{package}/{owner}")
-async def save_owner_options(package: str, owner: str, req: dict[str, Any]) -> dict[str, Any]:
+async def save_owner_options(package: str, owner: str, req: dict[str, Any], channel: str | None = None) -> dict[str, Any]:
     try:
 
         patches = req.get("patches", {}) if isinstance(req, dict) else {}
         meta = req.get("meta") if isinstance(req, dict) else None
-        return options_manager.save_owner_options(package, owner, patches, meta)
+        req_channel = channel or (req.get("channel") if isinstance(req, dict) else None)
+        return options_manager.save_owner_options(package, owner, patches, meta, channel=req_channel)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:

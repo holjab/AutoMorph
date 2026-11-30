@@ -12,6 +12,10 @@ import sys
 import apkpure_fetcher
 import logging
 import manager
+try:
+    from migrate_config_yaml import migrate_all as migrate_config_and_options
+except ImportError:
+    migrate_config_and_options = None
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +50,6 @@ def main(project_root: Path, conf: dict) -> None:
                 target_repos = detailed_app_list[target_pkg]['repos']
                 detailed_app_list = {target_pkg: detailed_app_list[target_pkg]}
                 repo_details = {r: details for r, details in repo_details.items() if r in target_repos}
-                override_repo = detailed_app_list.get('override_repo')
             else:
                 logger.warning(f"[!] Target package '{target_pkg}' not found in configured apps list.")
         
@@ -148,12 +151,10 @@ def check_env(project_root: Path):
 
 def parse_yaml(conf: dict) -> tuple: 
     low_spec_mode = conf.get("low_spec_mode", False)
-    # architecture = conf["architecture"]
     striplibs = conf["striplibs"]
     max_original_packages = conf.get('max_original_packages')
     max_patched_packages = conf.get('max_patched_packages')
     global_arch = conf.get("architecture", None)
-
     detailed_app_list = {}
     repo_details = {}
 
@@ -163,6 +164,7 @@ def parse_yaml(conf: dict) -> tuple:
             continue
 
         aliase_map = {}
+        reps = {}
         package_name = package.get('package_name')
         repos = package.get('repos') or []
         patch_aliases = package.get('patch_aliases') or []
@@ -177,9 +179,10 @@ def parse_yaml(conf: dict) -> tuple:
                 if al:
                     aliase_map[al] = aliase_name
 
-        for repo in repos:
+        for r in repos:
+            repo = r['url']            
             match = re.findall(r"https://(.+?).com/(.+?)/(.+)", repo)
-
+            
             if not match:
                 logger.warning(f"[!] Invalid GitHub or GitLab URL: {repo}")
                 continue
@@ -187,9 +190,20 @@ def parse_yaml(conf: dict) -> tuple:
             repo_type = match[0][0]
             owner = match[0][1]
             repo_name = match[0][2]
-            repo_details[repo] = {'owner': owner, 'repo_name': repo_name, 'repo_type': repo_type}
+            channel = 'pre-release' if r.get('pre-release') else 'latest'
+            reps[repo] = channel
+            
+            repo_details.setdefault(repo, {
+                'owner': owner,
+                'repo_name': repo_name,
+                'repo_type': repo_type,
+                'channels': {}
+            })
 
-        detailed_app_list.setdefault(package_name, {}).update({'repos': repos, 'patch_aliases': aliase_map, 'override_arch': override_arch}) 
+            channel_key = 'pre-release' if r.get('pre-release') else 'latest'
+            repo_details[repo]['channels'][channel_key] = True
+
+        detailed_app_list.setdefault(package_name, {}).update({'repos': reps, 'patch_aliases': aliase_map, 'override_arch': override_arch}) 
 
     return striplibs, detailed_app_list, repo_details, low_spec_mode, max_original_packages, max_patched_packages, global_arch
 
@@ -261,6 +275,7 @@ def check_patched_version(package_req: dict | list, patched: Path, sources: Path
 
             logger.info(f" └── {filename} does not exist. Added to needs patching list.")
             target_versions[version_tup] = {'version_str': version, 'version_code': target_vc}
+            first_it = False
 
         if target_versions:
             sorted_target_versions = dict(sorted(target_versions.items(), key=lambda item: item[0], reverse=True))
@@ -317,7 +332,16 @@ def patch_piepline(package_name: str, details: dict, downloader: Downloader, mor
         if not patch_list:
             logger.warning(f" └── [!] Base APK download/verification failed for v{target_version}.")
             failed_downloads.add(target_version)
-            attempt_details.append({"version": target_version, "run": run, "stage": "Download / Verification", "reason": dl_reason or f"Base APK download/verification failed for v{target_version}"})
+
+            attempt_details.append(
+                {
+                    "version": target_version, 
+                    "run": run, 
+                    "stage": "Download / Verification", 
+                    "reason": dl_reason or f"Base APK download/verification failed for v{target_version}"
+                }
+            )
+
             patch_attempt += 1
             continue
 
@@ -334,11 +358,31 @@ def patch_piepline(package_name: str, details: dict, downloader: Downloader, mor
         
         if result:
             winning_attempt = (patch_attempt + 1) if run == 1 else (patch_attempt - len(targets) + 1)
-            patched = {'version_name': target_version, 'arch': arch, 'repos': repos, 'strat': run, 'attempt': winning_attempt, 'options': options_to_use, 'output_dest': dest, 'results_dest': patch_reason, 'package': package, 'time': time}
+
+            patched = {
+                'version_name': target_version, 
+                'arch': arch,
+                'repos': repos, 
+                'strat': run, 
+                'attempt': winning_attempt, 
+                'options': options_to_use, 
+                'output_dest': dest, 
+                'results_dest': patch_reason, 
+                'package': package, 
+                'time': time
+            }
+            
             return True, attempt_details, patched
 
-        attempt_details.append({'version': target_version, 'run': run, 'stage': "Morphe Patching", 'reason': patch_reason or ("Incompatible bytecode" if run == 1 else "Fallback patch failure")})
-
+        attempt_details.append(
+            {
+            'version': target_version, 
+            'run': run, 
+            'stage': "Morphe Patching", 
+            'reason': patch_reason or ("Incompatible bytecode" if run == 1 else "Fallback patch failure")
+            }
+        )
+            
         if run == 1:
             if dest == "one_repo" and len(targets) == 1:
                 logger.warning(f"\n[✗] Only attempt failed for {package_name} when attempting all enabled patches. No other versions to try.")
@@ -365,6 +409,9 @@ if __name__ == "__main__":
 
     if not config_file.is_file():
         raise FileNotFoundError(f"config.yaml not found at: {config_file}")
+
+    if migrate_config_and_options:
+        migrate_config_and_options(config_file, project_root / "tools" / "automorph-data" / "options")
     
     with config_file.open("r", encoding="utf-8") as f:
       conf = yaml.safe_load(f) or {}
