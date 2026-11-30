@@ -2177,6 +2177,43 @@ a.repo-version-pill:hover {
   letter-spacing: 0.01em;
 }
 
+button.btn-repo-update {
+  cursor: pointer;
+  font-family: inherit;
+  transition: var(--transition);
+}
+
+button.btn-repo-update:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: rgba(245, 158, 11, 0.55);
+  transform: translateY(-1px);
+  box-shadow: 0 2px 8px rgba(245, 158, 11, 0.2);
+}
+
+button.btn-repo-update:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+.btn-repo-update-all {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.btn-repo-update-all:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(245, 158, 11, 0.2);
+}
+
+.btn-repo-update-all:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+
 .badge-neutral {
   background: rgba(148, 163, 184, 0.12);
   color: var(--text-muted);

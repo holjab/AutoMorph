@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import concurrent.futures
 from datetime import datetime, timezone
+import json
 import logging
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ logger = logging.getLogger("automorph.repo_versions")
 
 PROJECT_ROOT = Path(os.getenv("AUTOMORPH_ROOT", Path(__file__).resolve().parent.parent.parent))
 PATCHES_CACHE_DIR = PROJECT_ROOT / "tools" / "morphe-data" / "patches"
+REPO_VERSIONS_JSON = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "repo_versions.json"
 
 CACHE_TTL_SECONDS = 1800.0  # 30 minutes
 FORCE_COOLDOWN_SECONDS = 60.0  # 60s cooldown for manual 'Check Updates'
@@ -636,10 +638,154 @@ def _assemble_response(
         "summary": {
             "total_repos": len(repos_payload),
             "updates_available": updates_count,
+            "updatable_channels": sum(
+                1
+                for repo_info in repos_payload.values()
+                for ch_info in repo_info.get("channels", {}).values()
+                if ch_info.get("update_available") is True
+            ),
             "errors": errors_count,
         },
         "checked_at": checked_at,
         "cached": cached,
         "cooldown": cooldown,
         "cooldown_remaining": cooldown_remaining,
+    }
+
+
+def _update_repo_versions_state(repo_url: str, channel: str, ver_digits: list[str]) -> None:
+    """Updates tools/automorph-data/state/repo_versions.json for the downloaded repo/channel."""
+    if not ver_digits:
+        return
+
+    data: dict[str, Any] = {}
+    if REPO_VERSIONS_JSON.is_file():
+        try:
+            with REPO_VERSIONS_JSON.open("r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = {k: v for k, v in loaded.items() if isinstance(v, dict)}
+        except (OSError, json.JSONDecodeError):
+            data = {}
+
+    REPO_VERSIONS_JSON.parent.mkdir(parents=True, exist_ok=True)
+    if not isinstance(data.get(repo_url), dict):
+        data[repo_url] = {}
+    data[repo_url][channel] = ver_digits
+
+    tmp_json = REPO_VERSIONS_JSON.with_suffix(".tmp")
+    with tmp_json.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    tmp_json.replace(REPO_VERSIONS_JSON)
+
+
+def _prune_old_bundles(target_dir: Path, keep_path: Path, channel: str) -> None:
+    channel_pattern = re.compile(rf"^\d+(?:\.\d+)*_{re.escape(channel)}_.+\.(?:mpp|jar)$")
+    legacy_pattern = re.compile(r"^v?\d+(?:\.\d+)*__.*\.mpp$")
+    for item in target_dir.iterdir():
+        if item.is_file() and item != keep_path and (channel_pattern.match(item.name) or legacy_pattern.match(item.name)):
+            item.unlink(missing_ok=True)
+
+
+def _download_gitlab_bundle(owner: str, repo_name: str, channel: str) -> Path:
+    project_path = urllib.parse.quote(f"{owner}/{repo_name}", safe="")
+    res = requests.get(
+        f"https://gitlab.com/api/v4/projects/{project_path}/releases",
+        headers={"User-Agent": "AutoMorph-RepoDownloader", "Accept": "application/json"},
+        timeout=15,
+    )
+    res.raise_for_status()
+    releases = res.json()
+    if not isinstance(releases, list) or not releases:
+        raise RuntimeError(f"No releases found for GitLab repository {owner}/{repo_name}.")
+
+    tag_name = str(releases[0].get("tag_name") or "").strip()
+    links = (releases[0].get("assets") or {}).get("links") or []
+    asset = next((a for a in links if str(a.get("name", "")).endswith(".mpp")), None) or next(
+        (a for a in links if str(a.get("name", "")).endswith(".jar") and "patch" in str(a.get("name", "")).lower()),
+        None,
+    )
+    dl_url = (asset.get("direct_asset_url") or asset.get("url")) if isinstance(asset, dict) else None
+    if not asset or not dl_url:
+        raise RuntimeError(f"No .mpp or patch .jar asset found in GitLab release '{tag_name}'.")
+
+    ver_id = ".".join(re.findall(r"\d+", tag_name)) or tag_name.lstrip("v").strip()
+    target_dir = PATCHES_CACHE_DIR / f"{owner.replace('/', '-')}-{repo_name}"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = target_dir / f"{ver_id}_{channel}_{asset['name']}"
+    tmp_path = dest_path.with_suffix(".tmp")
+    try:
+        with requests.get(str(dl_url), headers={"User-Agent": "AutoMorph-RepoDownloader"}, stream=True, timeout=90) as r:
+            r.raise_for_status()
+            with tmp_path.open("wb") as f:
+                for chunk in r.iter_content(chunk_size=131072):
+                    if chunk:
+                        f.write(chunk)
+        tmp_path.replace(dest_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    _prune_old_bundles(target_dir, dest_path, channel)
+    return dest_path
+
+
+def download_repo_bundle(repo_url: str, channel: str = "latest") -> dict[str, Any]:
+    """Downloads the latest .mpp/.jar release bundle for a repo/channel and updates repo_versions.json."""
+    norm_channel = "pre-release" if channel == "pre-release" else "latest"
+    parsed = parse_repo_url(repo_url)
+    if not parsed:
+        raise ValueError(f"Invalid repository URL: '{repo_url}'")
+
+    host, owner, repo_name = parsed["host"], parsed["owner"], parsed["repo_name"]
+    if host == "github":
+        dest_path = options_manager.download_repo_mpp(owner, repo_name, channel=norm_channel)
+        if not dest_path:
+            raise RuntimeError(f"Failed downloading {norm_channel} bundle for {owner}/{repo_name}.")
+    elif host == "gitlab":
+        dest_path = _download_gitlab_bundle(owner, repo_name, norm_channel)
+    else:
+        raise ValueError(f"Unsupported repository host for '{owner}/{repo_name}'.")
+
+    ver_id = dest_path.name.split("_", 1)[0]
+    _update_repo_versions_state(repo_url.strip(), norm_channel, re.findall(r"\d+", ver_id))
+    return {
+        "success": True,
+        "repo_url": repo_url.strip(),
+        "channel": norm_channel,
+        "version": ver_id,
+        "filename": dest_path.name,
+    }
+
+
+def download_all_repo_updates() -> dict[str, Any]:
+    """
+    Downloads all cached repo/channel bundles that currently have an upstream update available.
+    """
+    current = check_repo_versions(force=False)
+    pending: list[tuple[str, str]] = []
+    for repo_url, repo_info in (current.get("repos") or {}).items():
+        channels = repo_info.get("channels") or {}
+        for ch_key in ("latest", "pre-release"):
+            ch_info = channels.get(ch_key) or {}
+            if ch_info.get("update_available") is True:
+                pending.append((repo_url, ch_key))
+
+    updated: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    for repo_url, ch_key in pending:
+        try:
+            res = download_repo_bundle(repo_url, ch_key)
+            updated.append(res)
+        except Exception as e:
+            logger.warning(f"Failed updating {repo_url} ({ch_key}): {e}")
+            failed.append({"repo_url": repo_url, "channel": ch_key, "error": str(e)})
+
+    refreshed = check_repo_versions(force=False)
+    return {
+        "status": "success" if not failed else ("partial" if updated else "failed"),
+        "updated": updated,
+        "failed": failed,
+        "versions": refreshed,
     }

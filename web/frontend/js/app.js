@@ -27,6 +27,8 @@ const state = {
   updateInfo: null,
   repoVersions: null,
   repoVersionsLoading: false,
+  downloadingRepoKeys: new Set(),
+  updatingAllRepos: false,
 
   wizard: {
     step: 1,
@@ -533,6 +535,7 @@ function setupEventListeners() {
   // Repos Tab Actions
   document.getElementById('btn-add-repo')?.addEventListener('click', promptAddGlobalRepo);
   document.getElementById('btn-check-repo-updates')?.addEventListener('click', () => checkRepoVersions(true));
+  document.getElementById('btn-update-all-repos')?.addEventListener('click', downloadAllRepoUpdates);
 
   // Discover Available Patches Modal Actions
   document.getElementById('btn-patch-fetch-close')?.addEventListener('click', closePatchFetchModal);
@@ -1850,6 +1853,60 @@ function extractRepoOwner(repoUrl) {
 // ---------------------------------------------------------------------------
 // Global Patch Repositories View & Version Tracking
 // ---------------------------------------------------------------------------
+function updateRepoUpdateControls(data) {
+  const badgeEl = document.getElementById('repos-update-badge');
+  const updatesCount = data?.summary?.updates_available || 0;
+  if (badgeEl) {
+    if (updatesCount > 0) {
+      badgeEl.textContent = String(updatesCount);
+      badgeEl.title = `${updatesCount} patch repositor${updatesCount === 1 ? 'y has' : 'ies have'} an update available`;
+      badgeEl.classList.remove('hidden');
+    } else {
+      badgeEl.classList.add('hidden');
+    }
+  }
+
+  let updatableChannels = data?.summary?.updatable_channels;
+  if (typeof updatableChannels !== 'number') {
+    updatableChannels = 0;
+    Object.values(data?.repos || {}).forEach(repoInfo => {
+      Object.values(repoInfo?.channels || {}).forEach(ch => {
+        if (ch?.update_available === true) updatableChannels += 1;
+      });
+    });
+  }
+
+  const updateAllBtn = document.getElementById('btn-update-all-repos');
+  const updateAllLabel = document.getElementById('label-update-all-repos');
+  const updateAllIcon = document.getElementById('icon-update-all-repos');
+  if (updateAllBtn) {
+    if (state.updatingAllRepos) {
+      updateAllBtn.classList.remove('hidden');
+      updateAllBtn.disabled = true;
+      if (updateAllIcon) {
+        updateAllIcon.textContent = 'sync';
+        updateAllIcon.style.animation = 'spin 0.8s linear infinite';
+      }
+      if (updateAllLabel) updateAllLabel.textContent = 'Updating All...';
+    } else if (updatableChannels > 0) {
+      updateAllBtn.classList.remove('hidden');
+      updateAllBtn.disabled = false;
+      if (updateAllIcon) {
+        updateAllIcon.textContent = 'download';
+        updateAllIcon.style.animation = '';
+      }
+      if (updateAllLabel) updateAllLabel.textContent = `Update All Repos (${updatableChannels})`;
+    } else {
+      updateAllBtn.classList.add('hidden');
+      updateAllBtn.disabled = false;
+      if (updateAllIcon) {
+        updateAllIcon.textContent = 'download';
+        updateAllIcon.style.animation = '';
+      }
+    }
+  }
+}
+
 async function checkRepoVersions(force = false) {
   const checkBtn = document.getElementById('btn-check-repo-updates');
   const checkIcon = document.getElementById('icon-check-repo-updates');
@@ -1870,17 +1927,8 @@ async function checkRepoVersions(force = false) {
     const data = await res.json();
     state.repoVersions = data;
 
-    const badgeEl = document.getElementById('repos-update-badge');
     const updatesCount = data?.summary?.updates_available || 0;
-    if (badgeEl) {
-      if (updatesCount > 0) {
-        badgeEl.textContent = String(updatesCount);
-        badgeEl.title = `${updatesCount} patch repositor${updatesCount === 1 ? 'y has' : 'ies have'} an update available`;
-        badgeEl.classList.remove('hidden');
-      } else {
-        badgeEl.classList.add('hidden');
-      }
-    }
+    updateRepoUpdateControls(data);
 
     if (lastCheckedEl) {
       const checkedStr = data.checked_at ? new Date(data.checked_at).toLocaleTimeString() : 'Just now';
@@ -1929,6 +1977,73 @@ async function checkRepoVersions(force = false) {
   }
 }
 
+async function downloadSingleRepoUpdate(repoUrl, channel) {
+  if (!repoUrl || !channel) return;
+  const key = `${repoUrl}::${channel}`;
+  if (state.downloadingRepoKeys.has(key) || state.updatingAllRepos) return;
+
+  state.downloadingRepoKeys.add(key);
+  renderGlobalRepos();
+
+  try {
+    const res = await fetch('/api/repos/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo_url: repoUrl, channel })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Download failed (HTTP ${res.status})`);
+    }
+    if (data.versions) {
+      state.repoVersions = data.versions;
+      updateRepoUpdateControls(data.versions);
+    }
+    const slug = cleanRepoSlug(repoUrl);
+    showToast(`Updated ${slug} (${channel}) to v${data.version}`, 'success');
+  } catch (err) {
+    showToast(err.message || 'Failed to download repository update', 'error');
+  } finally {
+    state.downloadingRepoKeys.delete(key);
+    renderGlobalRepos();
+  }
+}
+
+async function downloadAllRepoUpdates() {
+  if (state.updatingAllRepos) return;
+  state.updatingAllRepos = true;
+  updateRepoUpdateControls(state.repoVersions);
+  renderGlobalRepos();
+
+  try {
+    const res = await fetch('/api/repos/download-all', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Batch update failed (HTTP ${res.status})`);
+    }
+    if (data.versions) {
+      state.repoVersions = data.versions;
+    }
+    const updatedCount = Array.isArray(data.updated) ? data.updated.length : 0;
+    const failedCount = Array.isArray(data.failed) ? data.failed.length : 0;
+    if (failedCount > 0 && updatedCount > 0) {
+      showToast(`Updated ${updatedCount} repo bundle(s); ${failedCount} failed.`, 'warning');
+    } else if (failedCount > 0) {
+      showToast(`Failed to update ${failedCount} repo bundle(s).`, 'error');
+    } else if (updatedCount > 0) {
+      showToast(`Successfully updated ${updatedCount} patch repo bundle(s).`, 'success');
+    } else {
+      showToast('All cached patch repositories are already up to date.', 'info');
+    }
+  } catch (err) {
+    showToast(err.message || 'Failed to update repositories', 'error');
+  } finally {
+    state.updatingAllRepos = false;
+    updateRepoUpdateControls(state.repoVersions);
+    renderGlobalRepos();
+  }
+}
+
 function findRepoVersionInfo(repoUrl) {
   const reposMap = state.repoVersions?.repos;
   if (!reposMap || typeof reposMap !== 'object') return null;
@@ -1954,8 +2069,9 @@ function formatRepoUpstreamDisplay(chData) {
   return '';
 }
 
-function renderRepoChannelRow(channelKey, label, chData, isActive, activeApps, hostLabel, repoError) {
+function renderRepoChannelRow(repoUrl, channelKey, label, chData, isActive, activeApps, hostLabel, repoError) {
   const isLoading = !state.repoVersions && state.repoVersionsLoading;
+  const isDownloading = state.downloadingRepoKeys.has(`${repoUrl}::${channelKey}`) || (state.updatingAllRepos && chData?.status === 'update_available');
   const diskVer = chData?.disk_version || null;
   const diskText = diskVer ? `v${diskVer}` : 'Not cached';
   const diskClass = diskVer ? 'repo-version-pill' : 'repo-version-pill is-muted';
@@ -1988,7 +2104,11 @@ function renderRepoChannelRow(channelKey, label, chData, isActive, activeApps, h
   let statusHtml = '';
   const status = chData?.status;
   if (status === 'update_available') {
-    statusHtml = `<span class="badge badge-warning repo-status-pill" title="Newer version available on ${escapeHtml(hostLabel)}"><span class="material-symbols-rounded" style="font-size: 12px;">arrow_upward</span> Update</span>`;
+    if (isDownloading) {
+      statusHtml = `<button type="button" class="badge badge-warning repo-status-pill btn-repo-update" disabled title="Downloading ${escapeHtml(channelKey)} update..."><span class="material-symbols-rounded" style="font-size: 12px; animation: spin 0.8s linear infinite;">sync</span> Updating...</button>`;
+    } else {
+      statusHtml = `<button type="button" class="badge badge-warning repo-status-pill btn-repo-update" data-repo-url="${escapeHtml(repoUrl)}" data-repo-channel="${escapeHtml(channelKey)}" onclick="downloadSingleRepoUpdate(this.dataset.repoUrl, this.dataset.repoChannel)" title="Download latest ${escapeHtml(channelKey)} bundle from ${escapeHtml(hostLabel)}"><span class="material-symbols-rounded" style="font-size: 12px;">arrow_upward</span> Update</button>`;
+    }
   } else if (status === 'up_to_date') {
     statusHtml = `<span class="badge badge-success repo-status-pill" title="On-disk bundle matches latest ${escapeHtml(hostLabel)} release"><span class="material-symbols-rounded" style="font-size: 12px;">check</span> Up to date</span>`;
   } else if (status === 'not_cached') {
@@ -2043,8 +2163,10 @@ function renderGlobalRepos() {
     const appsByChannel = versionInfo?.apps_by_channel || {};
     const channelsMap = versionInfo?.channels || {};
     const repoErr = versionInfo?.error || null;
+    const downloadRepoUrl = versionInfo?.url || repo;
 
     const latestRow = renderRepoChannelRow(
+      downloadRepoUrl,
       'latest',
       'Stable',
       channelsMap['latest'],
@@ -2054,6 +2176,7 @@ function renderGlobalRepos() {
       repoErr
     );
     const preRow = renderRepoChannelRow(
+      downloadRepoUrl,
       'pre-release',
       'Pre-release',
       channelsMap['pre-release'],

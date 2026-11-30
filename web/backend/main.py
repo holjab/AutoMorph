@@ -123,6 +123,11 @@ class RepoRequest(BaseModel):
     repo_url: str
 
 
+class RepoDownloadRequest(BaseModel):
+    repo_url: str
+    channel: str = "latest"
+
+
 class OptionsSaveRequest(BaseModel):
     patches: dict[str, Any]
     meta: dict[str, Any] | None = None
@@ -635,6 +640,52 @@ async def get_repo_versions(force: bool = False) -> dict[str, Any]:
     (stable and pre-release) for all configured patch repositories.
     """
     return await asyncio.to_thread(repo_version_checker.check_repo_versions, force=force)
+
+
+def _ensure_no_active_pipeline_for_repo_update() -> None:
+    if runner.is_running or mutex.get_active_lock() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot update patch repositories while a patching pipeline run is active.",
+        )
+
+
+@app.post("/api/repos/download")
+async def download_repo_update(req: RepoDownloadRequest) -> dict[str, Any]:
+    """
+    Downloads the latest release bundle (.mpp/.jar) for a specific repo and channel.
+    """
+    _ensure_no_active_pipeline_for_repo_update()
+    try:
+        download_res = await asyncio.to_thread(
+            repo_version_checker.download_repo_bundle,
+            req.repo_url,
+            req.channel,
+        )
+        versions = await asyncio.to_thread(repo_version_checker.check_repo_versions, force=False)
+        return {
+            "status": "success",
+            **download_res,
+            "versions": versions,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error downloading repo update for {req.repo_url} ({req.channel}): {e}", exc_info=True)
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@app.post("/api/repos/download-all")
+async def download_all_repo_updates() -> dict[str, Any]:
+    """
+    Downloads all pending cached repository updates detected by repo_version_checker.
+    """
+    _ensure_no_active_pipeline_for_repo_update()
+    try:
+        return await asyncio.to_thread(repo_version_checker.download_all_repo_updates)
+    except Exception as e:
+        logger.error(f"Error downloading all repo updates: {e}", exc_info=True)
+        raise HTTPException(status_code=502, detail=str(e))
 
 
 @app.post("/api/config/repos")

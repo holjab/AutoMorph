@@ -94,8 +94,8 @@
   <!-- Resource Preloads & Stylesheets -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="preload" as="style" href="css/morphe.css?v=4.5">
-  <link rel="stylesheet" href="css/morphe.css?v=4.5">
+  <link rel="preload" as="style" href="css/morphe.css?v=4.6">
+  <link rel="stylesheet" href="css/morphe.css?v=4.6">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block" />
 </head>
@@ -309,6 +309,10 @@
           <p id="repos-last-checked" style="font-size: 0.75rem; color: var(--text-dim); margin-top: 4px;"></p>
         </div>
         <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+          <button id="btn-update-all-repos" class="btn btn-repo-update-all btn-sm hidden" type="button" title="Download all available patch repository updates">
+            <span class="material-symbols-rounded" id="icon-update-all-repos">download</span>
+            <span id="label-update-all-repos">Update All Repos (0)</span>
+          </button>
           <button id="btn-check-repo-updates" class="btn btn-secondary btn-sm" type="button" title="Check GitHub/GitLab for latest stable and pre-release versions">
             <span class="material-symbols-rounded" id="icon-check-repo-updates">sync</span>
             <span>Check Updates</span>
@@ -1885,6 +1889,6 @@
 
   <!-- Script logic -->
   <script src="js/qrcode.min.js"></script>
-  <script src="js/app.js?v=4.5"></script>
+  <script src="js/app.js?v=4.6"></script>
 </body>
 </html>
