@@ -185,8 +185,9 @@ def save_config_raw(yaml: YAML, data: CommentedMap) -> None:
     logger.info("Saved changes to config.yaml safely.")
 
 
-def save_raw_lines(lines: list[str]) -> None:
-    create_backup()
+def save_raw_lines(lines: list[str], backup: bool = True) -> None:
+    if backup:
+        create_backup()
     content = "".join(lines)
     # Direct in-place write preserves Linux Docker single-file inode bind mounts
     with CONFIG_PATH.open("w", encoding="utf-8") as f:
@@ -1112,19 +1113,145 @@ def add_patch_repo(repo_url: str) -> bool:
     return True
 
 
+def _normalize_repo_url(repo_url: str) -> str:
+    """Normalizes a repository URL by stripping whitespace, outer quotes, and trailing slashes."""
+    cleaned = repo_url.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.rstrip("/")
+
+
+def _remove_repo_from_package_block(
+    block_lines: list[str],
+    is_commented: bool,
+    target_url: str,
+) -> tuple[list[str], bool]:
+    """Removes matching `{url, pre-release}` entries from a single package block."""
+    new_lines: list[str] = []
+    in_repos = False
+    repos_header_idx: int | None = None
+    repos_indent: int | None = None
+    repos_has_remaining_items = False
+    repos_removed_here = False
+    skip_item_indent: int | None = None
+    block_changed = False
+
+    def _finalize_repos_header() -> None:
+        nonlocal in_repos, repos_header_idx, repos_indent, repos_has_remaining_items, repos_removed_here
+        if in_repos and repos_removed_here and not repos_has_remaining_items and repos_header_idx is not None:
+            del new_lines[repos_header_idx]
+        in_repos = False
+        repos_header_idx = None
+        repos_indent = None
+        repos_has_remaining_items = False
+        repos_removed_here = False
+
+    for line in block_lines:
+        if not line.strip():
+            new_lines.append(line)
+            continue
+
+        line_is_comment = line.lstrip().startswith("#")
+        if not is_commented and line_is_comment:
+            # Preserve comments inside active blocks; track commented `- url:` so we don't drop `repos:` above them.
+            if in_repos and re.match(r"^\s*#\s*-\s+url\s*:", line):
+                repos_has_remaining_items = True
+            new_lines.append(line)
+            continue
+        if is_commented and not line_is_comment:
+            new_lines.append(line)
+            continue
+
+        effective = re.sub(r"^(\s*)#\s?", r"\1", line) if is_commented else line
+        indent = len(effective) - len(effective.lstrip(" "))
+
+        if skip_item_indent is not None:
+            if indent > skip_item_indent:
+                block_changed = True
+                continue
+            skip_item_indent = None
+
+        if in_repos and repos_indent is not None:
+            if indent <= repos_indent:
+                _finalize_repos_header()
+            else:
+                url_match = re.match(r"^\s*-\s+url\s*:\s*(.+?)(?:\s+#.*)?\s*$", effective)
+                if url_match:
+                    candidate_url = _normalize_repo_url(url_match.group(1))
+                    if candidate_url == target_url:
+                        skip_item_indent = indent
+                        repos_removed_here = True
+                        block_changed = True
+                        continue
+                    repos_has_remaining_items = True
+                elif re.match(r"^\s*-\s+", effective):
+                    repos_has_remaining_items = True
+
+        if not in_repos and re.match(r"^\s*repos\s*:\s*(?:#.*)?$", effective):
+            in_repos = True
+            repos_header_idx = len(new_lines)
+            repos_indent = indent
+            repos_has_remaining_items = False
+            repos_removed_here = False
+
+        new_lines.append(line)
+
+    _finalize_repos_header()
+    return new_lines, block_changed
+
+
+def _remove_repo_from_package_blocks(lines: list[str], target_url: str) -> tuple[list[str], bool]:
+    """Removes matching `{url, pre-release}` repo entries from all package blocks in config.yaml."""
+    apps_start_idx, _, blocks = _find_apps_blocks(lines)
+    if apps_start_idx == -1 or not blocks:
+        return lines, False
+
+    any_changed = False
+    updated_lines: list[str] = list(lines[: blocks[0]["start"]])
+
+    for idx, block in enumerate(blocks):
+        start = block["start"]
+        end = block["end"]
+        migrated_block, block_changed = _remove_repo_from_package_block(
+            lines[start:end],
+            is_commented=block["is_commented"],
+            target_url=target_url,
+        )
+        if block_changed:
+            any_changed = True
+        updated_lines.extend(migrated_block)
+        next_start = blocks[idx + 1]["start"] if idx + 1 < len(blocks) else len(lines)
+        if end < next_start:
+            updated_lines.extend(lines[end:next_start])
+
+    return updated_lines, any_changed
+
+
 def delete_patch_repo(repo_url: str) -> bool:
-    repo_url = repo_url.strip()
-    yaml, data = load_config_raw()
-    repos = data.get("patch_repos")
-    if not repos:
+    """Removes a repository URL from top-level `patch_repos` and all `packages[].repos` entries."""
+    target_url = _normalize_repo_url(repo_url)
+    if not target_url:
         return False
 
-    initial_len = len(repos)
-    data["patch_repos"] = [r for r in repos if str(r).strip() != repo_url]
-    if len(data["patch_repos"]) < initial_len:
-        save_config_raw(yaml, data)
-        return True
-    return False
+    yaml, data = load_config_raw()
+    removed_from_global = False
+    repos = data.get("patch_repos")
+    if repos:
+        filtered = [r for r in repos if _normalize_repo_url(str(r)) != target_url]
+        if len(filtered) < len(repos):
+            data["patch_repos"] = filtered
+            save_config_raw(yaml, data)
+            removed_from_global = True
+
+    removed_from_packages = False
+    if CONFIG_PATH.is_file():
+        with CONFIG_PATH.open("r", encoding="utf-8") as f:
+            lines = f.readlines()
+        updated_lines, removed_from_packages = _remove_repo_from_package_blocks(lines, target_url)
+        if removed_from_packages:
+            save_raw_lines(updated_lines, backup=not removed_from_global)
+
+    return removed_from_global or removed_from_packages
 
 
 def get_full_config() -> dict[str, Any]:

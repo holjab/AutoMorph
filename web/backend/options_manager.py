@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 from typing import Any
 import requests
 
@@ -519,15 +520,37 @@ def download_repo_mpp(owner: str, repo_name: str, channel: str = "latest", log_f
         return None
 
 
-def generate_options_via_cli(mpp_path: Path, package: str, target_file: Path, log_fn: Any = None) -> bool:
-    """Executes morphe options-create directly on target_file using local .mpp and morphe.jar."""
+_CLI_LOW_SPEC_SEMAPHORE = threading.Semaphore(1)
+_CLI_STANDARD_SEMAPHORE = threading.Semaphore(2)
+
+
+def _is_low_spec_mode() -> bool:
+    """Reads `low_spec_mode` from config.yaml, defaulting to True if unavailable."""
+    try:
+        from . import config_manager
+        _, data = config_manager.load_config_raw()
+        return bool(data.get("low_spec_mode", True))
+    except Exception:
+        return True
+
+
+def _run_options_create_cli(
+    mpp_path: Path,
+    package: str,
+    target_file: Path,
+    log_fn: Any = None,
+) -> tuple[bool, bool]:
+    """
+    Executes `morphe options-create` on target_file using local .mpp and morphe.jar.
+    Returns (success, timed_out).
+    """
     jar_path = get_morphe_jar_path()
     if not jar_path:
         msg = "morphe.jar not found under tools/, cannot run options-create CLI."
         logger.warning(msg)
         if log_fn:
             log_fn(f"[Morphe CLI] Warning: {msg}")
-        return False
+        return False, False
 
     target_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -546,8 +569,10 @@ def generate_options_via_cli(mpp_path: Path, package: str, target_file: Path, lo
     if log_fn:
         log_fn(f"[Morphe CLI] Running: java -jar {jar_path.name} options-create -p {mpp_path.name} -o {target_file.name} -f {package}")
 
+    cli_semaphore = _CLI_LOW_SPEC_SEMAPHORE if _is_low_spec_mode() else _CLI_STANDARD_SEMAPHORE
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        with cli_semaphore:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
         if proc.returncode == 0 and target_file.is_file() and target_file.stat().st_size > 0:
             # Clean up any orphan synthetic blocks that Morphe CLI preserved
             try:
@@ -564,20 +589,32 @@ def generate_options_via_cli(mpp_path: Path, package: str, target_file: Path, lo
             logger.info(msg)
             if log_fn:
                 log_fn(f"[Morphe CLI] Success: {msg}")
-            return True
+            return True, False
         else:
             stderr_out = proc.stderr.strip() or proc.stdout.strip() or "Unknown error"
             msg = f"morphe options-create CLI failed (exit code {proc.returncode}): {stderr_out}"
             logger.warning(msg)
             if log_fn:
                 log_fn(f"[Morphe CLI] Error: {msg}")
-            return False
+            return False, False
+    except subprocess.TimeoutExpired as e:
+        msg = f"Error executing options-create CLI for {package}: {e}"
+        logger.warning(msg)
+        if log_fn:
+            log_fn(f"[Morphe CLI] Exception: {msg}")
+        return False, True
     except Exception as e:
         msg = f"Error executing options-create CLI for {package}: {e}"
         logger.warning(msg)
         if log_fn:
             log_fn(f"[Morphe CLI] Exception: {msg}")
-        return False
+        return False, False
+
+
+def generate_options_via_cli(mpp_path: Path, package: str, target_file: Path, log_fn: Any = None) -> bool:
+    """Executes morphe options-create directly on target_file using local .mpp and morphe.jar."""
+    ok, _ = _run_options_create_cli(mpp_path, package, target_file, log_fn=log_fn)
+    return ok
 
 
 def ensure_app_options(
@@ -620,7 +657,7 @@ def ensure_app_options(
 
     log(f"Initiating patch discovery for package: {safe_pkg} (force={force})")
 
-    if not repos:
+    if repos is None:
         try:
             from . import config_manager
             cfg = config_manager.get_full_config()
@@ -688,28 +725,35 @@ def ensure_app_options(
         cached_mpp = find_cached_mpp(owner, repo_name, channel=channel, log_fn=sub_log)
         if cached_mpp:
             sub_log(f"[Local Bundle] Found cached bundle '{cached_mpp.name}'. Running options-create...")
-            if generate_options_via_cli(cached_mpp, safe_pkg, target_path, log_fn=sub_log):
+            ok, timed_out = _run_options_create_cli(cached_mpp, safe_pkg, target_path, log_fn=sub_log)
+            if ok:
                 return owner, {"status": "generated", "source": "cached_mpp", "channel": channel}, repo_logs
+            if timed_out:
+                return owner, {"status": "timeout", "source": "cached_mpp", "channel": channel}, repo_logs
 
         # Download bundle from release
         sub_log(f"[Network] Downloading {channel} release bundle for {owner}/{repo_name}...")
         downloaded_mpp = download_repo_mpp(owner, repo_name, channel=channel, log_fn=sub_log)
         if downloaded_mpp:
             sub_log(f"[Network] Obtained '{downloaded_mpp.name}'. Running options-create...")
-            if generate_options_via_cli(downloaded_mpp, safe_pkg, target_path, log_fn=sub_log):
+            ok, timed_out = _run_options_create_cli(downloaded_mpp, safe_pkg, target_path, log_fn=sub_log)
+            if ok:
                 return owner, {"status": "generated", "source": "downloaded_mpp", "channel": channel}, repo_logs
+            if timed_out:
+                return owner, {"status": "timeout", "source": "downloaded_mpp", "channel": channel}, repo_logs
 
         return owner, {"status": "not_found", "source": "none", "channel": channel}, repo_logs
 
     repo_statuses: dict[str, Any] = {}
-    if len(repo_targets) <= 1:
+    max_workers = 1 if _is_low_spec_mode() else 2
+    if len(repo_targets) <= 1 or max_workers <= 1:
         for u, ch in repo_targets:
             owner, status_info, r_logs = process_single_repo(u, ch)
             if owner != "error":
                 repo_statuses[owner] = status_info
             logs.extend(r_logs)
     else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(repo_targets))) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(repo_targets))) as executor:
             future_to_url = {executor.submit(process_single_repo, u, ch): u for u, ch in repo_targets}
             for future in concurrent.futures.as_completed(future_to_url):
                 try:

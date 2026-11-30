@@ -1895,7 +1895,22 @@ async function promptAddGlobalRepo() {
 }
 
 async function deleteGlobalRepo(repoUrl) {
-  if (!confirm(`Are you sure you want to remove repository:\n${repoUrl}?`)) return;
+  const normalizeUrl = (u) => String(u || '').trim().replace(/\/+$/, '');
+  const target = normalizeUrl(repoUrl);
+  const affectedApps = (state.configuredApps || []).filter(pkg =>
+    (pkg.repos || []).some(r => normalizeUrl(r) === target)
+  );
+
+  let confirmMsg = `Are you sure you want to remove repository:\n${repoUrl}?`;
+  if (affectedApps.length > 0) {
+    const appLines = affectedApps.map(pkg => {
+      const name = pkg.package_name || pkg.package;
+      return pkg.enabled === false ? `• ${name} (disabled)` : `• ${name}`;
+    });
+    confirmMsg += `\n\nThis will also remove it from ${affectedApps.length} configured app(s):\n${appLines.join('\n')}`;
+  }
+
+  if (!confirm(confirmMsg)) return;
 
   try {
     const res = await fetch('/api/config/repos', {
@@ -1903,7 +1918,14 @@ async function deleteGlobalRepo(repoUrl) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ repo_url: repoUrl })
     });
-    if (!res.ok) throw new Error('Failed to delete repo');
+    if (!res.ok) {
+      let detail = 'Failed to delete repo';
+      try {
+        const err = await res.json();
+        if (err && err.detail) detail = err.detail;
+      } catch (_) {}
+      throw new Error(detail);
+    }
     showToast('Repository removed', 'success');
     loadConfig();
   } catch (e) {
@@ -4395,10 +4417,9 @@ function renderAliasRow(isWizard, aliasItem = null) {
   const repoPatches = isWizard ? state.wizardPatches.repoPatches : state.editApp.repoPatches;
   let activeRepos = [];
   if (isWizard) {
-    const selected = Array.from(state.wizard.repos);
-    activeRepos = selected.length > 0 ? selected : state.globalRepos;
+    activeRepos = Array.from(state.wizard.repos || []);
   } else {
-    activeRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos;
+    activeRepos = Array.from(state.editApp.repos || []);
   }
 
   let owners = activeRepos.map(extractRepoOwner).filter(Boolean);
@@ -4620,10 +4641,14 @@ async function handleSeeAvailablePatches(isWizard, force = false) {
 
   state.lastPatchFetchContext = { isWizard, pkg };
 
-  const selectedRepos = isWizard
-    ? Array.from(state.wizard.repos)
-    : (state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos);
-  const activeRepos = selectedRepos.length > 0 ? selectedRepos : state.globalRepos;
+  const activeRepos = isWizard
+    ? Array.from(state.wizard.repos || [])
+    : Array.from(state.editApp.repos || []);
+
+  if (activeRepos.length === 0) {
+    showToast('Please select at least one repository first.', 'warning');
+    return;
+  }
 
   // Open the centered verbose progress & log modal
   openPatchFetchModal(pkg);
@@ -4760,8 +4785,18 @@ async function loadWizardPatches() {
     listEl.innerHTML = `<div style="text-align: center; padding: 28px; color: var(--text-dim);"><span class="material-symbols-rounded" style="animation: spin 1s infinite linear;">sync</span> Loading patch catalog...</div>`;
   }
 
-  const selectedRepos = Array.from(state.wizard.repos);
-  const activeRepos = selectedRepos.length > 0 ? selectedRepos : state.globalRepos;
+  const activeRepos = Array.from(state.wizard.repos || []);
+  if (activeRepos.length === 0) {
+    state.wizardPatches.repoPatches = {};
+    const repoSelect = document.getElementById('wiz-patch-repo-filter');
+    if (repoSelect) {
+      repoSelect.innerHTML = `<option value="all">All Repositories (0)</option>`;
+      state.wizardPatches.selectedRepoOwner = 'all';
+      repoSelect.value = 'all';
+    }
+    renderWizardPatchesList();
+    return;
+  }
 
   let [existingOptions, catalog] = await Promise.all([
     fetchAppOptions(pkg),
@@ -4898,7 +4933,9 @@ function renderWizardPatchesList() {
   const { patches, totalCount, enabledCount } = getFilteredPatches(true);
 
   if (totalCount === 0) {
-    container.innerHTML = `
+    const hasRepos = (state.wizard?.repos?.size || 0) > 0;
+    container.innerHTML = hasRepos
+      ? `
       <div style="text-align: center; padding: 28px; background: var(--bg-surface-elevated); border-radius: var(--radius-md); border: 1px dashed var(--border-subtle);">
         <span class="material-symbols-rounded" style="font-size: 36px; color: var(--text-dim);">tune</span>
         <div style="font-weight: 600; margin-top: 8px;">No Patches Loaded Yet</div>
@@ -4909,6 +4946,15 @@ function renderWizardPatchesList() {
           <span class="material-symbols-rounded">visibility</span>
           <span>See Available Patches</span>
         </button>
+      </div>
+    `
+      : `
+      <div style="text-align: center; padding: 28px; background: var(--bg-surface-elevated); border-radius: var(--radius-md); border: 1px dashed var(--border-subtle);">
+        <span class="material-symbols-rounded" style="font-size: 36px; color: var(--text-dim);">source</span>
+        <div style="font-weight: 600; margin-top: 8px;">No Repositories Selected</div>
+        <p style="color: var(--text-muted); font-size: 0.8125rem; margin-top: 4px;">
+          Go back and select or add at least one repository to view available patches.
+        </p>
       </div>
     `;
     updateWizardPatchCounts(0, 0);
@@ -5043,6 +5089,9 @@ async function openEditAppModal(pkg) {
     patchFilter: 'all',
     scopeFilter: 'all',
     patchSearch: '',
+    patchesLoadPromise: null,
+    patchesLoadKey: null,
+    patchesLoadSeq: 0,
   };
 
   switchEditTab('repos');
@@ -5061,6 +5110,11 @@ async function openEditAppModal(pkg) {
 }
 
 function closeEditAppModal() {
+  if (state.editApp) {
+    state.editApp.patchesLoadSeq = (state.editApp.patchesLoadSeq || 0) + 1;
+    state.editApp.patchesLoadPromise = null;
+    state.editApp.patchesLoadKey = null;
+  }
   document.getElementById('modal-edit-app')?.classList.remove('open');
 }
 
@@ -5076,10 +5130,24 @@ function switchEditTab(tabName) {
   document.getElementById('edit-tab-content-rules')?.classList.toggle('hidden', tabName !== 'rules');
 
   if (tabName === 'patches') {
-    const currentActiveRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos;
+    const currentActiveRepos = Array.from(state.editApp.repos || []);
+    if (currentActiveRepos.length === 0) {
+      loadEditAppPatches();
+      return;
+    }
     const currentOwners = currentActiveRepos.map(extractRepoOwner);
     const existingLoadedOwners = Object.keys(state.editApp.repoPatches);
     const editChannels = state.editApp.repoChannels || {};
+    const desiredKey = currentActiveRepos
+      .slice()
+      .sort()
+      .map(r => `${r}::${editChannels[r] === 'pre-release' ? 'pre-release' : 'latest'}`)
+      .join('|');
+
+    if (state.editApp.patchesLoadPromise && state.editApp.patchesLoadKey === desiredKey) {
+      return;
+    }
+
     const needsReload = currentActiveRepos.some(r => {
       const o = extractRepoOwner(r);
       const loaded = state.editApp.repoPatches[o];
@@ -5327,136 +5395,183 @@ function addEditAliasRow(aliasItem = null) {
 }
 
 async function loadEditAppPatches() {
-  const pkg = state.editApp.package;
+  if (!state.editApp) return;
+  const editState = state.editApp;
+  const pkg = editState.package;
   const listEl = document.getElementById('edit-patches-list');
+
+  const activeRepos = Array.from(editState.repos || []);
+  const editChannels = editState.repoChannels || {};
+  const loadKey = activeRepos
+    .slice()
+    .sort()
+    .map(r => `${r}::${editChannels[r] === 'pre-release' ? 'pre-release' : 'latest'}`)
+    .join('|');
+
+  if (activeRepos.length === 0) {
+    editState.patchesLoadSeq = (editState.patchesLoadSeq || 0) + 1;
+    editState.patchesLoadPromise = null;
+    editState.patchesLoadKey = null;
+    editState.repoPatches = {};
+    const select = document.getElementById('edit-patch-repo-filter');
+    if (select) {
+      select.innerHTML = `<option value="all">All Repositories (0)</option>`;
+      editState.selectedRepoOwner = 'all';
+      select.value = 'all';
+    }
+    renderEditPatchesList();
+    return;
+  }
+
+  if (editState.patchesLoadPromise && editState.patchesLoadKey === loadKey) {
+    return editState.patchesLoadPromise;
+  }
+
   if (listEl) {
     listEl.innerHTML = `<div style="text-align: center; padding: 28px; color: var(--text-dim);"><span class="material-symbols-rounded" style="animation: spin 1s infinite linear;">sync</span> Loading options and patch catalog...</div>`;
   }
 
-  const activeRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos;
+  const seq = (editState.patchesLoadSeq || 0) + 1;
+  editState.patchesLoadSeq = seq;
+  editState.patchesLoadKey = loadKey;
 
-  let [existingOptions, catalog] = await Promise.all([
-    fetchAppOptions(pkg),
-    fetchMorpheCatalog()
-  ]);
+  const isCurrentRun = () => Boolean(state.editApp && state.editApp === editState && state.editApp.patchesLoadSeq === seq);
 
-  // Only trigger backend CLI/download options-fetch if a repo is missing matching channel options AND (for latest) catalog patch definitions
-  const editChannels = state.editApp.repoChannels || {};
-  const missingRepos = activeRepos.filter(repoUrl => {
-    const owner = extractRepoOwner(repoUrl);
-    const desiredChannel = editChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
-    const loadedFile = existingOptions.files?.[owner];
-    const hasOptions = Boolean(loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel));
-    const hasCatalogPatches = desiredChannel === 'latest' && Boolean(catalog?.[pkg]?.patches_by_repo?.[repoUrl]?.length > 0);
-    return !hasOptions && !hasCatalogPatches;
-  });
-
-  if (missingRepos.length > 0) {
+  const loadPromise = (async () => {
     try {
-      const fetchRes = await fetch(`/api/options-fetch/${encodeURIComponent(pkg)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repos: missingRepos, repo_channels: editChannels, force: false })
+      let [existingOptions, catalog] = await Promise.all([
+        fetchAppOptions(pkg),
+        fetchMorpheCatalog()
+      ]);
+      if (!isCurrentRun()) return;
+
+      // Only trigger backend CLI/download options-fetch if a repo is missing matching channel options AND (for latest) catalog patch definitions
+      const missingRepos = activeRepos.filter(repoUrl => {
+        const owner = extractRepoOwner(repoUrl);
+        const desiredChannel = editChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
+        const loadedFile = existingOptions.files?.[owner];
+        const hasOptions = Boolean(loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel));
+        const hasCatalogPatches = desiredChannel === 'latest' && Boolean(catalog?.[pkg]?.patches_by_repo?.[repoUrl]?.length > 0);
+        return !hasOptions && !hasCatalogPatches;
       });
-      if (fetchRes.ok) {
-        const fetchedData = await fetchRes.json();
-        existingOptions.files = { ...(existingOptions.files || {}), ...(fetchedData.files || {}) };
+
+      if (missingRepos.length > 0) {
+        try {
+          const fetchRes = await fetch(`/api/options-fetch/${encodeURIComponent(pkg)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ repos: missingRepos, repo_channels: editChannels, force: false })
+          });
+          if (fetchRes.ok) {
+            const fetchedData = await fetchRes.json();
+            existingOptions.files = { ...(existingOptions.files || {}), ...(fetchedData.files || {}) };
+          }
+        } catch (e) {
+          console.warn('Auto options-fetch in edit modal failed:', e);
+        }
+        if (!isCurrentRun()) return;
       }
-    } catch (e) {
-      console.warn('Auto options-fetch in edit modal failed:', e);
-    }
-  }
 
-  state.editApp.repoPatches = {};
+      editState.repoPatches = {};
 
-  activeRepos.forEach(repoUrl => {
-    const owner = extractRepoOwner(repoUrl);
-    const desiredChannel = editChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
-    const loadedFile = existingOptions.files?.[owner];
-    const savedPatches = (loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel)) ? (loadedFile.patches || {}) : {};
-    const catPatches = desiredChannel === 'latest' ? (catalog?.[pkg]?.patches_by_repo?.[repoUrl] || []) : [];
+      activeRepos.forEach(repoUrl => {
+        const owner = extractRepoOwner(repoUrl);
+        const desiredChannel = editChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
+        const loadedFile = existingOptions.files?.[owner];
+        const savedPatches = (loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel)) ? (loadedFile.patches || {}) : {};
+        const catPatches = desiredChannel === 'latest' ? (catalog?.[pkg]?.patches_by_repo?.[repoUrl] || []) : [];
 
-    const patchList = [];
-    const seenNames = new Set();
+        const patchList = [];
+        const seenNames = new Set();
 
-    catPatches.forEach(cp => {
-      seenNames.add(cp.name);
-      const scope = determinePatchScope(cp.name, cp);
-      const isUniv = scope === 'universal' || cp.isUniversal === true;
-      const isDefault = isUniv ? false : Boolean(cp.default === true || cp.use === true);
-      const saved = savedPatches[cp.name];
-      const isEnabled = (saved !== undefined && saved.enabled !== undefined) ? (saved.enabled === true) : isDefault;
+        catPatches.forEach(cp => {
+          seenNames.add(cp.name);
+          const scope = determinePatchScope(cp.name, cp);
+          const isUniv = scope === 'universal' || cp.isUniversal === true;
+          const isDefault = isUniv ? false : Boolean(cp.default === true || cp.use === true);
+          const saved = savedPatches[cp.name];
+          const isEnabled = (saved !== undefined && saved.enabled !== undefined) ? (saved.enabled === true) : isDefault;
 
-      let initialOptions = {};
-      if (Array.isArray(cp.options)) {
-        cp.options.forEach(opt => {
-          if (opt.key) initialOptions[opt.key] = opt.default ?? opt.value ?? '';
+          let initialOptions = {};
+          if (Array.isArray(cp.options)) {
+            cp.options.forEach(opt => {
+              if (opt.key) initialOptions[opt.key] = opt.default ?? opt.value ?? '';
+            });
+          } else if (cp.options && typeof cp.options === 'object' && !Array.isArray(cp.options)) {
+            initialOptions = JSON.parse(JSON.stringify(cp.options));
+          }
+          if (saved?.options && typeof saved.options === 'object' && !Array.isArray(saved.options)) {
+            Object.assign(initialOptions, JSON.parse(JSON.stringify(saved.options)));
+          }
+          if (Object.keys(initialOptions).length === 0) {
+            initialOptions = null;
+          }
+
+          patchList.push({
+            name: cp.name,
+            description: cp.description,
+            enabled: isEnabled,
+            defaultEnabled: isDefault,
+            options: initialOptions,
+            schemaOptions: Array.isArray(cp.options) ? cp.options : null,
+            repoOwner: owner,
+            repoUrl: repoUrl,
+            scope: determinePatchScope(cp.name, cp),
+          });
         });
-      } else if (cp.options && typeof cp.options === 'object' && !Array.isArray(cp.options)) {
-        initialOptions = JSON.parse(JSON.stringify(cp.options));
-      }
-      if (saved?.options && typeof saved.options === 'object' && !Array.isArray(saved.options)) {
-        Object.assign(initialOptions, JSON.parse(JSON.stringify(saved.options)));
-      }
-      if (Object.keys(initialOptions).length === 0) {
-        initialOptions = null;
-      }
 
-      patchList.push({
-        name: cp.name,
-        description: cp.description,
-        enabled: isEnabled,
-        defaultEnabled: isDefault,
-        options: initialOptions,
-        schemaOptions: Array.isArray(cp.options) ? cp.options : null,
-        repoOwner: owner,
-        repoUrl: repoUrl,
-        scope: determinePatchScope(cp.name, cp),
-      });
-    });
+        for (const [sName, sData] of Object.entries(savedPatches)) {
+          if (!seenNames.has(sName)) {
+            seenNames.add(sName);
+            const isEnabled = (sData.enabled === true);
+            patchList.push({
+              name: sName,
+              description: '(Saved patch)',
+              enabled: isEnabled,
+              defaultEnabled: false,
+              options: (sData.options && typeof sData.options === 'object') ? JSON.parse(JSON.stringify(sData.options)) : null,
+              schemaOptions: null,
+              repoOwner: owner,
+              repoUrl: repoUrl,
+              scope: determinePatchScope(sName, sData),
+            });
+          }
+        }
 
-    for (const [sName, sData] of Object.entries(savedPatches)) {
-      if (!seenNames.has(sName)) {
-        seenNames.add(sName);
-        const isEnabled = (sData.enabled === true);
-        patchList.push({
-          name: sName,
-          description: '(Saved patch)',
-          enabled: isEnabled,
-          defaultEnabled: false,
-          options: (sData.options && typeof sData.options === 'object') ? JSON.parse(JSON.stringify(sData.options)) : null,
-          schemaOptions: null,
-          repoOwner: owner,
+        editState.repoPatches[owner] = {
           repoUrl: repoUrl,
-          scope: determinePatchScope(sName, sData),
-        });
+          owner: owner,
+          channel: desiredChannel,
+          patches: patchList
+        };
+      });
+
+      const owners = Object.keys(editState.repoPatches);
+      const select = document.getElementById('edit-patch-repo-filter');
+      if (select) {
+        select.innerHTML = `<option value="all">All Repositories (${owners.length})</option>` +
+          owners.map(o => {
+            const r = editState.repoPatches[o];
+            return `<option value="${o}">${o} (${cleanRepoSlug(r.repoUrl)})</option>`;
+          }).join('');
+
+        if (!editState.selectedRepoOwner || (editState.selectedRepoOwner !== 'all' && !owners.includes(editState.selectedRepoOwner))) {
+          editState.selectedRepoOwner = 'all';
+        }
+        select.value = editState.selectedRepoOwner;
+      }
+
+      renderEditPatchesList();
+    } finally {
+      if (state.editApp === editState && editState.patchesLoadSeq === seq) {
+        editState.patchesLoadPromise = null;
+        editState.patchesLoadKey = null;
       }
     }
+  })();
 
-    state.editApp.repoPatches[owner] = {
-      repoUrl: repoUrl,
-      owner: owner,
-      channel: desiredChannel,
-      patches: patchList
-    };
-  });
-
-  const owners = Object.keys(state.editApp.repoPatches);
-  const select = document.getElementById('edit-patch-repo-filter');
-  if (select) {
-    select.innerHTML = `<option value="all">All Repositories (${owners.length})</option>` +
-      owners.map(o => {
-        const r = state.editApp.repoPatches[o];
-        return `<option value="${o}">${o} (${cleanRepoSlug(r.repoUrl)})</option>`;
-      }).join('');
-
-    if (!state.editApp.selectedRepoOwner || (state.editApp.selectedRepoOwner !== 'all' && !owners.includes(state.editApp.selectedRepoOwner))) {
-      state.editApp.selectedRepoOwner = 'all';
-    }
-    select.value = state.editApp.selectedRepoOwner;
-  }
-
-  renderEditPatchesList();
+  editState.patchesLoadPromise = loadPromise;
+  return loadPromise;
 }
 
 function renderEditPatchesList() {
@@ -5466,7 +5581,9 @@ function renderEditPatchesList() {
   const { patches, totalCount, enabledCount } = getFilteredPatches(false);
 
   if (totalCount === 0) {
-    container.innerHTML = `
+    const hasRepos = (state.editApp?.repos?.size || 0) > 0;
+    container.innerHTML = hasRepos
+      ? `
       <div style="text-align: center; padding: 28px; background: var(--bg-surface-elevated); border-radius: var(--radius-md); border: 1px dashed var(--border-subtle);">
         <span class="material-symbols-rounded" style="font-size: 36px; color: var(--text-dim);">tune</span>
         <div style="font-weight: 600; margin-top: 8px;">No Patches Loaded Yet</div>
@@ -5477,6 +5594,15 @@ function renderEditPatchesList() {
           <span class="material-symbols-rounded">visibility</span>
           <span>See Available Patches</span>
         </button>
+      </div>
+    `
+      : `
+      <div style="text-align: center; padding: 28px; background: var(--bg-surface-elevated); border-radius: var(--radius-md); border: 1px dashed var(--border-subtle);">
+        <span class="material-symbols-rounded" style="font-size: 36px; color: var(--text-dim);">source</span>
+        <div style="font-weight: 600; margin-top: 8px;">No Repositories Selected</div>
+        <p style="color: var(--text-muted); font-size: 0.8125rem; margin-top: 4px;">
+          Select or add at least one repository in the Repositories tab to view available patches.
+        </p>
       </div>
     `;
     updateEditPatchCounts(0, 0);

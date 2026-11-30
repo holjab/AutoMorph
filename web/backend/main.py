@@ -53,15 +53,40 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.middleware("http")
-async def add_no_cache_headers(request: Request, call_next):
-    response = await call_next(request)
-    path = request.url.path.lower()
-    if path.startswith("/api/") or path.endswith((".js", ".css", ".html")) or path in ("/", ""):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
-    return response
+class NoCacheHeadersMiddleware:
+    """Pure ASGI middleware to attach no-cache headers without BaseHTTPMiddleware disconnect errors."""
+
+    def __init__(self, asgi_app: Any) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "").lower()
+        needs_no_cache = (
+            path.startswith("/api/")
+            or path.endswith((".js", ".css", ".html"))
+            or path in ("/", "")
+        )
+        if not needs_no_cache:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_no_cache(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                from starlette.datastructures import MutableHeaders
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+                headers["Pragma"] = "no-cache"
+                headers["Expires"] = "0"
+            await send(message)
+
+        await self.app(scope, receive, send_with_no_cache)
+
+
+app.add_middleware(NoCacheHeadersMiddleware)
 
 from dotenv import load_dotenv
 
@@ -104,7 +129,7 @@ class OptionsSaveRequest(BaseModel):
 
 
 class DownloadOptionsRequest(BaseModel):
-    repos: list[str | dict[str, Any]] = []
+    repos: list[str | dict[str, Any]] | None = None
     repo_channels: dict[str, str] = {}
     force: bool = False
 
@@ -425,7 +450,7 @@ async def check_updates(force: bool = False) -> dict[str, Any]:
 
 
 @app.get("/api/status")
-async def get_status() -> dict[str, Any]:
+def get_status() -> dict[str, Any]:
     active_lock = mutex.get_active_lock()
     last_run = runner.get_last_run_info()
 
@@ -477,7 +502,7 @@ async def get_status() -> dict[str, Any]:
 
 
 @app.get("/api/catalog")
-async def get_catalog(refresh: bool = False) -> Response:
+def get_catalog(refresh: bool = False) -> Response:
     """
     Serves the Morphe bundles catalog (store, bundles, compatibilities) enriched
     with official Morphe default applications and the MorpheApp/morphe-patches bundle.
@@ -506,7 +531,7 @@ async def get_catalog(refresh: bool = False) -> Response:
 
 
 @app.get("/api/config")
-async def get_config() -> dict[str, Any]:
+def get_config() -> dict[str, Any]:
     try:
         return config_manager.get_full_config()
     except Exception as e:
@@ -514,7 +539,7 @@ async def get_config() -> dict[str, Any]:
 
 
 @app.get("/api/settings")
-async def get_settings() -> dict[str, Any]:
+def get_settings() -> dict[str, Any]:
     try:
         return config_manager.get_all_settings()
     except Exception as e:
@@ -624,7 +649,7 @@ async def delete_repo(req: RepoRequest) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 @app.get("/api/options/{package}")
-async def get_app_options(package: str) -> dict[str, Any]:
+def get_app_options(package: str) -> dict[str, Any]:
     try:
         return options_manager.get_app_options(package)
     except ValueError as e:
@@ -634,7 +659,7 @@ async def get_app_options(package: str) -> dict[str, Any]:
 
 
 @app.get("/api/options/{package}/{owner}")
-async def get_owner_options(package: str, owner: str, channel: str | None = None) -> dict[str, Any]:
+def get_owner_options(package: str, owner: str, channel: str | None = None) -> dict[str, Any]:
     try:
         opt = options_manager.get_owner_options(package, owner, channel=channel)
         if opt is None:
@@ -654,7 +679,7 @@ async def get_owner_options(package: str, owner: str, channel: str | None = None
 @app.post("/api/options/{package}/download-server")
 async def download_server_options(package: str, req: DownloadOptionsRequest | None = None) -> dict[str, Any]:
     try:
-        repos = req.repos if req else []
+        repos = req.repos if req is not None else None
         repo_channels = req.repo_channels if req else {}
         force = req.force if req else False
         res = await asyncio.to_thread(
