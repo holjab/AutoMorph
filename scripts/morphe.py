@@ -82,14 +82,13 @@ class Morphe:
     def scan_updates(self) -> dict[str, set[str]]:
         new_repo_versions = self.find_repo_version()
         updated_repos = self.check_repo_update(new_repo_versions)
-        # self.write_repo_versions_json(new_repo_versions)
 
         if updated_repos:
             self.build_repo_cache(updated_repos)  
             self.write_repo_versions_json(new_repo_versions)
 
-        # if all(repo in updated_repos for repo in self.repo_details):
-        #     return updated_repos
+        if all(repo in updated_repos for repo in self.repo_details):
+            return updated_repos
         
         return self.check_options_change(updated_repos)
 
@@ -732,7 +731,7 @@ class Morphe:
                                     abi_version_codes = {normalised_abis.get(abi, abi.lower()): int(vc) for abi, vc in abi_codes}
 
                                 if pkg in enabled_patches_per_app:
-                                    repo_pkg_channel = self.detailed_patch_list[pkg]['repos'][repo]
+                                    repo_pkg_channel = self.detailed_patch_list[pkg]['repos'].get(repo)
 
                                     if repo_pkg_channel != repo_channel:
                                         continue

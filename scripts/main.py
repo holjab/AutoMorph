@@ -275,6 +275,7 @@ def check_patched_version(package_req: dict | list, patched: Path, sources: Path
 
             logger.info(f" └── {filename} does not exist. Added to needs patching list.")
             target_versions[version_tup] = {'version_str': version, 'version_code': target_vc}
+            first_it = False
 
         if target_versions:
             sorted_target_versions = dict(sorted(target_versions.items(), key=lambda item: item[0], reverse=True))
