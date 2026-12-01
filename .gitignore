@@ -46,3 +46,4 @@ playwright-report/
 .playwright/
 
 MIGRATION_CLEANUP_V1.md
+MIGRATION_WEB_V1.md
