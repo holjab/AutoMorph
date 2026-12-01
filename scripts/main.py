@@ -262,10 +262,11 @@ def check_patched_version(package_req: dict, patched: Path, arch: str, sources: 
 
                 logger.info(f" └── [✓] {filename} already exists - not proceeding with patch.")
                 first_it = False
-                continue
+                break
 
             logger.info(f" └── {filename} does not exist. Added to needs patching list.")
             target_versions_set.add(version_tup)
+            first_it = False
 
         if target_versions_set:
             needs_patching[package_name] = {

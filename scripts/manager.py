@@ -80,7 +80,11 @@ class Patched:
 
         package_sha = self.make_sha(details['output_dest'])
         package_size = self.get_size(details['output_dest'])
-        vc = details['package'][package_name][details['version_name']]['version_code']
+        pkg_versions = details.get('package', {}).get(package_name, {})
+        ver_entry = pkg_versions.get(details['version_name'])
+        if ver_entry is None and pkg_versions:
+            ver_entry = next(iter(pkg_versions.values()))
+        vc = ver_entry.get('version_code') if isinstance(ver_entry, dict) else None
         version_code = int(vc) if vc is not None else 0
         min_sdk = None
         target_sdk = None
@@ -246,7 +250,11 @@ class Cleaner:
             logger.info(f" └── [✓] {len(used_folders)} {id} package(s) found. No deletions required.")
             return
 
-        used_folders.sort(key=lambda folder: tuple(int(d) for d in folder.name.lstrip('v').split('.') if d.isdigit()))
+        used_folders.sort(
+            key=lambda folder: tuple(
+                int(d) for d in re.findall(r"\d+", folder.name.lstrip('v').split('-', 1)[0])
+            )
+        )
         remove_from_json = []
 
         while len(used_folders) > max_packages:

@@ -378,6 +378,8 @@ class Morphe:
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 
@@ -515,6 +517,130 @@ class Morphe:
 
         return output
 
+    @staticmethod
+    def _extract_compatible_versions(section: str) -> list[str]:
+        """Extract all compatible version lines listed in a Package name section."""
+        versions: list[str] = []
+        lines = section.splitlines()
+        for idx, line in enumerate(lines):
+            match = re.match(r"^\s*Compatible versions:\s*(.*)$", line)
+            if not match:
+                continue
+            inline = match.group(1).strip()
+            if inline:
+                versions.append(inline)
+            for follow in lines[idx + 1:]:
+                stripped = follow.strip()
+                if not stripped or re.match(r"^[A-Za-z][A-Za-z0-9 _-]*:(?:\s|$)", stripped):
+                    break
+                versions.append(stripped)
+            break
+        return versions
+
+    @staticmethod
+    def _normalise_version_str(raw_ver: str) -> str | None:
+        """Normalise a compatible version string to its comparable core version."""
+        if not raw_ver:
+            return None
+        cleaned = str(raw_ver).strip()
+        if not cleaned or cleaned.lower() in ("0.0.0", "any", "latest", "any / latest", "none"):
+            return None
+        ver = re.sub(r"^[><=~!]+", "", cleaned).strip()
+        ver = re.sub(r"^[vV]+", "", ver).strip()
+        m_core = re.match(r"^(\d+(?:[.-]\d+)*)", ver)
+        if m_core:
+            clean_ver = m_core.group(1).replace("-", ".").rstrip(".")
+        else:
+            m_search = re.search(r"(\d+(?:\.\d+)+)", ver)
+            clean_ver = m_search.group(1).rstrip(".") if m_search else ""
+        if not clean_ver or clean_ver == "0.0.0":
+            return None
+        digits = [int(d) for d in re.findall(r"\d+", clean_ver)]
+        if not digits or all(d == 0 for d in digits):
+            return None
+        return clean_ver
+
+    @staticmethod
+    def _arch_rank(raw_ver: str, target_arch: str) -> int:
+        """Rank how well an optional arch suffix in raw_ver matches target_arch."""
+        lower = raw_ver.lower()
+        norm_target = (target_arch or "").strip().lower().replace("_", "-")
+        has_arm64 = any(tok in lower for tok in ("arm64-v8a", "arm64_v8a", "arm64", "aarch64", "armv8"))
+        has_armv7 = any(tok in lower for tok in ("armeabi-v7a", "armeabi_v7a", "armeabi", "armv7a", "armv7", "arm-v7a"))
+        has_x86_64 = "x86_64" in lower or "x86-64" in lower
+        has_x86 = (not has_x86_64) and bool(re.search(r"(?:^|[\W_])x86(?:$|[\W_])", lower))
+        has_universal = any(tok in lower for tok in ("allabis", "universal", "noarch"))
+
+        if not any((has_arm64, has_armv7, has_x86_64, has_x86, has_universal)):
+            return 2
+        if has_universal or norm_target in ("all", "universal", "noarch", ""):
+            return 2
+        if norm_target in ("arm64-v8a", "arm64", "aarch64", "armv8", "armv8a"):
+            return 3 if has_arm64 else (1 if has_armv7 else 0)
+        if norm_target in ("armeabi-v7a", "armv7", "armv7a", "arm-v7a", "armeabi"):
+            return 3 if has_armv7 else 0
+        if norm_target in ("x86-64", "x86_64"):
+            return 3 if has_x86_64 else (1 if has_x86 else 0)
+        if norm_target == "x86":
+            return 3 if has_x86 else 0
+        return 2
+
+    def _parse_compatible_versions(self, raw_versions: list[str]) -> list[tuple[tuple[int, ...], str | None]]:
+        """Parse, rank (arch-compatible, newest, stable first), and deduplicate version strings."""
+        candidates: list[tuple[tuple[int, tuple[int, ...], int, int], tuple[int, ...], str]] = []
+        for raw_ver in raw_versions:
+            clean_ver = self._normalise_version_str(raw_ver)
+            if not clean_ver:
+                continue
+            tup_ver = tuple(int(d) for d in re.findall(r"\d+", clean_ver))
+            is_prerelease = bool(
+                re.search(
+                    r"(?:^|[\W_])(?:beta|alpha|rc|preview|dev|canary|nightly)(?:\d*|[\W_]|$)",
+                    raw_ver,
+                    re.IGNORECASE,
+                )
+            )
+            stability_rank = 0 if is_prerelease else 1
+            arch_rank = self._arch_rank(raw_ver, self.arch)
+            arch_compat = 1 if arch_rank > 0 else 0
+            sort_key = (arch_compat, tup_ver, stability_rank, arch_rank)
+            candidates.append((sort_key, tup_ver, clean_ver))
+
+        if not candidates:
+            return [((0, 0, 0), None)]
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        deduped: list[tuple[tuple[int, ...], str | None]] = []
+        seen: set[str] = set()
+        for _, tup_ver, clean_ver in candidates:
+            if clean_ver not in seen:
+                seen.add(clean_ver)
+                deduped.append((tup_ver, clean_ver))
+        return deduped
+
+    @staticmethod
+    def _iter_patch_versions(patch_info: tuple) -> list[tuple[tuple[int, ...], str | None]]:
+        """Return all (version_tuple, version_str) pairs supported by a patch entry."""
+        if len(patch_info) >= 4 and patch_info[3]:
+            return list(patch_info[3])
+        return [(patch_info[1], patch_info[2])]
+
+    def _patch_supports_version(self, patch_info: tuple, target_version: str) -> bool:
+        """Return True if patch_info explicitly lists target_version as compatible."""
+        norm_target = self._normalise_version_str(target_version) or target_version
+        for _, ver_str in self._iter_patch_versions(patch_info):
+            if ver_str and (ver_str == target_version or ver_str == norm_target):
+                return True
+        return False
+
+    @staticmethod
+    def _patch_is_universal(patch_info: tuple) -> bool:
+        """Return True if patch_info has no specific version constraint."""
+        for tup_ver, ver_str in Morphe._iter_patch_versions(patch_info):
+            if not ver_str or str(ver_str).strip().lower() in ("0.0.0", "any", "latest", "any / latest", "none") or tup_ver == (0, 0, 0):
+                return True
+        return False
+
     def check_aliase_clash(self, package_name: str, target_version: str, enabled_patches_per_app_versions: dict, options_to_use: Path) -> None:
         with open(options_to_use, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -527,7 +653,8 @@ class Morphe:
                 for repo, patch_info in details.items():
                     shas = self.get_sha(repo, package_name)
                     patch_name = patch_info[0]
-                    patch_version_name = patch_info[2]
+                    matches_target = self._patch_supports_version(patch_info, target_version)
+                    is_universal = self._patch_is_universal(patch_info)
 
                     for entry in entries:
                         if not isinstance(entry, dict):
@@ -541,9 +668,12 @@ class Morphe:
                         if isinstance(patches, dict) and patch_name in patches:
                             is_enabled = patches[patch_name].get('enabled', False)
 
-                            if target_version != patch_version_name and is_enabled:
-                                if patch_version_name in ("0.0.0", "any", "latest"):
-                                    other_matched = any(pinfo[2] == target_version for r, pinfo in details.items() if r != repo)
+                            if not matches_target and is_enabled:
+                                if is_universal:
+                                    other_matched = any(
+                                        self._patch_supports_version(pinfo, target_version)
+                                        for r, pinfo in details.items() if r != repo
+                                    )
                                     if other_matched:
                                         logger.info(f"       └── [!] Disabling {patch_name} in {repo} as another repo specifically matches {target_version}.")
                                         patches[patch_name]['enabled'] = False
@@ -551,7 +681,7 @@ class Morphe:
                                     logger.info(f"       └── [!] Disabling {patch_name} in {repo} as version does not match target.")
                                     patches[patch_name]['enabled'] = False
 
-                            elif target_version == patch_version_name and not is_enabled:
+                            elif matches_target and not is_enabled:
                                 logger.info(f"       └── [!] Enabling {patch_name} in {repo} as version matches target.")
                                 patches[patch_name]['enabled'] = True
 
@@ -608,6 +738,8 @@ class Morphe:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
 
@@ -615,7 +747,7 @@ class Morphe:
                 logger.critical("\n │     └── [!] Patch listing cancelled by user.")
                 raise KeyboardInterrupt("Cancelled by user")
 
-            if result.returncode == 0:
+            if result.returncode == 0 and result.stdout:
                 logger.info(f" │     └── [✓] Success!")
                 for block in result.stdout.split('Index: ')[1:]:
                     patch_search = re.search(r"Name:\s*(.+)", block)
@@ -625,30 +757,39 @@ class Morphe:
                     patch_name = patch_search.group(1).strip()
                     package_sections = re.split(r"Package name:\s*", block)[1:]
 
-                    # 1. Parse versions (take the first listed compatible version or default to (0, 0, 0))
+                    # 1. Parse all listed compatible versions (prefer highest compatible, or default to (0, 0, 0))
                     # 2. Package-specific patches
                     if package_sections:
                         for section in package_sections:
                             pkg = section.split()[0]
-                            version_search = re.search(r"Compatible versions:\s*(.+)", section)
-                            first_ver_line = version_search.group(1).strip().splitlines()[0] if version_search else ""
-                            version_digits = re.findall(r"\d+", first_ver_line)
-                            tup_ver = tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)
-                            clean_ver = ""
-                            if version_digits:
-                                m = re.search(r"\b\d+(?:\.\d+)*[a-zA-Z0-9_\-\.]*\b", first_ver_line)
-                                clean_ver = m.group(0).strip() if m else ".".join(str(d) for d in version_digits)
-                            ver_str = clean_ver if (clean_ver and clean_ver != "0.0.0") else None
+                            raw_versions = self._extract_compatible_versions(section)
+                            compat_versions = self._parse_compatible_versions(raw_versions)
+                            tup_ver, ver_str = compat_versions[0]
                             if pkg in enabled_patches_per_app:
                                 for alias, details in enabled_patches_per_app[pkg].items():
                                     if repo in details and details[repo] == patch_name:
-                                        enabled_patches_per_app_versions.setdefault(pkg, {}).setdefault(alias, {})[repo] = (patch_name, tup_ver, ver_str)
+                                        existing = enabled_patches_per_app_versions.setdefault(pkg, {}).setdefault(alias, {}).get(repo)
+                                        if existing:
+                                            merged = [item for item in self._iter_patch_versions(existing) if item[1] is not None]
+                                            seen_vers = {v for _, v in merged}
+                                            for item in compat_versions:
+                                                if item[1] is not None and item[1] not in seen_vers:
+                                                    merged.append(item)
+                                                    seen_vers.add(item[1])
+                                            if not merged:
+                                                merged = [((0, 0, 0), None)]
+                                            else:
+                                                merged.sort(key=lambda item: item[0], reverse=True)
+                                            best_tup, best_str = merged[0]
+                                            enabled_patches_per_app_versions[pkg][alias][repo] = (patch_name, best_tup, best_str, merged)
+                                        else:
+                                            enabled_patches_per_app_versions[pkg][alias][repo] = (patch_name, tup_ver, ver_str, compat_versions)
                     # 3. Genuine universal patches (check if any configured app wants this patch)
                     else:
                         for app_pkg, aliases in enabled_patches_per_app.items():
                             for alias, details in aliases.items():
                                 if repo in details and details[repo] == patch_name:
-                                    enabled_patches_per_app_versions.setdefault(app_pkg, {}).setdefault(alias, {})[repo] = (patch_name, (0, 0, 0), None)
+                                    enabled_patches_per_app_versions.setdefault(app_pkg, {}).setdefault(alias, {})[repo] = (patch_name, (0, 0, 0), None, [((0, 0, 0), None)])
 
             else:
                 err_msg = result.stderr.strip().splitlines()[-1] if result.stderr else "Unknown error"
@@ -656,21 +797,21 @@ class Morphe:
 
         return enabled_patches_per_app_versions
      
-    def find_package_req(self, enabled_patches_per_app_versions: dict[str, dict[str, dict[str, tuple[str, tuple[int, ...], str]]]]) -> dict[str, list[str]]:
+    def find_package_req(self, enabled_patches_per_app_versions: dict[str, dict[str, dict[str, tuple]]]) -> dict[str, list[str]]:
         package_req_tup = {}
 
-        for package_name, aliases  in enabled_patches_per_app_versions.items():
-            version = set()
+        for package_name, aliases in enabled_patches_per_app_versions.items():
+            version: dict[str, tuple[int, ...]] = {}
             for aliase_details in aliases.values():
-                for repo_detials in aliase_details.values():
-                    tup_ver = repo_detials[1]
-                    str_ver = repo_detials[2]
-                    if str_ver and str(str_ver).strip().lower() not in ("0.0.0", "any", "latest", "any / latest", "none"):
-                        version.add((tup_ver, str_ver))
+                for repo_details in aliase_details.values():
+                    for tup_ver, str_ver in self._iter_patch_versions(repo_details):
+                        if str_ver and str(str_ver).strip().lower() not in ("0.0.0", "any", "latest", "any / latest", "none"):
+                            if str_ver not in version or tup_ver > version[str_ver]:
+                                version[str_ver] = tup_ver
 
             if version:
-                sorted_versions = sorted(version, key=lambda item: item[0], reverse=True)
-                package_req_tup[package_name] = [ver_str for _, ver_str in sorted_versions]
+                sorted_versions = sorted(version.items(), key=lambda item: item[1], reverse=True)
+                package_req_tup[package_name] = [ver_str for ver_str, _ in sorted_versions]
             else:
                 # No patch specifies a version constraint -> request latest resolvable version, never fallback to 0.0.0
                 package_req_tup[package_name] = ["latest"]
@@ -688,7 +829,8 @@ class Morphe:
             self.check_aliase_clash(package_name, target_version, enabled_patches_per_app_versions[package_name], options_to_use)
             logger.debug("run == 1")
         if run == 2:
-            target_digits = re.findall(r"\d+", target_version)
+            norm_target = self._normalise_version_str(target_version) or target_version
+            target_digits = re.findall(r"\d+", norm_target)
             target_tuple = tuple(int(x) for x in target_digits)
             repo_per_version = self.check_repo_per_version(enabled_patches_per_app_versions[package_name])
             logger.debug(f"Check options to use, repo per version: {repo_per_version}")
@@ -708,19 +850,19 @@ class Morphe:
 
         return repos, options_to_use
 
-    def check_repo_reqs(self, aliase_details: dict[str, dict[str, tuple[str, tuple[int, ...], str]]], target_version: str) -> set[str]:
+    def check_repo_reqs(self, aliase_details: dict[str, dict[str, tuple]], target_version: str) -> set[str]:
         repos = set()
         for alias, repo_details in aliase_details.items():
             matched_repo = None
             # 1. Prefer repo whose patch explicitly matches target_version
-            for repo, (patch_name, version_tuple, version_string) in repo_details.items():
-                if version_string == target_version:
+            for repo, patch_info in repo_details.items():
+                if self._patch_supports_version(patch_info, target_version):
                     matched_repo = repo
                     break
             # 2. Prefer universal / version-agnostic repo (0.0.0)
             if not matched_repo:
-                for repo, (patch_name, version_tuple, version_string) in repo_details.items():
-                    if version_string in ("0.0.0", "any", "latest") or version_tuple == (0, 0, 0):
+                for repo, patch_info in repo_details.items():
+                    if self._patch_is_universal(patch_info):
                         matched_repo = repo
                         break
             # 3. Fallback to candidate with highest version
@@ -734,12 +876,13 @@ class Morphe:
                 logger.error(f" └── [!] No repo found for alias: {alias}")
         return repos
 
-    def check_repo_per_version(self, aliase_details: dict[str, dict[str, tuple[str, tuple[int, ...], str]]]) -> dict[tuple[int, ...], set[str]]:
+    def check_repo_per_version(self, aliase_details: dict[str, dict[str, tuple]]) -> dict[tuple[int, ...], set[str]]:
         output = {}
 
         for repo_details in aliase_details.values():
             for repo, val in repo_details.items():
-                output.setdefault(val[1], set()).add(repo)
+                for tup_ver, _ in self._iter_patch_versions(val):
+                    output.setdefault(tup_ver, set()).add(repo)
 
         return output 
 
@@ -805,7 +948,7 @@ class Morphe:
         try:
             logger.info(f"[*] Attempting to patch package: {package_name}, version: {version_name}...")
             logger.debug(f"Patch command:\n{cmd}\n")
-            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
 
             if output_dest.is_file():
                 now = datetime.now()

@@ -54,18 +54,20 @@ class Downloader:
             return patch_details, f"{package_name} already exists", package
 
         result = apkpure_fetcher.process_package(package_name, target_version, self.architecture, self.sources_file)
-        package = self.package_details(result)
+        package = self.package_details(result, target_version)
         patch_list, reason = self.download_package(result, outer_dir, split_dir)
         return patch_list, reason, package
 
-    def package_details(self, result: dict):
+    def package_details(self, result: dict, target_version: str | None = None):
+        ver_info = {
+            'version_code': result['versioncode'],
+            'arch': result['arch']
+        }
+        pkg_versions = {result['versionname']: ver_info}
+        if target_version and target_version not in pkg_versions:
+            pkg_versions[target_version] = ver_info
         package = {
-            result['package_name']: {
-                result['versionname']: {
-                    'version_code': result['versioncode'],
-                    'arch': result['arch']
-                }
-            }
+            result['package_name']: pkg_versions
         }
 
         return package
@@ -442,6 +444,8 @@ class Downloader:
 
                 detected_version = None
                 
+                normalised_target_version = self.normalise_version_name(version_name) or version_name
+
                 for candidate in candidates:
                     try:
                         apk_bytes = outer_xapk.read(candidate)
@@ -449,7 +453,11 @@ class Downloader:
 
                         normalised_detected_version = self.normalise_version_name(detected_version)
                         
-                        if detected_version == version_name or normalised_detected_version == version_name:
+                        if (
+                            detected_version == version_name
+                            or normalised_detected_version == version_name
+                            or (normalised_detected_version and normalised_detected_version == normalised_target_version)
+                        ):
                             logger.info(f" ├── Base APK matches target version ({version_name})")
                             version_code = APK(apk_bytes, raw=True).version_code
                             return True, version_code
@@ -495,8 +503,13 @@ class Downloader:
         detected_version = APK(package).version_name
 
         normalise_detected_version = self.normalise_version_name(detected_version)
+        normalised_target_version = self.normalise_version_name(target_version) or target_version
 
-        if detected_version == target_version or normalise_detected_version == target_version:
+        if (
+            detected_version == target_version
+            or normalise_detected_version == target_version
+            or (normalise_detected_version and normalise_detected_version == normalised_target_version)
+        ):
             logger.info(f" ├── [✓] Base APK matches target version ({target_version})")
             version_code = APK(package).version_code
             return True, version_code
