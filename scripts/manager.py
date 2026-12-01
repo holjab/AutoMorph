@@ -105,7 +105,7 @@ class Patched:
         target_sdk = None
         patched_package_name = package_name
         patched_version_code = version_code
-        patched_version_name = details['version_name']
+        clean_version_name = details['version_name']
         arch = details['arch']
 
         catalogue_entry = (morphe_catalogue.get('store', {}) or {}).get(package_name) if morphe_catalogue else None
@@ -122,7 +122,7 @@ class Patched:
                 root = AXMLPrinter(z.read("AndroidManifest.xml")).get_xml_obj()
                 patched_package_name = root.attrib.get("package", package_name)
                 patched_version_code = root.attrib.get("{http://schemas.android.com/apk/res/android}versionCode", version_code)
-                patched_version_name = root.attrib.get("{http://schemas.android.com/apk/res/android}versionName", details['version_name'])
+                patched_version_name = root.attrib.get("{http://schemas.android.com/apk/res/android}versionName", clean_version_name)
 
                 uses_sdk = root.find("uses-sdk")
                 if uses_sdk is not None:
@@ -135,6 +135,7 @@ class Patched:
             logger.critical(f"\n [!] Failed to read package name from {details['output_dest'].name} - may not function with Obtanium: {e}")
             patched_package_name = package_name
             patched_version_code = version_code
+            patched_version_name = clean_version_name
 
         clean_base = self.base_url.rstrip("/")
         repo_base = clean_base if clean_base.endswith("/repo") else f"{clean_base}/repo"
@@ -144,7 +145,7 @@ class Patched:
         morphe = re.search(r"(\d+\.\d+\.\d+)", self.morphe_location.resolve().name) 
         morphe_version = morphe.group(1) if morphe else "Unknown"
 
-        self.patched_data.setdefault(package_name, {})[patched_version_name] = {
+        self.patched_data.setdefault(package_name, {})[clean_version_name] = {
             'metadata': {
                 **details['time'],
                 'icon_url': icon_url,
