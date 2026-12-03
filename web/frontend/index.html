@@ -1884,11 +1884,106 @@
     </div>
   </div>
 
+  <!-- ========================================================================
+       MODAL 7: Manual Base Package Upload (.apk / .xapk)
+       ======================================================================== -->
+  <div id="modal-upload-package" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 580px; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 10px;">
+          <span class="material-symbols-rounded" style="color: var(--primary-cyan); font-size: 24px;">upload_file</span>
+          <div>
+            <div id="upload-modal-app-name" style="font-size: 1rem; font-weight: 700;">Upload Base Package</div>
+            <div id="upload-modal-pkg-name" style="font-size: 0.75rem; color: var(--text-dim); font-weight: 400; font-family: var(--font-mono);">com.example</div>
+          </div>
+        </div>
+        <button id="btn-upload-modal-close-x" class="btn btn-secondary btn-icon-only btn-sm" aria-label="Close modal" type="button">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="modal-scroll-body" style="padding: 20px 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 16px;">
+        <p style="font-size: 0.8125rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
+          Upload your own <code style="color: var(--primary-cyan);">.apk</code> or <code style="color: var(--primary-cyan);">.xapk</code> if automatic download sources fail. It will be auto-named and placed in the expected original package directory.
+        </p>
+
+        <!-- Version Name Input + Quick Suggestions -->
+        <div class="form-group" style="margin-bottom: 0;">
+          <label class="form-label" for="upload-version-input">Target Version</label>
+          <input type="text" id="upload-version-input" class="form-control" placeholder="e.g. 20.14.43" autocomplete="off" style="font-family: var(--font-mono);">
+          <div id="upload-suggested-versions" style="display: none; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center;"></div>
+          <div class="form-subtext">Must match the app version string targeted by your patch repository.</div>
+        </div>
+
+        <!-- Drag & Drop / File Picker -->
+        <div class="form-group" style="margin-bottom: 0;">
+          <label class="form-label">Package File (.apk or .xapk)</label>
+          <div id="upload-dropzone" tabindex="0" role="button" aria-label="Select APK or XAPK file" style="border: 2px dashed var(--border-subtle); border-radius: var(--radius-md); padding: 22px 16px; text-align: center; background: var(--bg-surface-elevated); cursor: pointer; transition: border-color 0.15s, background 0.15s;">
+            <input type="file" id="upload-file-input" accept=".apk,.xapk" class="hidden">
+            <span class="material-symbols-rounded" style="font-size: 32px; color: var(--primary-cyan); display: block; margin-bottom: 6px;">cloud_upload</span>
+            <div id="upload-dropzone-title" style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">Click to choose or drag &amp; drop a file</div>
+            <div id="upload-dropzone-sub" style="font-size: 0.75rem; color: var(--text-dim); margin-top: 4px;">Supports .apk and .xapk • Uploaded in 5 MB chunks</div>
+          </div>
+        </div>
+
+        <!-- Destination Preview & Overwrite Warning -->
+        <div id="upload-dest-preview-box" style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 0.75rem;">
+          <div style="color: var(--text-dim); font-weight: 600; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.4px;">Destination Preview</div>
+          <div id="upload-dest-preview" style="font-family: var(--font-mono); color: var(--primary-cyan); word-break: break-all;">apps/original/com.example/&lt;version&gt;/com.example.apk</div>
+          <div id="upload-overwrite-warning" class="hidden" style="margin-top: 8px; padding: 6px 8px; border-radius: var(--radius-xs); background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: var(--color-warning); display: flex; align-items: center; gap: 6px;">
+            <span class="material-symbols-rounded" style="font-size: 16px;">warning</span>
+            <span>A package for this version already exists on disk and will be replaced.</span>
+          </div>
+        </div>
+
+        <!-- Upload Progress -->
+        <div id="upload-progress-box" class="hidden" style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.8125rem; margin-bottom: 8px;">
+            <span id="upload-progress-label" style="font-weight: 600; color: var(--text-main);">Uploading...</span>
+            <span id="upload-progress-pct" style="font-family: var(--font-mono); color: var(--primary-cyan); font-weight: 600;">0%</span>
+          </div>
+          <div style="width: 100%; height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden;">
+            <div id="upload-progress-bar" style="width: 0%; height: 100%; background: var(--primary-cyan); transition: width 0.15s ease;"></div>
+          </div>
+          <div id="upload-progress-detail" style="font-size: 0.75rem; color: var(--text-dim); margin-top: 6px; font-family: var(--font-mono);"></div>
+        </div>
+
+        <!-- Error Banner -->
+        <div id="upload-error-box" class="hidden" style="font-size: 0.8125rem; padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--color-danger); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="font-size: 18px; flex-shrink: 0;">error</span>
+          <span id="upload-error-text" style="word-break: break-word;"></span>
+        </div>
+
+        <!-- Patch Immediately Option -->
+        <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 0.8125rem; color: var(--text-main); cursor: pointer; user-select: none;">
+          <input type="checkbox" id="upload-patch-now-checkbox" style="accent-color: var(--primary-cyan); width: 16px; height: 16px; cursor: pointer;">
+          <span>Start patching this package immediately after upload</span>
+        </label>
+
+        <!-- Existing Original Versions on Disk -->
+        <div id="upload-existing-section" style="border-top: 1px solid var(--border-subtle); padding-top: 12px;">
+          <div style="font-size: 0.75rem; font-weight: 700; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 8px;">Existing Original Versions on Disk</div>
+          <div id="upload-existing-list" style="display: flex; flex-direction: column; gap: 6px; font-size: 0.8125rem; color: var(--text-muted);">
+            Loading...
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer" style="padding: 14px 24px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+        <button id="btn-upload-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+        <button id="btn-upload-submit" class="btn btn-primary btn-sm" type="button" disabled>
+          <span class="material-symbols-rounded" style="font-size: 16px;">upload</span>
+          <span>Upload Package</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container" style="position: fixed; bottom: 24px; right: 24px; display: flex; flex-direction: column; gap: 8px; z-index: 200;"></div>
 
   <!-- Script logic -->
   <script src="js/qrcode.min.js"></script>
-  <script src="js/app.js?v=4.6"></script>
+  <script src="js/app.js?v=4.7"></script>
 </body>
 </html>

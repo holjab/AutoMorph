@@ -745,6 +745,10 @@ body::after {
   box-shadow: var(--shadow-md);
 }
 
+.app-card.menu-open {
+  z-index: 25;
+}
+
 .app-card.is-disabled {
   opacity: 0.7;
   background: rgba(17, 24, 39, 0.6);
@@ -1319,6 +1323,74 @@ a.drawer-patch-owner-chip:hover,
 .card-actions-group {
   display: flex;
   gap: 6px;
+}
+
+.card-more-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.card-more-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  min-width: 210px;
+  padding: 6px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  z-index: 30;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.card-more-menu.open {
+  display: flex;
+}
+
+.card-more-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  text-align: left;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.card-more-item:hover {
+  background: var(--bg-surface-hover);
+  color: var(--primary-cyan);
+}
+
+.card-more-item .material-symbols-rounded {
+  font-size: 17px;
+  flex-shrink: 0;
+}
+
+.card-more-item.danger {
+  color: var(--color-danger);
+}
+
+.card-more-item.danger:hover {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--color-danger);
+}
+
+.card-more-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 4px 2px;
 }
 
 /* ==========================================================================
@@ -2727,6 +2799,15 @@ body {
     justify-content: center !important;
     padding: 7px 0 !important;
     box-sizing: border-box !important;
+  }
+
+  .card-actions-group .card-more-wrap {
+    flex: 1 !important;
+    display: flex !important;
+  }
+
+  .card-actions-group .card-more-wrap > .btn {
+    width: 100% !important;
   }
 
   /* Settings Grids */

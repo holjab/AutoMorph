@@ -8,14 +8,12 @@ import urllib.parse
 from pathlib import Path
 import logging
 from datetime import datetime
-from pyaxmlparser.axmlprinter import AXMLPrinter
-from zipfile import ZipFile
 
 logger = logging.getLogger(__name__)
 
 class Morphe:
 
-    def __init__(self, project_root: Path, original_dir: Path, detailed_app_list: dict[str, dict], repo_details: dict[str, dict], low_spec_mode: bool, force: bool, base_url: str, patched_data: data) -> None:
+    def __init__(self, project_root: Path, original_dir: Path, detailed_app_list: dict[str, dict], repo_details: dict[str, dict], low_spec_mode: bool, force: bool, base_url: str, patched_data: dict) -> None:
         self.project_root = project_root
         self.repo_details = repo_details
         self.low_spec_mode = low_spec_mode
@@ -32,7 +30,7 @@ class Morphe:
         self.repo_versions_json = self.state_dir / "repo_versions.json"
         self.options_checksum_json = self.state_dir / "options_checksum.json"
 
-        self.repo_search: dict[str, set[str]] = {}
+        self.repo_search: dict[str, dict[str, set[str]]] = {}
         self.enabled_patches_per_app: dict[str, dict[str, dict[str, str]]]
 
     def get_cached_repo(self, repo: str, channel: str, warn_missing: bool = True) -> Path | None:
@@ -64,7 +62,7 @@ class Morphe:
 #             MAIN              #
 #################################
 
-    def package_req_main(self) -> tuple[dict[str, list[str]], dict] | None:
+    def package_req_main(self) -> tuple[dict[str, dict[str, dict]], dict] | None:
         self.repo_search = self.scan_updates()
 
         if self.force:
@@ -83,8 +81,12 @@ class Morphe:
 #    FIND NEW/UPDATED REPOS     #
 #################################
 
-    def scan_updates(self) -> dict[str, set[str]]:
+    def scan_updates(self) -> dict[str, dict[str, set[str]]]:
         new_repo_versions = self.find_repo_version()
+
+        if new_repo_versions is None:
+            return {}
+
         updated_repos = self.check_repo_update(new_repo_versions)
 
         if updated_repos:
@@ -105,7 +107,7 @@ class Morphe:
         
         return self.check_options_change(updated_repos)
 
-    def find_repo_version(self) -> dict[str, list[str]] | None:
+    def find_repo_version(self) -> dict[str, dict[str, list[str]]] | None:
         repo_version = {}
         token = os.getenv("GITHUB_TOKEN")
 
@@ -143,7 +145,7 @@ class Morphe:
 
         return repo_version
 
-    def make_api_urls(self, repo: dict, token: str):
+    def make_api_urls(self, repo: str, token: str | None) -> None:
         owner = self.repo_details[repo]['owner']
         repo_name = self.repo_details[repo]['repo_name']
         repo_type = self.repo_details[repo]['repo_type']
@@ -197,7 +199,7 @@ class Morphe:
 
         self.repo_details[repo].update({'api_urls': api_urls, 'headers': headers})
 
-    def check_repo_update(self, new_repo_versions: dict[str, list[str]]) -> dict[str, set[str]]:
+    def check_repo_update(self, new_repo_versions: dict[str, dict[str, list[str]]]) -> dict[str, dict[str, set[str]]]:
         repo_search = {} 
 
         if self.repo_versions_json.is_file():
@@ -251,7 +253,7 @@ class Morphe:
 
         return repo_search
 
-    def build_repo_cache(self, updated_repos: dict[str, set[str]]) -> None:
+    def build_repo_cache(self, updated_repos: dict[str, dict[str, set[str]]]) -> None:
         for repo in updated_repos:
             owner = self.repo_details[repo]['owner']
             repo_name = self.repo_details[repo]['repo_name']
@@ -338,7 +340,7 @@ class Morphe:
                     
                     continue
 
-    def check_options_change(self, updated_repos: dict[str, set[str]]) -> dict[str, set[str]]:
+    def check_options_change(self, updated_repos: dict[str, dict[str, set[str]]]) -> dict[str, dict[str, set[str]]]:
         logger.info(f"\n[*] Checking for updates to options files...")
 
         repo_options_list = []
@@ -391,7 +393,7 @@ class Morphe:
 
         return updated_repos
                     
-    def write_repo_versions_json(self, new_repo_versions: dict[str, list[str]]) -> None:
+    def write_repo_versions_json(self, new_repo_versions: dict[str, dict[str, list[str]]]) -> None:
         logger.info("\n[*] Updating/creating repo version cache...")
 
         try:
@@ -472,7 +474,7 @@ class Morphe:
 #           OPTIONS             #
 #################################
 
-    def options_main(self) -> tuple[dict[str, dict[str, dict[str, str]]], set[str]]:
+    def options_main(self) -> tuple[dict[str, dict[str, dict[str, str]]], dict[str, set[str]]]:
         repo_options_locations = self.make_options()
         checksums = self.generate_checksum(repo_options_locations)
         self.write_options_checksum_json(checksums)
@@ -529,7 +531,7 @@ class Morphe:
 
         return repo_options_locations
 
-    def filter_repos(self) -> tuple[dict[str, dict[str, dict[str, str]]], set[str]]:
+    def filter_repos(self) -> tuple[dict[str, dict[str, dict[str, str]]], dict[str, set[str]]]:
         enabled_patches_per_app = {}
         all_enabled_repos = {}
 
@@ -709,13 +711,13 @@ class Morphe:
 #      GET PATCH VERSIONS       #
 #################################
 
-    def get_patch_versions_main(self, enabled_patches_per_app: dict[str, dict[str, dict[str, str]]], enabled_repos: set[str]) -> tuple[dict[str, list[str]], dict[str, dict[str, dict[str, tuple[str, tuple[int, ...], str]]]]]:
+    def get_patch_versions_main(self, enabled_patches_per_app: dict[str, dict[str, dict[str, str]]], enabled_repos: dict[str, set[str]]) -> tuple[dict[str, dict[str, dict]], dict[str, dict[str, dict[str, dict]]]]:
         enabled_patches_per_app_versions = self.get_patch_versions(enabled_repos, enabled_patches_per_app)
         logger.debug(f"enabled_patches_per_app_versions:\n{enabled_patches_per_app_versions}")
         package_req = self.find_package_req(enabled_patches_per_app_versions)
         return package_req, enabled_patches_per_app_versions
 
-    def get_patch_versions(self, enabled_repos: set[str], enabled_patches_per_app: dict[str, dict[str, dict[str, str]]]) -> dict[str, dict[str, dict[str, tuple[str, tuple[int, ...], str]]]]: 
+    def get_patch_versions(self, enabled_repos: dict[str, set[str]], enabled_patches_per_app: dict[str, dict[str, dict[str, str]]]) -> dict[str, dict[str, dict[str, dict]]]:
         logger.info(f"\n[*] Searching for patches in {len(enabled_repos)} repos:")
         enabled_patches_per_app_versions = {}
 
@@ -815,8 +817,8 @@ class Morphe:
                     logger.error(f" │     └── [✗] Repo search failed (exit code {result.returncode}): {err_msg}")
 
         return enabled_patches_per_app_versions
-     
-    def find_package_req(self, enabled_patches_per_app_versions: dict[str, dict[str, dict[str, tuple[str, tuple[int, ...], str]]]]) -> dict[str, list[str]]:
+
+    def find_package_req(self, enabled_patches_per_app_versions: dict[str, dict[str, dict[str, dict]]]) -> dict[str, dict[str, dict]]:
         output = {}
 
         for package_name, aliases  in enabled_patches_per_app_versions.items():
@@ -845,13 +847,14 @@ class Morphe:
 #            PATCH              #
 #################################
 
-    def check_options_to_use(self, package_name: str, target_version: str, latest: bool, enabled_patches_per_app_versions: dict, run: int) -> tuple[set[str], Path]:
+    def check_options_to_use(self, package_name: str, target_version: str, latest: bool, enabled_patches_per_app_versions: dict, run: int) -> tuple[dict[str, str], Path]:
         if run == 1:
             repos = self.check_repo_reqs(enabled_patches_per_app_versions[package_name], target_version)
             options_to_use = self.merge_target_repos(package_name, repos, target_version)
             self.check_aliase_clash(package_name, target_version, enabled_patches_per_app_versions[package_name], options_to_use)
             logger.debug("run == 1")
-        if run == 2:
+
+        else:
             version_digits = re.findall(r"\d+", target_version)
             target_tuple = tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)
             repo_per_version = self.check_repo_per_version(enabled_patches_per_app_versions[package_name])
@@ -897,7 +900,7 @@ class Morphe:
 
         return output 
 
-    def patch(self, package_name: str, version_name: str, repos: set[str], options_to_use: Path, striplibs: bool, strat: int, arch: str, output: Path) -> tuple[bool, Path | str | None, str | None, dict | None]:
+    def patch(self, package_name: str, version_name: str, repos: dict[str, str], options_to_use: Path, striplibs: bool, strat: int, arch: str, output: Path) -> tuple[bool, Path | str | None, Path | str | None, dict | None]:
         dest = None
 
         cmd = ["java"]

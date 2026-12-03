@@ -12,10 +12,13 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
+import shutil
 import sys
 import time
 from typing import Any
 import urllib.parse
+import uuid
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -1216,6 +1219,407 @@ async def open_obtainium_redirect(request: Request):
 </body>
 </html>"""
     return HTMLResponse(content=html)
+
+
+# ---------------------------------------------------------------------------
+# Manual Original Package Upload API (/api/original/...)
+# ---------------------------------------------------------------------------
+
+_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9_.]+$")
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_catalog_compat_cache: dict[str, Any] = {"mtime": 0.0, "versions": {}}
+
+
+def _resolve_original_root() -> Path:
+    """Resolves the unpatched original APK root directory from config.yaml or default."""
+    rel_or_abs = Path("apps/original")
+    try:
+        _, data = config_manager.load_config_raw()
+        raw_loc = data.get("unpatched_app_location")
+        if raw_loc and str(raw_loc).strip():
+            rel_or_abs = Path(str(raw_loc).strip())
+    except Exception:
+        pass
+    resolved = rel_or_abs if rel_or_abs.is_absolute() else (PROJECT_ROOT / rel_or_abs)
+    resolved.mkdir(parents=True, exist_ok=True)
+    return resolved.resolve()
+
+
+def _validate_package_name(package_name: str) -> str:
+    cleaned = package_name.strip()
+    if (
+        not cleaned
+        or not _PKG_NAME_RE.match(cleaned)
+        or ".." in cleaned
+        or cleaned.startswith(".")
+        or cleaned.endswith(".")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid package name.")
+    return cleaned
+
+
+def _validate_version_name(version_name: str) -> str:
+    cleaned = version_name.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 128
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or cleaned in (".", "..")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid version name.")
+    return cleaned
+
+
+def _validate_package_ext(ext: str) -> str:
+    cleaned = ext.strip().lower().lstrip(".")
+    if cleaned not in ("apk", "xapk"):
+        raise HTTPException(status_code=400, detail="Only .apk and .xapk files are supported.")
+    return cleaned
+
+
+def _validate_upload_id(upload_id: str) -> str:
+    cleaned = upload_id.strip()
+    if not _UPLOAD_ID_RE.match(cleaned):
+        raise HTTPException(status_code=400, detail="Invalid upload_id.")
+    return cleaned
+
+
+def _safe_original_path(original_root: Path, *parts: str) -> Path:
+    target = original_root
+    for part in parts:
+        target = target / part
+    resolved = target.resolve()
+    try:
+        resolved.relative_to(original_root.resolve())
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Forbidden path.")
+    if resolved == original_root.resolve():
+        raise HTTPException(status_code=400, detail="Invalid target path.")
+    return resolved
+
+
+def _cleanup_stale_upload_parts(version_dir: Path, max_age_seconds: int = 3600) -> None:
+    if not version_dir.is_dir():
+        return
+    cutoff = time.time() - max_age_seconds
+    for pattern in ("*.part", "*.chunk"):
+        for tmp_file in version_dir.glob(pattern):
+            try:
+                if tmp_file.stat().st_mtime < cutoff:
+                    tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _get_catalog_compatible_versions(package_name: str) -> list[str]:
+    """Reads compatible version strings for a package from morphe_catalog.json (mtime-cached)."""
+    catalog_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "morphe_catalog.json"
+    if not catalog_file.is_file():
+        return []
+
+    try:
+        mtime = catalog_file.stat().st_mtime
+        if mtime != _catalog_compat_cache["mtime"]:
+            with catalog_file.open("r", encoding="utf-8") as f:
+                raw = json.load(f) or {}
+            versions_by_pkg: dict[str, list[str]] = {}
+            for group in raw.get("compatibilities") or []:
+                if not isinstance(group, list):
+                    continue
+                for entry in group:
+                    if not isinstance(entry, dict):
+                        continue
+                    pkg = str(entry.get("packageName") or entry.get("package") or "").strip()
+                    if not pkg or pkg == "__universal__":
+                        continue
+                    bucket = versions_by_pkg.setdefault(pkg, [])
+                    for target in entry.get("targets") or []:
+                        if isinstance(target, dict) and target.get("version"):
+                            ver = str(target["version"]).strip()
+                            if ver and ver not in bucket:
+                                bucket.append(ver)
+            _catalog_compat_cache["mtime"] = mtime
+            _catalog_compat_cache["versions"] = versions_by_pkg
+        return list(_catalog_compat_cache["versions"].get(package_name, []))
+    except Exception:
+        return []
+
+
+def _collect_suggested_versions(package_name: str) -> list[dict[str, str]]:
+    """Collects likely target versions from recent runs, pinned config, built registry, and catalog."""
+    suggestions: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add_suggestion(ver: Any, label: str) -> None:
+        v = str(ver or "").strip()
+        if not v or v.lower() in ("latest", "any", "none", "null") or v in seen:
+            return
+        seen.add(v)
+        suggestions.append({"version": v, "label": label})
+
+    # 1. Recent run attempts / failures (highest relevance if a download failed)
+    pkg_run_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "package_runs" / f"{package_name}.json"
+    if pkg_run_file.is_file():
+        try:
+            with pkg_run_file.open("r", encoding="utf-8") as f:
+                run_data = json.load(f) or {}
+            for tv in run_data.get("target_versions") or []:
+                add_suggestion(tv, "Target version")
+            for att in run_data.get("attempts") or []:
+                if isinstance(att, dict):
+                    stage = str(att.get("stage") or "")
+                    lbl = "Failed download" if "download" in stage.lower() else "Recent attempt"
+                    add_suggestion(att.get("version") or att.get("target_version"), lbl)
+        except Exception:
+            pass
+
+    last_report_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "logs" / "last_run_report.json"
+    if last_report_file.is_file():
+        try:
+            with last_report_file.open("r", encoding="utf-8") as f:
+                rep = json.load(f) or {}
+            fail_entry = (rep.get("failures") or {}).get(package_name)
+            if isinstance(fail_entry, dict):
+                for tv in fail_entry.get("target_versions") or []:
+                    add_suggestion(tv, "Failed target")
+                for att in fail_entry.get("attempts") or []:
+                    if isinstance(att, dict):
+                        stage = str(att.get("stage") or "")
+                        lbl = "Failed download" if "download" in stage.lower() else "Failed attempt"
+                        add_suggestion(att.get("version") or att.get("target_version"), lbl)
+        except Exception:
+            pass
+
+    # 2. Pinned version in config.yaml if present
+    try:
+        _, raw_cfg = config_manager.load_config_raw()
+        for item in (raw_cfg.get("packages") or raw_cfg.get("apps") or []):
+            if isinstance(item, dict):
+                pkg = str(item.get("package_name") or item.get("package") or "").strip()
+                if pkg == package_name and item.get("version"):
+                    add_suggestion(item.get("version"), "Configured version")
+    except Exception:
+        pass
+
+    # 3. Catalog compatible versions (most recent first, capped for UI clarity)
+    catalog_vers = _get_catalog_compatible_versions(package_name)
+    for ver in reversed(catalog_vers[-5:]):
+        add_suggestion(ver, "Compatible")
+
+    # 4. Latest patched version on record
+    try:
+        registry = config_manager.load_patched_registry()
+        pkg_entry = registry.get(package_name)
+        if isinstance(pkg_entry, dict):
+            for ver_name in list(pkg_entry.keys())[-3:]:
+                add_suggestion(ver_name, "Last built")
+    except Exception:
+        pass
+
+    return suggestions[:8]
+
+
+@app.get("/api/original/{package_name}")
+def get_original_package_info(package_name: str) -> dict[str, Any]:
+    """Lists uploaded/cached original packages for a package and suggests target versions."""
+    pkg = _validate_package_name(package_name)
+    original_root = _resolve_original_root()
+    pkg_dir = _safe_original_path(original_root, pkg)
+
+    tz = config_manager.get_current_timezone()
+    versions_on_disk: list[dict[str, Any]] = []
+
+    if pkg_dir.is_dir():
+        for entry in pkg_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            pkg_files = [
+                f for f in entry.iterdir()
+                if f.is_file() and f.suffix.lower() in (".apk", ".xapk")
+            ]
+            if not pkg_files:
+                continue
+            # Prefer exact auto-named file first
+            pkg_files.sort(key=lambda f: (f.stem != pkg, f.name.lower()))
+            primary = pkg_files[0]
+            try:
+                st = primary.stat()
+                versions_on_disk.append({
+                    "version": entry.name,
+                    "filename": primary.name,
+                    "ext": primary.suffix.lower().lstrip("."),
+                    "size_bytes": st.st_size,
+                    "size": format_bytes(st.st_size),
+                    "mtime": datetime.fromtimestamp(st.st_mtime, tz=tz).strftime("%Y-%m-%d %H:%M"),
+                    "mtime_ts": st.st_mtime,
+                })
+            except OSError:
+                pass
+
+    versions_on_disk.sort(key=lambda x: x.get("mtime_ts", 0), reverse=True)
+    for item in versions_on_disk:
+        item.pop("mtime_ts", None)
+
+    try:
+        display_root = str(original_root.relative_to(PROJECT_ROOT))
+    except ValueError:
+        display_root = str(original_root)
+
+    return {
+        "package_name": pkg,
+        "original_root": display_root,
+        "versions_on_disk": versions_on_disk,
+        "suggested_versions": _collect_suggested_versions(pkg),
+    }
+
+
+@app.post("/api/original/upload")
+async def upload_original_package(
+    request: Request,
+    package_name: str,
+    version_name: str,
+    ext: str,
+    upload_id: str = "",
+    chunk_index: int = 0,
+    total_chunks: int = 1,
+) -> dict[str, Any]:
+    """
+    Streams a raw (or chunked) .apk/.xapk upload directly into
+    <original_root>/<package_name>/<version_name>/<package_name>.<ext>.
+    """
+    pkg = _validate_package_name(package_name)
+    ver = _validate_version_name(version_name)
+    clean_ext = _validate_package_ext(ext)
+    uid = _validate_upload_id(upload_id) if upload_id else uuid.uuid4().hex[:16]
+
+    if total_chunks < 1 or chunk_index < 0 or chunk_index >= total_chunks:
+        raise HTTPException(status_code=400, detail="Invalid chunk_index or total_chunks.")
+
+    original_root = _resolve_original_root()
+    version_dir = _safe_original_path(original_root, pkg, ver)
+    version_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_upload_parts(version_dir)
+
+    part_path = version_dir / f"{pkg}.{uid}.part"
+    chunk_path = version_dir / f"{pkg}.{uid}.chunk"
+
+    if chunk_index > 0 and not part_path.is_file():
+        raise HTTPException(
+            status_code=409,
+            detail="Upload session not found or expired. Please restart the upload.",
+        )
+
+    chunk_bytes = 0
+    try:
+        with chunk_path.open("wb") as cf:
+            async for data in request.stream():
+                if data:
+                    cf.write(data)
+                    chunk_bytes += len(data)
+    except Exception as e:
+        chunk_path.unlink(missing_ok=True)
+        logger.warning(f"Upload stream interrupted for {pkg} v{ver} (chunk {chunk_index}): {e}")
+        raise HTTPException(status_code=499, detail="Upload stream interrupted.")
+
+    if chunk_bytes == 0:
+        chunk_path.unlink(missing_ok=True)
+        if chunk_index == 0:
+            part_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Empty upload chunk received.")
+
+    try:
+        if chunk_index == 0:
+            chunk_path.replace(part_path)
+        else:
+            with part_path.open("ab") as pf, chunk_path.open("rb") as cf:
+                shutil.copyfileobj(cf, pf, length=1024 * 1024)
+            chunk_path.unlink(missing_ok=True)
+    except Exception as e:
+        chunk_path.unlink(missing_ok=True)
+        logger.error(f"Failed assembling upload for {pkg} v{ver}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed writing uploaded package to disk.")
+
+    if chunk_index < total_chunks - 1:
+        return {
+            "status": "chunk_received",
+            "upload_id": uid,
+            "chunk_index": chunk_index,
+            "total_chunks": total_chunks,
+            "bytes_written": part_path.stat().st_size,
+        }
+
+    # Final chunk received: remove conflicting candidate package files and finalize atomically
+    dest_path = version_dir / f"{pkg}.{clean_ext}"
+    for old_name in (
+        f"{pkg}.apk",
+        f"{pkg}.xapk",
+        f"{pkg}-{ver}.apk",
+        f"{pkg}-{ver}.xapk",
+    ):
+        old_file = version_dir / old_name
+        if old_file.is_file() and old_file != dest_path:
+            old_file.unlink(missing_ok=True)
+
+    part_path.replace(dest_path)
+    final_size = dest_path.stat().st_size
+
+    try:
+        rel_dest = str(dest_path.relative_to(PROJECT_ROOT))
+    except ValueError:
+        rel_dest = str(dest_path)
+
+    logger.info(f"[+] Uploaded base package for {pkg} v{ver}: {dest_path} ({format_bytes(final_size)})")
+    return {
+        "status": "completed",
+        "package_name": pkg,
+        "version_name": ver,
+        "filename": dest_path.name,
+        "relative_path": rel_dest,
+        "size_bytes": final_size,
+        "size": format_bytes(final_size),
+    }
+
+
+@app.delete("/api/original/upload")
+def cancel_original_upload(package_name: str, version_name: str, upload_id: str) -> dict[str, Any]:
+    """Cleans up temporary .part/.chunk files for a cancelled upload."""
+    pkg = _validate_package_name(package_name)
+    ver = _validate_version_name(version_name)
+    uid = _validate_upload_id(upload_id)
+
+    original_root = _resolve_original_root()
+    version_dir = _safe_original_path(original_root, pkg, ver)
+    for suffix in ("part", "chunk"):
+        tmp = version_dir / f"{pkg}.{uid}.{suffix}"
+        if tmp.is_file():
+            tmp.unlink(missing_ok=True)
+
+    if version_dir.is_dir() and not any(version_dir.iterdir()):
+        version_dir.rmdir()
+
+    return {"status": "cleaned", "upload_id": uid}
+
+
+@app.delete("/api/original/{package_name}/{version_name}")
+def delete_original_package_version(package_name: str, version_name: str) -> dict[str, Any]:
+    """Deletes an uploaded/cached original version directory for a package."""
+    pkg = _validate_package_name(package_name)
+    ver = _validate_version_name(version_name)
+    original_root = _resolve_original_root()
+    version_dir = _safe_original_path(original_root, pkg, ver)
+
+    if not version_dir.exists():
+        raise HTTPException(status_code=404, detail="Original version folder not found.")
+
+    shutil.rmtree(version_dir)
+    pkg_dir = original_root / pkg
+    if pkg_dir.is_dir() and not any(pkg_dir.iterdir()):
+        pkg_dir.rmdir()
+
+    return {"status": "deleted", "package_name": pkg, "version_name": ver}
 
 
 # ---------------------------------------------------------------------------

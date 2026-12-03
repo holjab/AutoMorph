@@ -66,7 +66,7 @@ class Patched:
             if is_applied and sha:
                 target_shas[sha] = r
 
-        if results:
+        if isinstance(results, dict):
             applied_patches_res = results.get('appliedPatches')
             
             if applied_patches_res:  
@@ -75,7 +75,7 @@ class Patched:
                     alias = "Unable to detemine alias"
                     patch_options = "Unable to determine patch options"
 
-                    if bundles:
+                    if isinstance(bundles, list):
                         repo, patch_options = self.find_repo(patch_name, bundles, target_shas)
 
                     aliases = self.enabled_patches_per_app.get(package_name)
@@ -105,7 +105,8 @@ class Patched:
         target_sdk = None
         patched_package_name = package_name
         patched_version_code = version_code
-        patched_version_name = details['version_name']
+        clean_version_name = details['version_name']
+        patched_version_name = clean_version_name
         arch = details['arch']
 
         catalogue_entry = (morphe_catalogue.get('store', {}) or {}).get(package_name) if morphe_catalogue else None
@@ -120,16 +121,17 @@ class Patched:
         try:
             with ZipFile(details['output_dest'], 'r') as z:
                 root = AXMLPrinter(z.read("AndroidManifest.xml")).get_xml_obj()
-                patched_package_name = root.attrib.get("package", package_name)
-                patched_version_code = root.attrib.get("{http://schemas.android.com/apk/res/android}versionCode", version_code)
-                patched_version_name = root.attrib.get("{http://schemas.android.com/apk/res/android}versionName", details['version_name'])
+                if root is not None:
+                    patched_package_name = root.attrib.get("package", package_name)
+                    patched_version_code = root.attrib.get("{http://schemas.android.com/apk/res/android}versionCode", version_code)
+                    patched_version_name = root.attrib.get("{http://schemas.android.com/apk/res/android}versionName", clean_version_name)
 
-                uses_sdk = root.find("uses-sdk")
-                if uses_sdk is not None:
-                    raw_min = str(uses_sdk.attrib.get("{http://schemas.android.com/apk/res/android}minSdkVersion"))
-                    raw_target = str(uses_sdk.attrib.get("{http://schemas.android.com/apk/res/android}targetSdkVersion"))
-                    min_sdk = int(raw_min) if raw_min and raw_min.isdigit() else None
-                    target_sdk = int(raw_target) if raw_target and raw_target.isdigit() else None
+                    uses_sdk = root.find("uses-sdk")
+                    if uses_sdk is not None:
+                        raw_min = str(uses_sdk.attrib.get("{http://schemas.android.com/apk/res/android}minSdkVersion"))
+                        raw_target = str(uses_sdk.attrib.get("{http://schemas.android.com/apk/res/android}targetSdkVersion"))
+                        min_sdk = int(raw_min) if raw_min and raw_min.isdigit() else None
+                        target_sdk = int(raw_target) if raw_target and raw_target.isdigit() else None
             
         except Exception as e:
             logger.critical(f"\n [!] Failed to read package name from {details['output_dest'].name} - may not function with Obtanium: {e}")
@@ -144,7 +146,7 @@ class Patched:
         morphe = re.search(r"(\d+\.\d+\.\d+)", self.morphe_location.resolve().name) 
         morphe_version = morphe.group(1) if morphe else "Unknown"
 
-        self.patched_data.setdefault(package_name, {})[patched_version_name] = {
+        self.patched_data.setdefault(package_name, {})[clean_version_name] = {
             'metadata': {
                 **details['time'],
                 'icon_url': icon_url,
@@ -180,7 +182,7 @@ class Patched:
         }
 
         
-    def find_repo(self, patch: str, bundles: list[dict], target_shas: dict[str, str]) -> str:
+    def find_repo(self, patch: str, bundles: list[dict], target_shas: dict[str, str]) -> tuple[str, dict | None]:
         for bundle in bundles:
             patch_data = bundle.get("patches", {}).get(patch)
             if patch_data and patch_data.get("enabled"):
@@ -207,13 +209,19 @@ class Patched:
 
     def get_size(self, package: Path) -> dict[str, int | str]:
         size_in_bytes = package.stat().st_size
-        size = {'size_bytes': size_in_bytes}
+        scaled_size = float(size_in_bytes)
+        unit = "TB"
 
-        for unit in ["B", "KB", "MB", "GB", "TB"]:
-            if size_in_bytes < 1024:
-                size['file_size'] = f"{size_in_bytes:.2f} {unit}"
-                return size
-            size_in_bytes /= 1024
+        for candidate in ("B", "KB", "MB", "GB"):
+            if scaled_size < 1024:
+                unit = candidate
+                break
+            scaled_size /= 1024
+
+        return {
+            "size_bytes": size_in_bytes,
+            "file_size": f"{scaled_size:.2f} {unit}",
+        }
     
 class Cleaner:
     def __init__(self, patched_results: dict, patched_dir: Path, original_dir: Path, patched_json: Path, max_original_packages: int, max_patched_packages: int) -> None:
@@ -343,7 +351,7 @@ class Obtanium:
         return ob_export
 
 class FDroid:
-    def __init__(self, base_url: str, patched_results: dict, indexv2: dict):
+    def __init__(self, base_url: str, patched_results: dict, indexv2: dict | None):
         self.time = int(time.time() * 1000)
         self.patched_results = patched_results
         self.base_url = base_url
@@ -455,7 +463,7 @@ def main(patched: dict, repo_details: dict, detailed_package_list, base_url: str
 
     for package_name, details in patched.items():
         try:
-            p.make_patched_data(package_name, details, catalogue)
+            p.make_patched_data(package_name, details, catalogue or {})
         except Exception as e:
             logger.error(
                 f"[!] Failed to generate metadata for {package_name} v{details.get('version_name')}: {e}", 
@@ -544,9 +552,10 @@ def clean(max_original_packages: int, max_patched_packages:int, original_dir: Pa
     if migrate_patched_json and patched_json.is_file():
         migrate_patched_json(patched_json)
     patched_results = read_json(patched_json)
-    cleaner = Cleaner(patched_results, patched_dir, original_dir, patched_json, max_original_packages, max_patched_packages)
+    if patched_results is not None:
+        cleaner = Cleaner(patched_results, patched_dir, original_dir, patched_json, max_original_packages, max_patched_packages)
 
-    if patched_results and (max_original_packages or max_patched_packages):
+    if patched_results is not None and (max_original_packages or max_patched_packages):
         cleaner.clear_old_packages()
 
 def clear_logs(log_dir: Path, max_logs: int):
@@ -568,7 +577,7 @@ def build_all_jsons(state_dir: Path, patched_json: Path, base_url: str) -> None:
     patched_results = read_json(patched_json)
     existing_index = read_json(indexv2)
 
-    if patched_results: 
+    if patched_results is not None: 
         fdroid = FDroid(base_url, patched_results, existing_index)
         indexv2_data = fdroid.add_package()
         to_write['index-v2_data'] = {'data': indexv2_data, 'file': indexv2}

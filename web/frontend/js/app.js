@@ -157,6 +157,10 @@ function setupEventListeners() {
   document.getElementById('btn-obtainium-copy-json')?.addEventListener('click', copyObtainiumJson);
   document.getElementById('btn-obtainium-copy-repo')?.addEventListener('click', copyFdroidRepoUrl);
 
+  // Manual Base Package Upload Modal Controls
+  initUploadPackageModalListeners();
+  initCardMoreMenuListeners();
+
   // Docker Image Update Modal Controls
   document.getElementById('site-update-btn')?.addEventListener('click', openUpdateModal);
   document.getElementById('site-version-tag')?.addEventListener('click', openUpdateModal);
@@ -1695,15 +1699,29 @@ function renderConfiguredApps() {
                 <span class="material-symbols-rounded" style="font-size: 16px;">download</span>
               </a>
             ` : ''}
-            <button onclick="navigateToPackageFiles('${pkg}')" class="btn btn-secondary btn-sm" title="Browse files for ${pkg}">
-              <span class="material-symbols-rounded" style="font-size: 16px;">folder_open</span>
-            </button>
             <button onclick="openEditAppModal('${pkg}')" class="btn btn-secondary btn-sm" title="Configure App & Patches">
               <span class="material-symbols-rounded" style="font-size: 16px;">tune</span>
             </button>
-            <button onclick="deleteConfigApp('${pkg}')" class="btn btn-danger btn-sm btn-icon-only" title="Remove from config.yaml">
-              <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
-            </button>
+            <div class="card-more-wrap">
+              <button type="button" id="more-btn-${pkg}" onclick="toggleCardMoreMenu('${pkg}', event)" class="btn btn-secondary btn-sm btn-icon-only" title="More actions for ${pkg}" aria-haspopup="true" aria-expanded="false">
+                <span class="material-symbols-rounded" style="font-size: 16px;">more_vert</span>
+              </button>
+              <div id="more-menu-${pkg}" class="card-more-menu" role="menu" onclick="event.stopPropagation()">
+                <button type="button" class="card-more-item" role="menuitem" onclick="closeAllCardMoreMenus(); openUploadPackageModal('${pkg}')">
+                  <span class="material-symbols-rounded">upload</span>
+                  <span>Upload Base APK / XAPK</span>
+                </button>
+                <button type="button" class="card-more-item" role="menuitem" onclick="closeAllCardMoreMenus(); navigateToPackageFiles('${pkg}')">
+                  <span class="material-symbols-rounded">folder_open</span>
+                  <span>Browse Files</span>
+                </button>
+                <div class="card-more-divider"></div>
+                <button type="button" class="card-more-item danger" role="menuitem" onclick="closeAllCardMoreMenus(); deleteConfigApp('${pkg}')">
+                  <span class="material-symbols-rounded">delete</span>
+                  <span>Remove App</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -6724,6 +6742,561 @@ function copyFdroidRepoUrl() {
   }).catch(() => {
     showToast('Failed to copy URL', 'error');
   });
+}
+
+// ============================================================================
+// Card Overflow Menu (⋮)
+// ============================================================================
+
+function initCardMoreMenuListeners() {
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.card-more-wrap')) {
+      closeAllCardMoreMenus();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeAllCardMoreMenus();
+    }
+  });
+}
+
+function closeAllCardMoreMenus(exceptPkg = null) {
+  document.querySelectorAll('.card-more-menu.open').forEach((menu) => {
+    if (exceptPkg && menu.id === `more-menu-${exceptPkg}`) return;
+    menu.classList.remove('open');
+    menu.closest('.app-card')?.classList.remove('menu-open');
+    const btn = menu.parentElement?.querySelector('[aria-haspopup="true"]');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  });
+}
+
+function toggleCardMoreMenu(pkg, event) {
+  if (event) event.stopPropagation();
+  const menu = document.getElementById(`more-menu-${pkg}`);
+  const btn = document.getElementById(`more-btn-${pkg}`);
+  if (!menu) return;
+
+  const willOpen = !menu.classList.contains('open');
+  closeAllCardMoreMenus(pkg);
+
+  if (willOpen) {
+    menu.classList.add('open');
+    menu.closest('.app-card')?.classList.add('menu-open');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+  } else {
+    menu.classList.remove('open');
+    menu.closest('.app-card')?.classList.remove('menu-open');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+}
+
+// ============================================================================
+// Manual Base Package Upload Modal (.apk / .xapk, chunked)
+// ============================================================================
+
+const uploadPackageState = {
+  pkg: '',
+  originalRoot: 'apps/original',
+  file: null,
+  ext: '',
+  versionsOnDisk: [],
+  suggestedVersions: [],
+  isUploading: false,
+  abortRequested: false,
+  activeXhr: null,
+  activeUploadId: '',
+  activeVersion: '',
+};
+
+function formatUploadBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+}
+
+function initUploadPackageModalListeners() {
+  const modal = document.getElementById('modal-upload-package');
+  const closeX = document.getElementById('btn-upload-modal-close-x');
+  const cancelBtn = document.getElementById('btn-upload-cancel');
+  const submitBtn = document.getElementById('btn-upload-submit');
+  const versionInput = document.getElementById('upload-version-input');
+  const dropzone = document.getElementById('upload-dropzone');
+  const fileInput = document.getElementById('upload-file-input');
+
+  closeX?.addEventListener('click', () => closeUploadPackageModal());
+  cancelBtn?.addEventListener('click', () => {
+    if (uploadPackageState.isUploading) {
+      cancelActivePackageUpload();
+    } else {
+      closeUploadPackageModal();
+    }
+  });
+  modal?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-upload-package' && !uploadPackageState.isUploading) {
+      closeUploadPackageModal();
+    }
+  });
+
+  versionInput?.addEventListener('input', () => {
+    updateUploadDestinationPreview();
+  });
+
+  dropzone?.addEventListener('click', () => {
+    if (!uploadPackageState.isUploading) fileInput?.click();
+  });
+  dropzone?.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && !uploadPackageState.isUploading) {
+      e.preventDefault();
+      fileInput?.click();
+    }
+  });
+  dropzone?.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (!uploadPackageState.isUploading) {
+      dropzone.style.borderColor = 'var(--primary-cyan)';
+      dropzone.style.background = 'rgba(32, 207, 206, 0.08)';
+    }
+  });
+  dropzone?.addEventListener('dragleave', () => {
+    dropzone.style.borderColor = 'var(--border-subtle)';
+    dropzone.style.background = 'var(--bg-surface-elevated)';
+  });
+  dropzone?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzone.style.borderColor = 'var(--border-subtle)';
+    dropzone.style.background = 'var(--bg-surface-elevated)';
+    if (uploadPackageState.isUploading) return;
+    const droppedFile = e.dataTransfer?.files?.[0];
+    if (droppedFile) handleSelectedUploadFile(droppedFile);
+  });
+
+  fileInput?.addEventListener('change', (e) => {
+    const chosen = e.target?.files?.[0];
+    if (chosen) handleSelectedUploadFile(chosen);
+  });
+
+  submitBtn?.addEventListener('click', () => {
+    startChunkedPackageUpload();
+  });
+}
+
+function showUploadError(msg) {
+  const box = document.getElementById('upload-error-box');
+  const txt = document.getElementById('upload-error-text');
+  if (txt) txt.textContent = msg || '';
+  if (box) {
+    if (msg) box.classList.remove('hidden');
+    else box.classList.add('hidden');
+  }
+}
+
+function handleSelectedUploadFile(file) {
+  showUploadError('');
+  const name = file.name || '';
+  const match = name.match(/\.(apk|xapk)$/i);
+  if (!match) {
+    uploadPackageState.file = null;
+    uploadPackageState.ext = '';
+    const titleEl = document.getElementById('upload-dropzone-title');
+    const subEl = document.getElementById('upload-dropzone-sub');
+    if (titleEl) titleEl.textContent = 'Click to choose or drag & drop a file';
+    if (subEl) subEl.textContent = 'Supports .apk and .xapk • Uploaded in 5 MB chunks';
+    showUploadError('Unsupported file type. Please choose a .apk or .xapk file.');
+    updateUploadDestinationPreview();
+    return;
+  }
+
+  uploadPackageState.file = file;
+  uploadPackageState.ext = match[1].toLowerCase();
+
+  const titleEl = document.getElementById('upload-dropzone-title');
+  const subEl = document.getElementById('upload-dropzone-sub');
+  if (titleEl) titleEl.textContent = name;
+  if (subEl) subEl.textContent = `${formatUploadBytes(file.size)} • .${uploadPackageState.ext.toUpperCase()} ready to upload`;
+  updateUploadDestinationPreview();
+}
+
+function updateUploadDestinationPreview() {
+  const versionInput = document.getElementById('upload-version-input');
+  const previewEl = document.getElementById('upload-dest-preview');
+  const warningEl = document.getElementById('upload-overwrite-warning');
+  const submitBtn = document.getElementById('btn-upload-submit');
+
+  const pkg = uploadPackageState.pkg || 'com.example';
+  const ver = (versionInput?.value || '').trim();
+  const ext = uploadPackageState.ext || 'apk';
+  const root = uploadPackageState.originalRoot || 'apps/original';
+
+  if (previewEl) {
+    const verDisplay = ver || '<version>';
+    previewEl.textContent = `${root}/${pkg}/${verDisplay}/${pkg}.${ext}`;
+  }
+
+  const existsOnDisk = Boolean(ver && uploadPackageState.versionsOnDisk.some(v => v.version === ver));
+  if (warningEl) {
+    if (existsOnDisk) warningEl.classList.remove('hidden');
+    else warningEl.classList.add('hidden');
+  }
+
+  const hasInvalidVer = /[\/\\]|\.\./.test(ver);
+  if (submitBtn) {
+    submitBtn.disabled = uploadPackageState.isUploading || !ver || hasInvalidVer || !uploadPackageState.file;
+  }
+}
+
+function renderUploadSuggestedVersions() {
+  const container = document.getElementById('upload-suggested-versions');
+  if (!container) return;
+  const list = uploadPackageState.suggestedVersions || [];
+  if (!list.length) {
+    container.style.display = 'none';
+    container.innerHTML = '';
+    return;
+  }
+
+  container.style.display = 'flex';
+  container.innerHTML = `<span style="font-size: 0.72rem; color: var(--text-dim);">Suggested:</span>` + list.map(item => `
+    <button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono);" onclick="selectSuggestedUploadVersion('${escapeHtml(item.version).replace(/'/g, "\\'")}')">
+      <span>${escapeHtml(item.version)}</span>
+      <span style="opacity: 0.7; font-family: var(--font-sans);">(${escapeHtml(item.label)})</span>
+    </button>
+  `).join('');
+}
+
+function selectSuggestedUploadVersion(ver) {
+  const versionInput = document.getElementById('upload-version-input');
+  if (versionInput) {
+    versionInput.value = ver;
+    updateUploadDestinationPreview();
+  }
+}
+
+function renderExistingOriginalVersions() {
+  const container = document.getElementById('upload-existing-list');
+  if (!container) return;
+  const list = uploadPackageState.versionsOnDisk || [];
+  if (!list.length) {
+    container.innerHTML = `<span style="color: var(--text-dim);">No original packages stored on disk for this app yet.</span>`;
+    return;
+  }
+
+  container.innerHTML = list.map(item => `
+    <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle);">
+      <div style="min-width: 0;">
+        <div style="font-family: var(--font-mono); font-weight: 600; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">v${escapeHtml(item.version)} &bull; ${escapeHtml(item.filename)}</div>
+        <div style="font-size: 0.72rem; color: var(--text-dim);">${escapeHtml(item.size)} &bull; ${escapeHtml(item.mtime)}</div>
+      </div>
+      <button type="button" class="btn btn-danger btn-sm btn-icon-only" title="Delete cached original v${escapeHtml(item.version)}" onclick="deleteOriginalPackageVersion('${escapeHtml(uploadPackageState.pkg).replace(/'/g, "\\'")}', '${escapeHtml(item.version).replace(/'/g, "\\'")}')">
+        <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+      </button>
+    </div>
+  `).join('');
+}
+
+async function fetchOriginalPackageInfo(pkg, autoFillVersion = false) {
+  const existingList = document.getElementById('upload-existing-list');
+  if (existingList) existingList.innerHTML = `<span style="color: var(--text-dim);">Checking existing files...</span>`;
+  try {
+    const res = await fetch(`/api/original/${encodeURIComponent(pkg)}`);
+    if (!res.ok) throw new Error('Failed to load original package metadata');
+    const data = await res.json();
+    uploadPackageState.originalRoot = data.original_root || 'apps/original';
+    uploadPackageState.versionsOnDisk = data.versions_on_disk || [];
+    uploadPackageState.suggestedVersions = data.suggested_versions || [];
+
+    const versionInput = document.getElementById('upload-version-input');
+    if (autoFillVersion && versionInput && !versionInput.value.trim() && uploadPackageState.suggestedVersions.length > 0) {
+      versionInput.value = uploadPackageState.suggestedVersions[0].version;
+    }
+
+    renderUploadSuggestedVersions();
+    renderExistingOriginalVersions();
+    updateUploadDestinationPreview();
+  } catch (err) {
+    if (existingList) {
+      existingList.innerHTML = `<span style="color: var(--color-danger);">Could not check existing files: ${escapeHtml(err.message)}</span>`;
+    }
+  }
+}
+
+async function deleteOriginalPackageVersion(pkg, ver) {
+  if (uploadPackageState.isUploading) return;
+  try {
+    const res = await fetch(`/api/original/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || 'Delete failed');
+    }
+    showToast(`Removed original v${ver} for ${pkg}`, 'success');
+    await fetchOriginalPackageInfo(pkg, false);
+  } catch (err) {
+    showToast('Failed to delete original file: ' + err.message, 'error');
+  }
+}
+
+async function openUploadPackageModal(pkg) {
+  const modal = document.getElementById('modal-upload-package');
+  if (!modal) return;
+
+  const catalogItem = (typeof morpheCatalogData !== 'undefined' && morpheCatalogData && morpheCatalogData[pkg]) ? morpheCatalogData[pkg] : null;
+  const friendlyName = catalogItem?.name || getFallbackAppName(pkg);
+
+  uploadPackageState.pkg = pkg;
+  uploadPackageState.file = null;
+  uploadPackageState.ext = '';
+  uploadPackageState.versionsOnDisk = [];
+  uploadPackageState.suggestedVersions = [];
+  uploadPackageState.isUploading = false;
+  uploadPackageState.abortRequested = false;
+  uploadPackageState.activeXhr = null;
+  uploadPackageState.activeUploadId = '';
+  uploadPackageState.activeVersion = '';
+
+  const titleEl = document.getElementById('upload-modal-app-name');
+  const pkgEl = document.getElementById('upload-modal-pkg-name');
+  const versionInput = document.getElementById('upload-version-input');
+  const fileInput = document.getElementById('upload-file-input');
+  const dzTitle = document.getElementById('upload-dropzone-title');
+  const dzSub = document.getElementById('upload-dropzone-sub');
+  const progressBox = document.getElementById('upload-progress-box');
+  const patchNowCb = document.getElementById('upload-patch-now-checkbox');
+
+  if (titleEl) titleEl.textContent = `Upload Base Package • ${friendlyName}`;
+  if (pkgEl) pkgEl.textContent = pkg;
+  if (versionInput) versionInput.value = '';
+  if (fileInput) fileInput.value = '';
+  if (dzTitle) dzTitle.textContent = 'Click to choose or drag & drop a file';
+  if (dzSub) dzSub.textContent = 'Supports .apk and .xapk • Uploaded in 5 MB chunks';
+  if (progressBox) progressBox.classList.add('hidden');
+  if (patchNowCb) patchNowCb.checked = false;
+
+  showUploadError('');
+  setUploadControlsLocked(false);
+  updateUploadDestinationPreview();
+  modal.classList.add('open');
+
+  await fetchOriginalPackageInfo(pkg, true);
+}
+
+function closeUploadPackageModal() {
+  if (uploadPackageState.isUploading) return;
+  document.getElementById('modal-upload-package')?.classList.remove('open');
+}
+
+function setUploadControlsLocked(locked) {
+  uploadPackageState.isUploading = locked;
+  const versionInput = document.getElementById('upload-version-input');
+  const fileInput = document.getElementById('upload-file-input');
+  const closeX = document.getElementById('btn-upload-modal-close-x');
+  const cancelBtn = document.getElementById('btn-upload-cancel');
+  const submitBtn = document.getElementById('btn-upload-submit');
+
+  if (versionInput) versionInput.disabled = locked;
+  if (fileInput) fileInput.disabled = locked;
+  if (closeX) closeX.disabled = locked;
+  if (cancelBtn) cancelBtn.textContent = locked ? 'Abort Upload' : 'Cancel';
+  if (submitBtn) submitBtn.disabled = locked || !uploadPackageState.file || !(versionInput?.value || '').trim();
+}
+
+function updateUploadProgressUI(pct, label, detail) {
+  const box = document.getElementById('upload-progress-box');
+  const bar = document.getElementById('upload-progress-bar');
+  const pctEl = document.getElementById('upload-progress-pct');
+  const labelEl = document.getElementById('upload-progress-label');
+  const detailEl = document.getElementById('upload-progress-detail');
+
+  if (box) box.classList.remove('hidden');
+  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+  if (bar) bar.style.width = `${clamped}%`;
+  if (pctEl) pctEl.textContent = `${clamped}%`;
+  if (labelEl && label) labelEl.textContent = label;
+  if (detailEl && detail !== undefined) detailEl.textContent = detail;
+}
+
+function generateUploadId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '');
+  }
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function sendSingleUploadChunk(url, blob, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    uploadPackageState.activeXhr = xhr;
+    xhr.open('POST', url, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && typeof onProgress === 'function') {
+        onProgress(e.loaded);
+      }
+    };
+
+    xhr.onload = () => {
+      uploadPackageState.activeXhr = null;
+      let parsed = {};
+      try {
+        parsed = JSON.parse(xhr.responseText || '{}');
+      } catch (_) {}
+      resolve({ status: xhr.status, data: parsed });
+    };
+
+    xhr.onerror = () => {
+      uploadPackageState.activeXhr = null;
+      reject(new Error('Network error while uploading chunk.'));
+    };
+
+    xhr.onabort = () => {
+      uploadPackageState.activeXhr = null;
+      reject(new Error('UPLOAD_ABORTED'));
+    };
+
+    xhr.send(blob);
+  });
+}
+
+async function cleanupPartialUpload(pkg, ver, uploadId) {
+  if (!pkg || !ver || !uploadId) return;
+  try {
+    const qs = new URLSearchParams({ package_name: pkg, version_name: ver, upload_id: uploadId });
+    await fetch(`/api/original/upload?${qs.toString()}`, { method: 'DELETE' });
+  } catch (_) {}
+}
+
+async function cancelActivePackageUpload() {
+  uploadPackageState.abortRequested = true;
+  if (uploadPackageState.activeXhr) {
+    uploadPackageState.activeXhr.abort();
+  }
+  await cleanupPartialUpload(
+    uploadPackageState.pkg,
+    uploadPackageState.activeVersion,
+    uploadPackageState.activeUploadId
+  );
+  setUploadControlsLocked(false);
+  updateUploadProgressUI(0, 'Upload cancelled', '');
+  document.getElementById('upload-progress-box')?.classList.add('hidden');
+  showToast('Package upload cancelled.', 'info');
+}
+
+async function startChunkedPackageUpload() {
+  const pkg = uploadPackageState.pkg;
+  const ver = (document.getElementById('upload-version-input')?.value || '').trim();
+  const file = uploadPackageState.file;
+  const ext = uploadPackageState.ext;
+
+  if (!pkg || !ver || !file || !ext) return;
+  if (/[\/\\]|\.\./.test(ver)) {
+    showUploadError('Version name cannot contain slashes or "..".');
+    return;
+  }
+
+  showUploadError('');
+  uploadPackageState.abortRequested = false;
+  uploadPackageState.activeVersion = ver;
+  setUploadControlsLocked(true);
+
+  let chunkSize = 5 * 1024 * 1024; // 5 MB default (safely under Cloudflare 100 MB cap)
+  const minChunkSize = 512 * 1024;  // 512 KB floor for strict proxy limits
+  let finalResult = null;
+
+  try {
+    while (true) {
+      const uploadId = generateUploadId();
+      uploadPackageState.activeUploadId = uploadId;
+      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+      let hitPayloadTooLarge = false;
+
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        if (uploadPackageState.abortRequested) {
+          throw new Error('UPLOAD_ABORTED');
+        }
+
+        const start = chunkIndex * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const blob = file.slice(start, end);
+
+        const qs = new URLSearchParams({
+          package_name: pkg,
+          version_name: ver,
+          ext,
+          upload_id: uploadId,
+          chunk_index: String(chunkIndex),
+          total_chunks: String(totalChunks),
+        });
+
+        updateUploadProgressUI(
+          (start / file.size) * 100,
+          `Uploading chunk ${chunkIndex + 1} of ${totalChunks}...`,
+          `${formatUploadBytes(start)} / ${formatUploadBytes(file.size)} (${formatUploadBytes(chunkSize)} chunks)`
+        );
+
+        const resp = await sendSingleUploadChunk(`/api/original/upload?${qs.toString()}`, blob, (loaded) => {
+          const totalLoaded = Math.min(file.size, start + loaded);
+          updateUploadProgressUI(
+            (totalLoaded / file.size) * 100,
+            `Uploading chunk ${chunkIndex + 1} of ${totalChunks}...`,
+            `${formatUploadBytes(totalLoaded)} / ${formatUploadBytes(file.size)}`
+          );
+        });
+
+        if (resp.status === 413) {
+          await cleanupPartialUpload(pkg, ver, uploadId);
+          if (chunkSize > minChunkSize) {
+            chunkSize = Math.max(minChunkSize, Math.floor(chunkSize / 2));
+            hitPayloadTooLarge = true;
+            updateUploadProgressUI(
+              0,
+              `Proxy size limit hit — retrying with ${formatUploadBytes(chunkSize)} chunks...`,
+              ''
+            );
+            break;
+          }
+          throw new Error('Upload rejected by proxy/tunnel (HTTP 413 Payload Too Large) even at 512 KB chunks.');
+        }
+
+        if (resp.status < 200 || resp.status >= 300) {
+          await cleanupPartialUpload(pkg, ver, uploadId);
+          throw new Error(resp.data?.detail || `Upload failed with HTTP ${resp.status}`);
+        }
+
+        if (chunkIndex === totalChunks - 1) {
+          finalResult = resp.data;
+        }
+      }
+
+      if (!hitPayloadTooLarge) {
+        break;
+      }
+    }
+
+    updateUploadProgressUI(100, 'Upload complete!', `${finalResult?.filename || `${pkg}.${ext}`} (${formatUploadBytes(file.size)})`);
+    showToast(`Uploaded ${finalResult?.filename || `${pkg}.${ext}`} for v${ver}`, 'success');
+
+    const patchNow = Boolean(document.getElementById('upload-patch-now-checkbox')?.checked);
+    setUploadControlsLocked(false);
+    closeUploadPackageModal();
+
+    if (patchNow) {
+      await runSingleAppPatch(pkg);
+    }
+  } catch (err) {
+    if (err.message === 'UPLOAD_ABORTED' || uploadPackageState.abortRequested) {
+      return;
+    }
+    await cleanupPartialUpload(pkg, ver, uploadPackageState.activeUploadId);
+    setUploadControlsLocked(false);
+    showUploadError(err.message || 'Upload failed.');
+    showToast(`Upload failed: ${err.message}`, 'error');
+  }
 }
 
 
