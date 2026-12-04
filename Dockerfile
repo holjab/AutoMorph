@@ -6,7 +6,7 @@ RUN apk add --no-cache \
     ca-certificates-bundle \
     binutils
 
-ARG JLINK_MODULES=java.base,java.desktop,java.logging,java.naming,java.sql,java.xml,jdk.net,java.management,jdk.unsupported,jdk.crypto.ec
+ARG JLINK_MODULES=java.base,java.desktop,java.logging,java.naming,java.net.http,java.sql,java.xml,jdk.net,java.management,jdk.unsupported,jdk.crypto.ec
 
 RUN mkdir -p /rootfs/opt/java /rootfs/automorph/tools && \
     jlink \
@@ -23,7 +23,7 @@ RUN KEYSTORE=$(find /usr/lib/jvm -name cacerts | head -n 1) && \
     test -s /rootfs/opt/java/runtime/lib/security/cacerts && \
     /rootfs/opt/java/runtime/bin/java -version
 
-ARG MORPHE_VERSION=2.3.0
+ARG MORPHE_VERSION=2.6.3
 RUN wget -q -O /rootfs/automorph/tools/morphe-desktop-${MORPHE_VERSION}-all.jar \
     "https://github.com/MorpheApp/morphe-desktop/releases/download/v${MORPHE_VERSION}/morphe-desktop-${MORPHE_VERSION}-all.jar" && \
     ln -sf "/automorph/tools/morphe-desktop-${MORPHE_VERSION}-all.jar" /rootfs/automorph/tools/morphe.jar
