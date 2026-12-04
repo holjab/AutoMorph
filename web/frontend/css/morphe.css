@@ -2940,8 +2940,13 @@ body {
   position: relative;
   overflow: hidden;
   margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #0d0e12;
 }
 
+#obtainium-qr-container svg,
 #obtainium-qr-container canvas,
 #obtainium-qr-container img {
   image-rendering: -webkit-optimize-contrast;

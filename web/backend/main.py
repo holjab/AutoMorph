@@ -979,35 +979,144 @@ async def serve_delivery_apk(subpath: str) -> FileResponse:
 # Obtainium & F-Droid Integration Endpoints
 # ---------------------------------------------------------------------------
 
-def _get_base_url(request: Request) -> str:
-    """Detects external public base URL from settings, headers, tunnels, or fallback."""
+def _get_request_origin(request: Request) -> str:
+    """Extracts the external scheme://host visible to the incoming HTTP request."""
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+    host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or request.url.netloc
+        or ""
+    ).split(",")[0].strip()
+    if not host:
+        return ""
+    return f"{proto}://{host}".rstrip("/")
+
+
+def _is_routable_origin(url: str | None) -> bool:
+    """Returns True if url has a non-loopback hostname that looks client-routable."""
+    if not url:
+        return False
     try:
-        cfg_settings = config_manager.get_all_settings()
-        custom_base = cfg_settings.get("system", {}).get("base_url")
-        if custom_base:
-            scripts_dir = str(PROJECT_ROOT / "scripts")
-            if scripts_dir not in sys.path:
-                sys.path.insert(0, scripts_dir)
-            import dispatcher
-            return dispatcher.normalize_base_url(custom_base)
+        host = (urllib.parse.urlparse(url).hostname or "").strip("[]").lower()
+    except Exception:
+        return False
+    if host in ("", "localhost", "127.0.0.1", "0.0.0.0", "::1"):
+        return False
+    # Ignore bare single-label container hostnames such as http://automorph:8081
+    return "." in host or ":" in host
+
+
+def _get_base_url(request: Request) -> str:
+    """Resolves the reachable delivery URL for Obtainium, F-Droid, and APK links."""
+    scripts_dir = str(PROJECT_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import dispatcher
+
+    req_origin = _get_request_origin(request)
+    is_delivery_listener = getattr(request, "app", None) is delivery_app
+
+    configured_base = ""
+    try:
+        sys_settings = config_manager.get_all_settings().get("system", {})
+        configured_base = dispatcher.normalize_base_url(
+            sys_settings.get("active_base_url") or sys_settings.get("base_url")
+        )
     except Exception:
         pass
 
-    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-    host = request.headers.get("x-forwarded-host", request.headers.get("host", request.url.netloc))
-    if host and "localhost" not in host and "127.0.0.1" not in host:
-        return f"{proto}://{host}".rstrip("/")
+    # If the client connected directly to the dedicated delivery listener via a routable host
+    # (tunnel, reverse proxy, or LAN IP), prefer that reachable delivery origin over any
+    # unreachable dashboard/localhost base_url.
+    if is_delivery_listener and _is_routable_origin(req_origin):
+        return req_origin
+
+    if configured_base and not dispatcher.is_local_url(configured_base):
+        return configured_base
+
+    if _is_routable_origin(req_origin) or (req_origin and not dispatcher.is_local_url(req_origin)):
+        return req_origin
+
     try:
-        scripts_dir = str(PROJECT_ROOT / "scripts")
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        import dispatcher
         endpoints = dispatcher.resolve_tunnel_endpoints()
         if endpoints and endpoints[0].get("base_url"):
-            return endpoints[0]["base_url"].rstrip("/")
+            ep_url = endpoints[0]["base_url"].rstrip("/")
+            if not dispatcher.is_local_url(ep_url):
+                return ep_url
+            configured_base = configured_base or ep_url
     except Exception:
         pass
-    return f"{proto}://{host}".rstrip("/")
+
+    return configured_base or req_origin
+
+
+def _load_deliverable_registry(package: str | None = None) -> dict[str, dict[str, Any]]:
+    """Loads patched releases for configured packages whose APKs exist on disk."""
+    configured_packages = config_manager.get_configured_packages()
+    if package is not None:
+        configured_packages.intersection_update({package})
+
+    deliverable: dict[str, dict[str, Any]] = {}
+    for name, versions in config_manager.load_patched_registry().items():
+        if name not in configured_packages or not isinstance(versions, dict) or not versions:
+            continue
+        available_versions = {}
+        for version, details in versions.items():
+            if not isinstance(details, dict):
+                continue
+            path = urllib.parse.urlparse(details.get("file", {}).get("url", "")).path
+            _, separator, subpath = path.partition("/files/")
+            if not separator:
+                continue
+            try:
+                _resolve_delivery_apk(urllib.parse.unquote(subpath))
+            except HTTPException:
+                continue
+            available_versions[version] = details
+        if available_versions:
+            deliverable[name] = available_versions
+
+    # Fallback: pick up configured packages with patched APKs on disk not yet in patched.json
+    patched_root = (PROJECT_ROOT / "apps" / "patched").resolve()
+    for name in sorted(configured_packages):
+        if name in deliverable:
+            continue
+        pkg_dir = (patched_root / name).resolve()
+        if not pkg_dir.is_dir() or not pkg_dir.is_relative_to(patched_root):
+            continue
+        fallback_versions: dict[str, Any] = {}
+        for ver_dir in sorted(pkg_dir.iterdir(), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
+            if not ver_dir.is_dir():
+                continue
+            apks = sorted(ver_dir.glob("*.apk"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if not apks:
+                continue
+            apk_path = apks[0]
+            try:
+                _resolve_delivery_apk(f"{name}/{ver_dir.name}/{apk_path.name}")
+            except HTTPException:
+                continue
+            mtime = apk_path.stat().st_mtime
+            fallback_versions[ver_dir.name] = {
+                "package": {
+                    "patched_package_name": name,
+                    "clean_name": name,
+                    "source_version_code": int(mtime),
+                },
+                "file": {
+                    "url": f"http://localhost/files/{name}/{ver_dir.name}/{apk_path.name}",
+                    "file_name": apk_path.name,
+                    "size_bytes": apk_path.stat().st_size,
+                },
+                "metadata": {
+                    "time_ms": int(mtime * 1000),
+                },
+            }
+        if fallback_versions:
+            deliverable[name] = fallback_versions
+
+    return deliverable
 
 
 def _ensure_obtainium_files(base_url: str) -> tuple[Path, Path]:
@@ -1043,26 +1152,54 @@ def _ensure_obtainium_files(base_url: str) -> tuple[Path, Path]:
     return export_file, index_file
 
 
-@app.get("/index-v2.json")
-@app.get("/repo/index-v2.json")
-@app.get("/fdroid/repo/index-v2.json")
-@delivery_app.get("/index-v2.json")
-@delivery_app.get("/repo/index-v2.json")
-@delivery_app.get("/fdroid/repo/index-v2.json")
+@delivery_app.api_route("/", methods=["GET", "HEAD"])
+@delivery_app.api_route("/repo", methods=["GET", "HEAD"])
+@delivery_app.api_route("/fdroid/repo", methods=["GET", "HEAD"])
+async def delivery_root_status() -> JSONResponse:
+    """Responds 200 OK on delivery root/repo probes without exposing directory listings or dashboard UI."""
+    return JSONResponse(
+        {
+            "service": "AutoMorph Delivery",
+            "status": "ok",
+            "index": "/index-v2.json",
+            "obtainium": "/automorph-obtainium.json",
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.api_route("/index-v2.json", methods=["GET", "HEAD"])
+@app.api_route("/repo/index-v2.json", methods=["GET", "HEAD"])
+@app.api_route("/fdroid/repo/index-v2.json", methods=["GET", "HEAD"])
+@delivery_app.api_route("/index-v2.json", methods=["GET", "HEAD"])
+@delivery_app.api_route("/repo/index-v2.json", methods=["GET", "HEAD"])
+@delivery_app.api_route("/fdroid/repo/index-v2.json", methods=["GET", "HEAD"])
 async def serve_fdroid_index(request: Request):
     """
     Serves the F-Droid v2 repository index for Obtainium and F-Droid clients.
     """
     base_url = _get_base_url(request)
+    deliverable = _load_deliverable_registry()
+    if deliverable:
+        scripts_dir = str(PROJECT_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import manager
+        index_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "index-v2.json"
+        existing_index = manager.read_json(index_file) if index_file.is_file() else {}
+        return JSONResponse(
+            manager.FDroid(base_url, deliverable, existing_index or {}).add_package(),
+            headers={"Cache-Control": "no-store"},
+        )
     _, index_file = _ensure_obtainium_files(base_url)
     if index_file.is_file():
         return FileResponse(index_file, media_type="application/json")
     raise HTTPException(status_code=404, detail="F-Droid repository index not found. No apps patched yet.")
 
 
-@app.get("/automorph-obtainium.json")
-@app.get("/api/obtainium/download")
-@delivery_app.get("/automorph-obtainium.json")
+@app.api_route("/automorph-obtainium.json", methods=["GET", "HEAD"])
+@app.api_route("/api/obtainium/download", methods=["GET", "HEAD"])
+@delivery_app.api_route("/automorph-obtainium.json", methods=["GET", "HEAD"])
 async def download_obtainium_export(request: Request):
     """
     Directly downloads the Obtainium import configuration file (automorph-obtainium.json).
@@ -1077,45 +1214,26 @@ async def download_obtainium_export(request: Request):
 
 
 def _load_obtainium_export(request: Request, package: str | None = None) -> dict:
-    configured_packages = config_manager.get_configured_packages()
-    if package is not None:
-        configured_packages.intersection_update({package})
-
-    # Match config entries against the registry keys, which retain the original IDs.
-    deliverable = {}
-    for name, versions in config_manager.load_patched_registry().items():
-        if name not in configured_packages or not versions:
-            continue
-        available_versions = {}
-        for version, details in versions.items():
-            path = urllib.parse.urlparse(details.get("file", {}).get("url", "")).path
-            _, separator, subpath = path.partition("/files/")
-            if not separator:
-                continue
-            try:
-                _resolve_delivery_apk(urllib.parse.unquote(subpath))
-            except HTTPException:
-                continue
-            available_versions[version] = details
-        if available_versions:
-            deliverable[name] = available_versions
-
+    deliverable = _load_deliverable_registry(package)
     if package is not None and not deliverable:
         raise HTTPException(status_code=404, detail="No patched release available for this package")
 
+    scripts_dir = str(PROJECT_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
     import manager
 
     return manager.Obtanium(_get_base_url(request), deliverable).add_package()
 
 
-@app.get("/api/obtainium/export")
+@app.api_route("/api/obtainium/export", methods=["GET", "HEAD"])
 async def get_obtainium_export(request: Request, package: str | None = None):
     """Return the Obtainium export for the dashboard and mobile deep links."""
-    return JSONResponse(_load_obtainium_export(request, package))
+    return JSONResponse(_load_obtainium_export(request, package), headers={"Cache-Control": "no-store"})
 
 
-@app.get("/api/obtainium/open")
-@delivery_app.get("/api/obtainium/open")
+@app.api_route("/api/obtainium/open", methods=["GET", "HEAD"])
+@delivery_app.api_route("/api/obtainium/open", methods=["GET", "HEAD"])
 async def open_obtainium_redirect(request: Request, package: str | None = None):
     """
     Web redirect helper for QR code scans that triggers the obtainium:// intent on mobile.

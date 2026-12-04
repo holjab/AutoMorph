@@ -93,12 +93,24 @@ def normalize_base_url(url: str | None) -> str:
     return clean.rstrip("/")
 
 
+def is_local_url(url: str | None) -> bool:
+    """Returns True if the URL is empty or targets a loopback/unspecified host."""
+    if not url:
+        return True
+    try:
+        host = (urlparse(str(url).strip()).hostname or "").strip("[]").lower()
+    except Exception:
+        return True
+    return host in ("", "localhost", "127.0.0.1", "0.0.0.0", "::1")
+
+
 def get_all_ingress_endpoints(config: dict | None = None) -> list[dict[str, str]]:
     """
     Detects and normalizes all available ingress endpoints independently:
       - Cloudflare Tunnel
       - Pangolin Tunnel
       - Tailscale Funnel
+      - Dedicated Delivery URL (DELIVERY_URL / non-local BASE_URL_DELIVERY)
       - Custom Outside URL (if configured)
       - Local Server
     """
@@ -158,7 +170,24 @@ def get_all_ingress_endpoints(config: dict | None = None) -> list[dict[str, str]
             "base_url": normalize_base_url(ts_url_raw),
         })
 
-    # 4. Custom Outside URL (if configured in config or environment)
+    # 4. Explicit Delivery URL (DELIVERY_URL or non-local BASE_URL_DELIVERY)
+    delivery_env = os.getenv("DELIVERY_URL", "").strip()
+    base_delivery_env = os.getenv("BASE_URL_DELIVERY", "").strip()
+    explicit_delivery_raw = delivery_env or (
+        base_delivery_env if (base_delivery_env and not is_local_url(normalize_base_url(base_delivery_env))) else ""
+    )
+    if explicit_delivery_raw:
+        endpoints.append({
+            "id": "delivery",
+            "label": "Delivery URL",
+            "badge": "Delivery",
+            "icon": "📦",
+            "color": "#20CFCE",
+            "border_color": "#0d9488",
+            "base_url": normalize_base_url(explicit_delivery_raw),
+        })
+
+    # 5. Custom Outside URL (if configured in config or environment)
     custom_url_raw = (
         str(config.get("custom_base_url") or "").strip()
         or str(config.get("base_url") or "").strip()
@@ -176,7 +205,7 @@ def get_all_ingress_endpoints(config: dict | None = None) -> list[dict[str, str]
             "base_url": normalize_base_url(custom_url_raw),
         })
 
-    # 5. Local Server
+    # 6. Local Server
     endpoints.append({
         "id": "local",
         "label": "Local Server",
@@ -184,7 +213,7 @@ def get_all_ingress_endpoints(config: dict | None = None) -> list[dict[str, str]
         "icon": "⚡",
         "color": "#4A7FC8",
         "border_color": "#3b69a6",
-        "base_url": normalize_base_url(os.getenv("BASE_URL_DELIVERY")) or "http://localhost:8080",
+        "base_url": normalize_base_url(base_delivery_env) or "http://localhost:8080",
     })
 
     return endpoints
@@ -204,13 +233,16 @@ def resolve_tunnel_endpoints(config: dict | None = None) -> list[dict[str, str]]
             remaining = [ep for ep in all_eps if ep["id"] != preferred]
             return [match] + remaining
 
-    # Default "auto" sorting: active tunnels first, then custom, then local
+    # Default "auto" sorting: active tunnels -> explicit delivery URL -> custom -> local
     tunnels = [ep for ep in all_eps if ep["id"] in ("cloudflare", "pangolin", "tailscale")]
+    delivery = [ep for ep in all_eps if ep["id"] == "delivery"]
     custom = [ep for ep in all_eps if ep["id"] == "custom"]
     local = [ep for ep in all_eps if ep["id"] == "local"]
 
     if tunnels:
-        return tunnels + custom + local
+        return tunnels + delivery + custom + local
+    if delivery:
+        return delivery + custom + local
     if custom:
         return custom + local
     return local

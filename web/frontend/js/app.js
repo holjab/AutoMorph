@@ -2008,7 +2008,16 @@ function renderSettings(settings) {
   if (selEndpoint) {
     selEndpoint.innerHTML = '';
 
-    // 1. Add detected live endpoints (Cloudflare, Pangolin, Tailscale, Local)
+    // 1. Auto option (default priority: Tunnels -> Delivery -> Custom -> Local)
+    const optAuto = document.createElement('option');
+    optAuto.value = 'auto';
+    const resolvedPreview = sys.active_base_url || sys.base_url || '';
+    optAuto.textContent = resolvedPreview
+      ? `✨ Auto (Active: ${resolvedPreview})`
+      : '✨ Auto (Best Available)';
+    selEndpoint.appendChild(optAuto);
+
+    // 2. Add detected endpoints (Cloudflare, Pangolin, Tailscale, Delivery, Local)
     const available = sys.available_endpoints || [];
     available.forEach(ep => {
       if (ep.id === 'custom') return;
@@ -2018,16 +2027,16 @@ function renderSettings(settings) {
       selEndpoint.appendChild(opt);
     });
 
-    // 2. Custom Outside URL option
+    // 3. Custom Outside URL option
     const optCustom = document.createElement('option');
     optCustom.value = 'custom';
     optCustom.textContent = '✏️ Custom Outside URL...';
     selEndpoint.appendChild(optCustom);
 
-    // Set active selection to the current preferred or active endpoint
-    const activeId = (sys.preferred_endpoint && sys.preferred_endpoint !== 'auto') 
-      ? sys.preferred_endpoint 
-      : (sys.active_endpoint_id || (available[0] ? available[0].id : 'local'));
+    // Set active selection to the saved preferred endpoint (or 'auto')
+    const rawPreferred = sys.saved_preferred_endpoint || sys.preferred_endpoint || 'auto';
+    const hasOption = Array.from(selEndpoint.options).some(o => o.value === rawPreferred);
+    const activeId = hasOption ? rawPreferred : 'auto';
     selEndpoint.value = activeId;
 
     // Show/hide custom URL input
@@ -2041,7 +2050,7 @@ function renderSettings(settings) {
   }
 
   if (inpCustomUrl) {
-    inpCustomUrl.value = sys.custom_base_url || sys.base_url || '';
+    inpCustomUrl.value = sys.custom_base_url || '';
   }
 
   const chkMaxOrig = document.getElementById('setting-max-original-enable');
@@ -2167,7 +2176,7 @@ async function saveSystemSettings() {
       max_logs: Number.isInteger(maxLogsVal) && maxLogsVal > 0 ? maxLogsVal : 5,
       max_original_packages: maxOriginalPackages,
       max_patched_packages: maxPatchedPackages,
-      preferred_endpoint: document.getElementById('setting-endpoint-select')?.value || 'local',
+      preferred_endpoint: document.getElementById('setting-endpoint-select')?.value || 'auto',
       custom_base_url: document.getElementById('setting-custom-url')?.value.trim() || null,
       base_url: document.getElementById('setting-custom-url')?.value.trim() || null,
     };
@@ -6039,6 +6048,76 @@ function closeResultViewerModal() {
 let cachedObtainiumExport = null;
 let obtainiumRequest = null;
 
+function renderObtainiumQrCode(qrContainer, qrUrl) {
+  qrContainer.innerHTML = '';
+  if (typeof QRCode === 'undefined') {
+    const link = document.createElement('a');
+    link.href = qrUrl;
+    link.textContent = 'Open Sync Link';
+    link.style.color = '#0d0e12';
+    qrContainer.append(link);
+    return;
+  }
+
+  const scratch = document.createElement('div');
+  const instance = new QRCode(scratch, {
+    text: qrUrl,
+    width: 200,
+    height: 200,
+    colorDark: '#0d0e12',
+    colorLight: '#ffffff',
+    correctLevel: QRCode.CorrectLevel.M
+  });
+
+  const model = instance && instance._oQRCode;
+  if (model && typeof model.getModuleCount === 'function' && typeof model.isDark === 'function') {
+    const count = model.getModuleCount();
+    const paths = [];
+    for (let row = 0; row < count; row++) {
+      for (let col = 0; col < count; col++) {
+        if (model.isDark(row, col)) {
+          paths.push(`M${col} ${row}h1v1h-1z`);
+        }
+      }
+    }
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${count} ${count}`);
+    svg.setAttribute('width', '200');
+    svg.setAttribute('height', '200');
+    svg.setAttribute('shape-rendering', 'crispEdges');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', 'Obtainium sync QR code');
+    svg.setAttribute('title', qrUrl);
+
+    const bg = document.createElementNS(svgNS, 'rect');
+    bg.setAttribute('width', String(count));
+    bg.setAttribute('height', String(count));
+    bg.setAttribute('fill', '#ffffff');
+
+    const fg = document.createElementNS(svgNS, 'path');
+    fg.setAttribute('d', paths.join(''));
+    fg.setAttribute('fill', '#0d0e12');
+
+    svg.appendChild(bg);
+    svg.appendChild(fg);
+    qrContainer.appendChild(svg);
+    return;
+  }
+
+  const canvas = scratch.querySelector('canvas');
+  if (canvas) {
+    canvas.style.display = 'block';
+    qrContainer.appendChild(canvas);
+  } else {
+    const link = document.createElement('a');
+    link.href = qrUrl;
+    link.textContent = 'Open Sync Link';
+    link.style.color = '#0d0e12';
+    qrContainer.append(link);
+  }
+}
+
 async function openObtainiumModal(specificPackage = null) {
   const modal = document.getElementById('modal-obtainium');
   if (!modal) return;
@@ -6049,7 +6128,6 @@ async function openObtainiumModal(specificPackage = null) {
   const request = new AbortController();
   obtainiumRequest = request;
 
-  const isMobile = /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent);
   const mobileBox = document.getElementById('obtainium-mobile-box');
   const directBtn = document.getElementById('btn-obtainium-direct-link');
   const warnEl = document.getElementById('obtainium-localhost-warning');
@@ -6101,58 +6179,34 @@ async function openObtainiumModal(specificPackage = null) {
       }
     }
 
-    // Use the same import payload as the QR redirect.
-    if (directBtn) {
+    // Show direct Obtainium import button on all devices regardless of Android/UA detection
+    if (directBtn && appsToSync.length > 0) {
       directBtn.href = `obtainium://apps/${encodeURIComponent(JSON.stringify(appsToSync))}`;
+      mobileBox?.classList.remove('hidden');
     }
-    if (isMobile) mobileBox?.classList.remove('hidden');
 
     // Use the delivery address advertised by the feed so phones can scan from a private dashboard.
-    const deliveryUrl = new URL(appsToSync[0]?.url || window.location.origin);
+    let baseTarget = window.location.origin;
+    if (appsToSync[0]?.url) {
+      try {
+        baseTarget = new URL(appsToSync[0].url, window.location.origin).href;
+      } catch (_) {}
+    }
+    const deliveryUrl = new URL(baseTarget);
     deliveryUrl.pathname = deliveryUrl.pathname.replace(/\/+$/, '') + '/api/obtainium/open';
     deliveryUrl.search = query;
     deliveryUrl.hash = '';
     const qrUrl = deliveryUrl.href;
 
     if (qrContainer) {
-      qrContainer.innerHTML = '';
-      if (typeof QRCode !== 'undefined') {
-        new QRCode(qrContainer, {
-          text: qrUrl,
-          width: 200,
-          height: 200,
-          colorDark: '#0d0e12',
-          colorLight: '#ffffff',
-          correctLevel: QRCode.CorrectLevel.M
-        });
-        // QRCode creates both a canvas and an img; ensure only the active one displays
-        setTimeout(() => {
-          const img = qrContainer.querySelector('img');
-          const canvas = qrContainer.querySelector('canvas');
-          if (img && canvas) {
-            if (img.src && img.src.startsWith('data:image/png')) {
-              canvas.style.display = 'none';
-              img.style.display = 'block';
-            } else {
-              img.style.display = 'none';
-              canvas.style.display = 'block';
-            }
-          }
-        }, 50);
-      } else {
-        const link = document.createElement('a');
-        link.href = qrUrl;
-        link.textContent = 'Open Sync Link';
-        link.style.color = '#000';
-        qrContainer.append(link);
-      }
+      renderObtainiumQrCode(qrContainer, qrUrl);
     }
 
   } catch (err) {
     if (request.signal.aborted) return;
     console.error('Failed to load Obtainium export data:', err);
     if (qrContainer) {
-      qrContainer.textContent = 'QR code unavailable';
+      qrContainer.innerHTML = `<div style="color: #991b1b; font-size: 0.8125rem; font-weight: 500; display: flex; align-items: center; justify-content: center; height: 100%; padding: 12px; text-align: center;">${escapeHtml(err.message || 'QR code unavailable')}</div>`;
     }
     showToast('Failed to load Obtainium sync data: ' + err.message, 'error');
   }
@@ -6184,8 +6238,17 @@ function copyObtainiumJson() {
 }
 
 function copyFdroidRepoUrl() {
-  const customBase = state.settings?.system?.base_url;
-  const repoUrl = (customBase && customBase.trim()) ? customBase.trim().replace(/\/+$/, '') : window.location.origin;
+  let repoUrl = '';
+  const firstExportUrl = cachedObtainiumExport?.apps?.[0]?.url;
+  if (firstExportUrl) {
+    try {
+      repoUrl = new URL(firstExportUrl, window.location.origin).origin;
+    } catch (_) {}
+  }
+  if (!repoUrl) {
+    const customBase = state.settings?.system?.base_url;
+    repoUrl = (customBase && customBase.trim()) ? customBase.trim().replace(/\/+$/, '') : window.location.origin;
+  }
   navigator.clipboard.writeText(repoUrl).then(() => {
     showToast(`F-Droid Repo URL copied: ${repoUrl}`, 'success');
   }).catch(() => {

@@ -518,22 +518,52 @@ class Morphe:
         return output
 
     @staticmethod
+    def _strip_ansi(text: str) -> str:
+        """Remove ANSI color/control sequences from CLI output."""
+        return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+    @staticmethod
+    def _split_version_tokens(raw_line: str) -> list[str]:
+        """Split a compatible-versions line that may contain multiple versions."""
+        cleaned = Morphe._strip_ansi(raw_line).strip()
+        if not cleaned:
+            return []
+        tokens: list[str] = []
+        for part in re.split(r"[,;|\t]+", cleaned):
+            part = part.strip()
+            if part.startswith("[") and part.endswith("]"):
+                part = part[1:-1].strip()
+            else:
+                part = part.lstrip("[").rstrip("]").strip()
+            if not part:
+                continue
+            for sub in re.split(r"\s+(?=(?:[-*•]\s*)?[vV]?\d+\.\d+)", part):
+                item = re.sub(r"^(?:[-*•]+)\s*", "", sub).strip()
+                if item:
+                    tokens.append(item)
+        return tokens
+
+    @staticmethod
     def _extract_compatible_versions(section: str) -> list[str]:
         """Extract all compatible version lines listed in a Package name section."""
         versions: list[str] = []
-        lines = section.splitlines()
+        lines = Morphe._strip_ansi(section).splitlines()
         for idx, line in enumerate(lines):
-            match = re.match(r"^\s*Compatible versions:\s*(.*)$", line)
+            match = re.match(r"^\s*Compatible versions?:\s*(.*)$", line, re.IGNORECASE)
             if not match:
                 continue
             inline = match.group(1).strip()
             if inline:
-                versions.append(inline)
+                versions.extend(Morphe._split_version_tokens(inline))
             for follow in lines[idx + 1:]:
                 stripped = follow.strip()
-                if not stripped or re.match(r"^[A-Za-z][A-Za-z0-9 _-]*:(?:\s|$)", stripped):
+                if not stripped:
+                    if versions:
+                        break
+                    continue
+                if re.match(r"^[A-Za-z][A-Za-z0-9 _-]*:(?:\s|$)", stripped):
                     break
-                versions.append(stripped)
+                versions.extend(Morphe._split_version_tokens(stripped))
             break
         return versions
 
@@ -542,10 +572,10 @@ class Morphe:
         """Normalise a compatible version string to its comparable core version."""
         if not raw_ver:
             return None
-        cleaned = str(raw_ver).strip()
+        cleaned = Morphe._strip_ansi(str(raw_ver)).strip()
         if not cleaned or cleaned.lower() in ("0.0.0", "any", "latest", "any / latest", "none"):
             return None
-        ver = re.sub(r"^[><=~!]+", "", cleaned).strip()
+        ver = re.sub(r"^(?:[><=~!•*]|\s+|-\s+)+", "", cleaned).strip()
         ver = re.sub(r"^[vV]+", "", ver).strip()
         m_core = re.match(r"^(\d+(?:[.-]\d+)*)", ver)
         if m_core:
@@ -749,19 +779,27 @@ class Morphe:
 
             if result.returncode == 0 and result.stdout:
                 logger.info(f" │     └── [✓] Success!")
-                for block in result.stdout.split('Index: ')[1:]:
+                clean_stdout = self._strip_ansi(result.stdout)
+                for block in clean_stdout.split('Index: ')[1:]:
                     patch_search = re.search(r"Name:\s*(.+)", block)
                     if not patch_search:
                         continue
 
                     patch_name = patch_search.group(1).strip()
-                    package_sections = re.split(r"Package name:\s*", block)[1:]
+                    package_sections = re.split(
+                        r"^\s*Package(?:\s+name)?:\s*",
+                        block,
+                        flags=re.IGNORECASE | re.MULTILINE,
+                    )[1:]
 
                     # 1. Parse all listed compatible versions (prefer highest compatible, or default to (0, 0, 0))
                     # 2. Package-specific patches
                     if package_sections:
                         for section in package_sections:
-                            pkg = section.split()[0]
+                            pkg_tokens = section.split()
+                            if not pkg_tokens:
+                                continue
+                            pkg = pkg_tokens[0].strip().rstrip(",;:")
                             raw_versions = self._extract_compatible_versions(section)
                             compat_versions = self._parse_compatible_versions(raw_versions)
                             tup_ver, ver_str = compat_versions[0]

@@ -9,7 +9,8 @@ services:
     environment:
       - TAILSCALE_FUNNEL_URL=${TAILSCALE_FUNNEL_URL:-}
       - BASE_URL=${BASE_URL:-}
-      - BASE_URL_DELIVERY=http://localhost:${DELIVERY_PORT:-8081}
+      - BASE_URL_DELIVERY=${BASE_URL_DELIVERY:-http://localhost:${DELIVERY_PORT:-8081}}
+      - DELIVERY_URL=${DELIVERY_URL:-}
       - PROXY_URL=${PROXY_URL:-${PROXY:-}}
       - BYPASS_PROXY=${BYPASS_PROXY:-${NO_PROXY:-}}
       - FLARESOLVERR_URL=${FLARESOLVERR_URL:-}

@@ -1191,7 +1191,8 @@ def get_all_settings() -> dict[str, Any]:
     active_endpoint_id = resolved_endpoints[0]["id"] if resolved_endpoints else "local"
 
     saved_preferred = str(data.get("preferred_endpoint") or "").strip().lower()
-    effective_preferred = saved_preferred if (saved_preferred and saved_preferred != "auto") else active_endpoint_id
+    is_auto_preferred = not saved_preferred or saved_preferred == "auto"
+    effective_preferred = saved_preferred if not is_auto_preferred else "auto"
 
     raw_custom = data.get("custom_base_url") or data.get("base_url")
     if raw_custom is None:
@@ -1212,6 +1213,7 @@ def get_all_settings() -> dict[str, Any]:
             "max_original_packages": max_original_packages,
             "max_patched_packages": max_patched_packages,
             "preferred_endpoint": effective_preferred,
+            "saved_preferred_endpoint": "auto" if is_auto_preferred else saved_preferred,
             "active_endpoint_id": active_endpoint_id,
             "custom_base_url": custom_base_url,
             "base_url": active_base_url,
