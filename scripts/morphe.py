@@ -657,16 +657,15 @@ class Morphe:
             data = json.load(f)
 
         entries = [data] if isinstance(data, dict) else (data if isinstance(data, list) else [])
-
+        
         for alias, details in enabled_patches_per_app_versions.items():
             if len(details) > 1:
-                # channel = "pre-release" if self.detailed_package_list[package_name]['pre-release'] else "latest"
                 logger.info(f" └── [!] Alias found {alias}")
                 for repo, patch_info in details.items():
                     channel = self.detailed_package_list[package_name]['repos'][repo]
                     shas = self.get_sha(repo, package_name, channel)
                     patch_name = patch_info['patch_name']
-                    patch_version_name = patch_info['version_name_str']
+                    supported_versions = patch_info.get('versions', {})
 
                     for entry in entries:
                         if not isinstance(entry, dict):
@@ -680,11 +679,11 @@ class Morphe:
                         if isinstance(patches, dict) and patch_name in patches:
                             is_enabled = patches[patch_name].get('enabled', False)
 
-                            if target_version != patch_version_name and is_enabled:
+                            if target_version not in supported_versions and is_enabled:
                                 logger.info(f"       └── [!] Disabling {patch_name} in {repo} as version does not match target.")
                                 patches[patch_name]['enabled'] = False
 
-                            elif target_version == patch_version_name and not is_enabled:
+                            elif target_version in supported_versions and not is_enabled:
                                 logger.info(f"       └── [!] Enabling {patch_name} in {repo} as version matches target.")
                                 patches[patch_name]['enabled'] = True
 
@@ -765,40 +764,46 @@ class Morphe:
                             for section in package_sections:
                                 pkg = section.split()[0]
 
-                                version_search = re.search(r"Compatible versions:\s*(.+)", section)
-                                first_ver_line = version_search.group(1).strip().splitlines()[0] if version_search else ""
-                                version_digits = re.findall(r"\d+", first_ver_line)
-                                tup_ver = tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)
-                                ver_str = first_ver_line.strip() if version_digits else "0.0.0"
-
-                                abi_version_codes = {}
-                                vcs = re.search(rf"^\s*{re.escape(ver_str)}:\s*(.+)$", section, re.MULTILINE)
-                                if not vcs:
-                                    vcs = re.search(r"Version codes:\s*(.+)", section)
-        
-                                if vcs:
-                                    version_codes = vcs.group(1).strip().splitlines()[0] if vcs else ""
-                                    abi_codes = re.findall(r"([A-Z0-9_]+)=(\d+)", version_codes)
-                                    normalised_abis = {'ARM64_V8A': 'arm64-v8a', 'ARMEABI_V7A': 'armeabi-v7a', 'X86_64': 'x86_64', 'X86': 'x86'}
-                                    abi_version_codes = {normalised_abis.get(abi, abi.lower()): int(vc) for abi, vc in abi_codes}
-
                                 if pkg in enabled_patches_per_app:
-                                    repo_pkg_channel = self.detailed_package_list[pkg]['repos'].get(repo)
+                                    version_search = re.search(r"Compatible versions:[ \t]*\r?\n((?:[ \t]+[\d.]+[ \t]*(?:\r?\n|$))+)", section)
+                                    versions = version_search.group(1).split() if version_search else []
 
-                                    if repo_pkg_channel != repo_channel:
-                                        continue
+                                    for version in (versions or ["0.0.0"]):
+                                        version_digits = re.findall(r"\d+", version)
+                                        tup_ver = tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)
+                                        ver_str = version.strip() if version_digits else "0.0.0"
 
-                                    for alias, details in enabled_patches_per_app[pkg].items():
+                                        abi_version_codes = {}
+                                        vcs = re.search(rf"^\s*{re.escape(ver_str)}:\s*(.+)$", section, re.MULTILINE)
+                                        if not vcs:
+                                            vcs = re.search(r"Version codes:\s*(.+)", section)
+                
+                                        if vcs:
+                                            version_codes = vcs.group(1).strip().splitlines()[0] if vcs else ""
+                                            abi_codes = re.findall(r"([A-Z0-9_]+)=(\d+)", version_codes)
+                                            normalised_abis = {'ARM64_V8A': 'arm64-v8a', 'ARMEABI_V7A': 'armeabi-v7a', 'X86_64': 'x86_64', 'X86': 'x86'}
+                                            abi_version_codes = {normalised_abis.get(abi, abi.lower()): int(vc) for abi, vc in abi_codes}
 
-                                        if repo in details and details[repo] == patch_name:
-                                            
-                                            enabled_patches_per_app_versions.setdefault(pkg, {}).setdefault(alias, {})[repo] = {
-                                                'patch_name': patch_name,
-                                                'version_name_tuple': tup_ver,
-                                                'version_name_str': ver_str,
-                                                'abi_version_codes': abi_version_codes,   
-                                                'channel': repo_pkg_channel                                     
-                                            }
+                                        repo_pkg_channel = self.detailed_package_list[pkg]['repos'].get(repo)
+
+                                        if repo_pkg_channel != repo_channel:
+                                            continue
+
+                                        for alias, details in enabled_patches_per_app[pkg].items():
+
+                                            if repo in details and details[repo] == patch_name:
+
+                                                repo_entry = (enabled_patches_per_app_versions.setdefault(pkg, {}).setdefault(alias, {}).setdefault(repo, {
+                                                        'patch_name': patch_name,
+                                                        'channel': repo_pkg_channel,
+                                                        'versions': {},
+                                                    })
+                                                )
+
+                                                repo_entry['versions'][ver_str] = {
+                                                    'version_name_tuple': tup_ver,
+                                                    'abi_version_codes': abi_version_codes,
+                                                }
 
                         else:
                             for app_pkg, aliases in enabled_patches_per_app.items():
@@ -806,10 +811,13 @@ class Morphe:
                                     if repo in details and details[repo] == patch_name:
                                         enabled_patches_per_app_versions.setdefault(app_pkg, {}).setdefault(alias, {})[repo] = {
                                             'patch_name': patch_name,
-                                            'version_name_tuple': (0, 0, 0),
-                                            'version_name_str': '0.0.0',
-                                            'abi_version_codes': {}, 
-                                            'channel': repo_channel
+                                            'channel': repo_channel,
+                                            'versions': {
+                                                '0.0.0': {
+                                                    'version_name_tuple': (0, 0, 0),
+                                                    'abi_version_codes': {}
+                                                }
+                                            }
                                         }
 
                 else:
@@ -825,18 +833,20 @@ class Morphe:
             package_req_tup = {}
             for aliase_details in aliases.values():
                 for repo_details in aliase_details.values():
-                    tup_ver = repo_details.get('version_name_tuple')
-                    str_ver = repo_details.get('version_name_str')
-                    abi_version_codes = repo_details.get('abi_version_codes')
+                    for str_ver, details in repo_details['versions'].items():
+                        tup_ver = details.get('version_name_tuple')
+                        abi_version_codes = details.get('abi_version_codes')
 
-                    if str_ver not in package_req_tup:
-                        package_req_tup[str_ver] = {'tup_ver': tup_ver, 'abi_version_codes': dict(abi_version_codes) if abi_version_codes else {}}
-                    elif abi_version_codes:
-                        if not package_req_tup[str_ver].get('abi_version_codes'):
-                            package_req_tup[str_ver]['abi_version_codes'] = dict(abi_version_codes)
-                        else:
-                            for abi, code in abi_version_codes.items():
-                                package_req_tup[str_ver]['abi_version_codes'].setdefault(abi, code)
+                        if str_ver not in package_req_tup:
+                            package_req_tup[str_ver] = {'tup_ver': tup_ver, 'abi_version_codes': dict(abi_version_codes) if abi_version_codes else {}}
+
+                        elif abi_version_codes:
+                            if not package_req_tup[str_ver].get('abi_version_codes'):
+                                package_req_tup[str_ver]['abi_version_codes'] = dict(abi_version_codes)
+
+                            else:
+                                for abi, code in abi_version_codes.items():
+                                    package_req_tup[str_ver]['abi_version_codes'].setdefault(abi, code)
    
             sorted_versions = dict(sorted(package_req_tup.items(), key=lambda item: item[1]['tup_ver'], reverse=True))
             output[package_name] = sorted_versions
@@ -878,12 +888,12 @@ class Morphe:
         repos = {}
         for alias, repo_details in aliase_details.items():
             for repo, details in repo_details.items():
-                if details['version_name_str'] == target_version:
+                if target_version in details.get('versions', {}):
                     repos.setdefault(repo, details.get('channel', ""))
                     break
             else:
                 if repo_details:
-                    best_candidate = max(repo_details.items(), key=lambda item: item[1]['version_name_tuple'])
+                    best_candidate = max(repo_details.items(), key=lambda item: max((v['version_name_tuple'] for v in item[1].get('versions', {}).values()), default=(0, 0, 0)))
                     chosen_repo = best_candidate[0]
                     if chosen_repo:
                         repos.setdefault(chosen_repo, best_candidate[1].get('channel', ""))
@@ -896,7 +906,8 @@ class Morphe:
 
         for repo_details in aliase_details.values():
             for repo, val in repo_details.items():
-                output.setdefault(val.get('version_name_tuple', (0, 0, 0)), {})[repo] = val['channel']
+                for ver_info in val.get('versions', {}).values():
+                    output.setdefault(ver_info.get('version_name_tuple', (0, 0, 0)), {})[repo] = val['channel']
 
         return output 
 
