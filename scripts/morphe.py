@@ -801,17 +801,26 @@ class Morphe:
         package_req_tup = {}
 
         for package_name, aliases in enabled_patches_per_app_versions.items():
-            version: dict[str, tuple[int, ...]] = {}
+            version: dict[str, tuple[tuple[int, ...], int]] = {}
             for aliase_details in aliases.values():
                 for repo_details in aliase_details.values():
                     for tup_ver, str_ver in self._iter_patch_versions(repo_details):
                         if str_ver and str(str_ver).strip().lower() not in ("0.0.0", "any", "latest", "any / latest", "none"):
-                            if str_ver not in version or tup_ver > version[str_ver]:
-                                version[str_ver] = tup_ver
+                            is_prerelease = bool(
+                                re.search(
+                                    r"(?:^|[\W_])(?:beta|alpha|rc|preview|dev|canary|nightly)(?:\d*|[\W_]|$)",
+                                    str(str_ver),
+                                    re.IGNORECASE,
+                                )
+                            )
+                            rank = (tup_ver, 0 if is_prerelease else 1)
+                            if str_ver not in version or rank > version[str_ver]:
+                                version[str_ver] = rank
 
             if version:
                 sorted_versions = sorted(version.items(), key=lambda item: item[1], reverse=True)
-                package_req_tup[package_name] = [ver_str for ver_str, _ in sorted_versions]
+                # Always target only the latest compatible version (no backup / older-version fallback)
+                package_req_tup[package_name] = [sorted_versions[0][0]]
             else:
                 # No patch specifies a version constraint -> request latest resolvable version, never fallback to 0.0.0
                 package_req_tup[package_name] = ["latest"]
@@ -966,6 +975,8 @@ class Morphe:
                 raise KeyboardInterrupt("Patching interrupted by user")
             error_msg = next((line.strip() for line in e.stderr.splitlines() if line.strip()), "Unknown CLI error") if e.stderr else "Unknown CLI error"
             logger.error(f" └── [!] Morphe CLI failed (exit code {e.returncode}): {error_msg}")
+            if e.stderr and "NoClassDefFoundError" in e.stderr and "java/net/http/HttpClient" in e.stderr:
+                logger.error(" └── [!] Active Java runtime is missing the 'java.net.http' module. Rebuild the container image or install a full Java 21+ JRE/JDK.")
             return False, dest, f"Morphe CLI failed (exit code {e.returncode}): {error_msg}", None
 
         except FileNotFoundError:

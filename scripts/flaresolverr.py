@@ -8,9 +8,69 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 from typing import Any
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+_SESSION_CACHE_LOCK = threading.Lock()
+_SESSION_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _cache_domain_keys(url: str) -> list[str]:
+    """Return normalized hostname keys (exact host + root domain) for session caching."""
+    host = (urlparse(url).hostname or "").lower().strip(".")
+    if not host:
+        return []
+    keys = [host]
+    parts = host.split(".")
+    if len(parts) >= 2:
+        root = ".".join(parts[-2:])
+        if root not in keys:
+            keys.append(root)
+    return keys
+
+
+def _store_session_data(url: str, solution: dict[str, Any]) -> None:
+    """Cache solved Cloudflare cookies and User-Agent per domain for downstream downloads."""
+    raw_cookies = solution.get("cookies") or []
+    cookies: dict[str, str] = {}
+    for item in raw_cookies:
+        if isinstance(item, dict) and item.get("name") and item.get("value") is not None:
+            cookies[str(item["name"])] = str(item["value"])
+    user_agent = str(solution.get("userAgent") or "").strip()
+    if not cookies and not user_agent:
+        return
+    entry = {
+        "cookies": cookies,
+        "user_agent": user_agent,
+        "updated_at": time.time(),
+    }
+    keys = set(_cache_domain_keys(url))
+    sol_url = solution.get("url")
+    if sol_url:
+        keys.update(_cache_domain_keys(str(sol_url)))
+    if not keys:
+        return
+    with _SESSION_CACHE_LOCK:
+        for key in keys:
+            _SESSION_CACHE[key] = entry
+
+
+def get_cached_session_data(url: str, max_age: int = 1200) -> tuple[dict[str, str], str | None]:
+    """Return cached (cookies, user_agent) solved by FlareSolverr for the URL's host."""
+    keys = _cache_domain_keys(url)
+    if not keys:
+        return {}, None
+    now = time.time()
+    with _SESSION_CACHE_LOCK:
+        for key in keys:
+            entry = _SESSION_CACHE.get(key)
+            if entry and (now - entry.get("updated_at", 0.0)) < max_age:
+                return dict(entry.get("cookies") or {}), (entry.get("user_agent") or None)
+    return {}, None
 
 
 def get_flaresolverr_url() -> str | None:
@@ -98,6 +158,7 @@ def fetch_via_flaresolverr(
             html = solution.get("response", "")
             status_code = solution.get("status", 200)
             if status_code in (200, 201) and html and len(html) > 100:
+                _store_session_data(url, solution)
                 logger.info(f"  [FlareSolverr] Solved Cloudflare challenge for: {url}")
                 return html
             else:

@@ -202,23 +202,39 @@ def parse_yaml(conf: dict) -> tuple:
 
     return architecture, striplibs, detailed_app_list, repo_details, low_spec_mode, max_original_packages, max_patched_packages
 
+def _version_sort_key(ver_str: str | None) -> tuple[tuple[int, ...], int]:
+    if not ver_str:
+        return ((0, 0, 0), 0)
+    digits = tuple(int(d) for d in re.findall(r"\d+", str(ver_str))) or (0, 0, 0)
+    is_prerelease = bool(
+        re.search(
+            r"(?:^|[\W_])(?:beta|alpha|rc|preview|dev|canary|nightly)(?:\d*|[\W_]|$)",
+            str(ver_str),
+            re.IGNORECASE,
+        )
+    )
+    return (digits, 0 if is_prerelease else 1)
+
+
 def check_patched_version(package_req: dict, patched: Path, arch: str, sources: Path, force: bool):
     logger.debug(f"\npackage_req:\n{package_req}\n")
     needs_patching = {}
 
     for package_name, version_list in package_req.items():
         patched_package_path = patched / package_name
-        first_it = True
 
-        # If specific versions exist, ignore any placeholder 0.0.0 / 'any' / 'latest'
-        has_specific = any(v and str(v).strip().lower() not in ("0.0.0", "any", "latest", "any / latest") for v in version_list)
-        if has_specific:
-            filtered_list = [v for v in version_list if v and str(v).strip().lower() not in ("0.0.0", "any", "latest", "any / latest")]
+        # If specific versions exist, ignore placeholders and select only the single latest version (no backups)
+        specific_versions = [
+            v for v in version_list
+            if v and str(v).strip().lower() not in ("0.0.0", "any", "latest", "any / latest", "none")
+        ]
+        if specific_versions:
+            candidate_versions = [max(specific_versions, key=_version_sort_key)]
         else:
-            filtered_list = version_list
+            candidate_versions = list(version_list[:1]) if version_list else ["latest"]
 
         target_versions_set = set()
-        for version in filtered_list:
+        for version in candidate_versions:
             version_tup = version, False
 
             is_placeholder = version is None or str(version).strip().lower() in ("0.0.0", "any", "latest", "any / latest")
@@ -238,55 +254,43 @@ def check_patched_version(package_req: dict, patched: Path, arch: str, sources: 
             if force:
                 logger.info(" └── Forced via automorph console. Added to needs patching list..")
                 target_versions_set.add(version_tup)
-                first_it = False
-                continue
+                break
 
             patched_version_path = patched_package_path / version
-            
+
             if not patched_version_path.is_dir():
                 logger.info(" └── Version directory does not exist. Added to needs patching list.")
                 target_versions_set.add(version_tup)
-                first_it = False
-                continue
-        
+                break
+
             logger.info(" ├── Version directory exists. Checking for apk...")
 
             filename = f"{package_name}_{version}_patched.apk"
             file_path = patched_version_path / filename
             if file_path.is_file():
-                
-                if first_it:
-                    logger.info(f" └── [✓] {filename} latest version {version} already patched. Skipping package...")
-                    target_versions_set.clear()
-                    break
-
-                logger.info(f" └── [✓] {filename} already exists - not proceeding with patch.")
-                first_it = False
+                logger.info(f" └── [✓] {filename} latest version {version} already patched. Skipping package...")
+                target_versions_set.clear()
                 break
 
             logger.info(f" └── {filename} does not exist. Added to needs patching list.")
             target_versions_set.add(version_tup)
-            first_it = False
+            break
 
         if target_versions_set:
             needs_patching[package_name] = {
                 'target_versions': sorted(
                     target_versions_set,
-                    key=lambda v: tuple(int(d) for d in re.findall(r"\d+", str(v[0]))) or (0, 0, 0),
-                    reverse=True
-                ),
+                    key=lambda v: _version_sort_key(v[0]),
+                    reverse=True,
+                )[:1],
                 'patch_attempt': 0
             }
-
 
     logger.info("\n[*] SUMMARY: Packages in download list:")
     if needs_patching:
         for pkg, needs_patching_details in needs_patching.items():
-            for i, (version, _) in enumerate(needs_patching_details['target_versions']):
-                if i == 0:
-                    logger.info(f" └── '{pkg}' 'v{version}'")
-                else:
-                    logger.info(f"       └── 'Backup no. {i}:' 'v{version}'")
+            version, _ = needs_patching_details['target_versions'][0]
+            logger.info(f" └── '{pkg}' 'v{version}'")
     else:
         logger.info(" └── [✓] None! All packages are up to date.")
 
@@ -294,83 +298,61 @@ def check_patched_version(package_req: dict, patched: Path, arch: str, sources: 
 
 def patch_piepline(package_name, details, downloader, morphe, enabled_patches, patched_dir, striplibs: bool, force: bool) -> tuple[bool, list[dict], dict]:
     raw_targets = details.get('target_versions', [])
-    targets = [t for t in raw_targets if t and str(t[0]).strip().lower() not in ("0.0.0", "none", "any", "latest", "any / latest")]
+    valid_targets = [t for t in raw_targets if t and str(t[0]).strip().lower() not in ("0.0.0", "none", "any", "latest", "any / latest")]
+    valid_targets.sort(key=lambda v: _version_sort_key(v[0]), reverse=True)
+    # Only ever attempt the single latest version; never fall back to older versions
+    targets = valid_targets[:1]
     attempt_details = []
 
     if not targets:
         logger.warning(f"\n[✗] Skipping {package_name}: no valid target versions to patch (never fallback to 0.0.0).")
         return False, attempt_details, {'repos': None, "strat": None, 'output_dest': None, 'attempt': None}
 
-    patch_attempt = details.get('patch_attempt', 0)
-    failed_downloads = set()
+    target_tuple = targets[0]
+    target_version = target_tuple[0]
+    patched_package = patched_dir / package_name / target_version / f"{package_name}_{target_version}_patched.apk"
 
-    while patch_attempt < (len(targets) * 2):
-        if patch_attempt < len(targets):
-            run = 1
-            target_tuple = targets[patch_attempt]
-            target_version = target_tuple[0]
-            patched_package = patched_dir / package_name / target_version / f"{package_name}_{target_version}_patched.apk"
-        else:
-            run = 2
-            target_tuple = targets[(patch_attempt - len(targets))]
-            target_version = target_tuple[0]
-            patched_package = patched_dir / package_name / target_version / f"{package_name}_{target_version}_patched.apk"
-
-            if len(failed_downloads) == len(targets):
-                break
-            if target_version in failed_downloads:
-                patch_attempt += 1
-                continue
-
+    for run in (1, 2):
         if patched_package.is_file() and not force:
             logger.info(f" └── [✓] {package_name} v{target_version} is already patched.")
             return True, attempt_details, {'repos': None, "strat": run, 'output_dest': patched_package, 'attempt': None}
 
-        patch_list, dl_reason, package = downloader.download_package_main(package_name, target_version)
+        if run == 1:
+            patch_list, dl_reason, package = downloader.download_package_main(package_name, target_version)
 
-        if not patch_list:
-            logger.warning(f" └── [!] Base APK download/verification failed for v{target_version}.")
-            failed_downloads.add(target_version)
-            attempt_details.append({"version": target_version, "run": run, "stage": "Download / Verification", "reason": dl_reason or f"Base APK download/verification failed for v{target_version}"})
-            patch_attempt += 1
-            continue
+            if not patch_list:
+                logger.warning(f" └── [!] Base APK download/verification failed for v{target_version}. No fallback to older versions.")
+                attempt_details.append({"version": target_version, "run": run, "stage": "Download / Verification", "reason": dl_reason or f"Base APK download/verification failed for v{target_version}"})
+                return False, attempt_details, {'repos': None, "strat": None, 'output_dest': None, 'attempt': None}
 
         try:
             repos, options_to_use = morphe.check_options_to_use(package_name, target_version, target_tuple[1], enabled_patches, run)
-
         except ValueError as e:
-            logger.error(f" └── [!] Options resolution failed ({e}). Trying backup version...")
+            logger.error(f" └── [!] Options resolution failed ({e}).")
             attempt_details.append({'version': target_version, 'run': run, 'stage': "Options Resolution", 'reason': f"Options resolution failed ({e})"})
-            patch_attempt += 1
-            continue
+            if run == 1:
+                logger.info(f"      └── Retrying v{target_version} with only version-compatible patches enabled (no fallback to older versions)...")
+                continue
+            return False, attempt_details, {'repos': None, "strat": None, 'output_dest': None, 'attempt': None}
 
-        result, dest, patch_reason, time = morphe.patch(package_name, target_version, repos, options_to_use, striplibs, run)
-        
+        result, dest, patch_reason, elapsed = morphe.patch(package_name, target_version, repos, options_to_use, striplibs, run)
+
         if result:
-            winning_attempt = (patch_attempt + 1) if run == 1 else (patch_attempt - len(targets) + 1)
-            patched = {'version_name': target_version, 'repos': repos, 'strat': run, 'attempt': winning_attempt, 'options': options_to_use, 'output_dest': dest, 'results_dest': patch_reason, 'package': package, 'time': time}
+            patched = {'version_name': target_version, 'repos': repos, 'strat': run, 'attempt': 1, 'options': options_to_use, 'output_dest': dest, 'results_dest': patch_reason, 'package': package, 'time': elapsed}
             return True, attempt_details, patched
 
         attempt_details.append({'version': target_version, 'run': run, 'stage': "Morphe Patching", 'reason': patch_reason or ("Incompatible bytecode" if run == 1 else "Fallback patch failure")})
 
         if run == 1:
-            if dest == "one_repo" and len(targets) == 1:
-                logger.warning(f"\n[✗] Only attempt failed for {package_name} when attempting all enabled patches. No other versions to try.")
+            if dest == "one_repo":
+                logger.warning(f"\n[✗] Patch failed for {package_name} v{target_version} with all enabled patches attempted. No fallback to older versions.")
                 return False, attempt_details, {'repos': None, "strat": None, 'output_dest': None, 'attempt': None}
-            
-            if patch_attempt < len(targets) - 1:
-                logger.info(f" └── [!] Patch failed on v{target_version} with all enabled patches attempted. Falling back to next version...")
-            else:
-                logger.info(f" └── [!] Patch failed on v{target_version} with all enabled patches attempted. No more versions to try.")
-                logger.info(f"      └── Will attempt to patch {targets[0]} with only version compatible patches enabled...")
 
+            logger.info(f" └── [!] Patch failed on v{target_version} with all enabled patches attempted.")
+            logger.info(f"      └── Retrying v{target_version} with only version-compatible patches enabled (no fallback to older versions)...")
         else:
-            if patch_attempt < (len(targets) * 2) - 1:
-                logger.info(f" └── [!] Patch failed on v{target_version} with version specific patches selected. Falling back to next version...")
- 
-        patch_attempt += 1
+            logger.warning(f"\n[✗] Patch failed for {package_name} v{target_version} with version-compatible patches. No fallback to older versions.")
 
-    logger.warning(f"\n[✗] All attempts failed for {package_name} when attempting to patch.")
     return False, attempt_details, {'repos': None, "strat": None, 'output_dest': None, 'attempt': None}
 
 if __name__ == "__main__":

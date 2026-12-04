@@ -78,28 +78,56 @@ class Downloader:
         version_codes = [v for v in [version_code, apkmirror_versioncode] if v is not None]
 
         for source, link in sources.items():
+            if source == "apkmirror" and not link and result.get("apkmirror_variant_url"):
+                resolved_dl, resolved_ref = apkpure_fetcher.resolve_apkmirror_download_url(result["apkmirror_variant_url"])
+                link = resolved_dl
+                if resolved_ref:
+                    result["apkmirror_referer"] = resolved_ref
+
             if source != "gplay" and not link:
                 logger.warning(f" └── [!] No {source} download URL provided for {package_name}")
                 continue
 
-            success, reason = self.try_source(source, package_name, link, outer_dir, version_name, arch, split_dir, version_codes)
+            referer = result.get("apkmirror_referer") or result.get("apkmirror_url") if source == "apkmirror" else None
+            success, reason = self.try_source(source, package_name, link, outer_dir, version_name, arch, split_dir, version_codes, referer=referer)
             
             if success:
                 logger.info(" └── [✓] Ready to patch.")
                 patch_details = {"package_name": package_name, "version_name": version_name, "arch": arch, 'patch_attempt': 0}
                 return patch_details, reason
 
+        # Last-chance APKMirror lookup & download fallback if APKMirror wasn't probed yet
+        if not apkmirror_url and not result.get("git_dl_link"):
+            apkm_url, apkm_vc, apkm_variant, apkm_err = apkpure_fetcher.get_apkmirror_release_info(
+                package_name, version_name, arch
+            )
+            if apkm_vc and apkm_vc not in version_codes:
+                version_codes.append(apkm_vc)
+            if apkm_variant:
+                dl_url, ref_url = apkpure_fetcher.resolve_apkmirror_download_url(apkm_variant)
+                if dl_url:
+                    success, reason = self.try_source(
+                        "apkmirror", package_name, dl_url, outer_dir, version_name, arch, split_dir, version_codes,
+                        referer=ref_url or apkm_url,
+                    )
+                    if success:
+                        logger.info(" └── [✓] Ready to patch.")
+                        patch_details = {"package_name": package_name, "version_name": version_name, "arch": arch, 'patch_attempt': 0}
+                        return patch_details, reason
+            elif apkm_err:
+                reason = apkm_err
+
         logger.warning(f" └── [!] Giving up on {package_name}: {reason}")
         
         return None, reason
 
-    def try_source(self, dl_source: str, package_name: str, link: str | None, outer_dir: Path, version_name: str, arch: str, split_dir: Path, version_codes: list) -> tuple[bool, str | None]:
+    def try_source(self, dl_source: str, package_name: str, link: str | None, outer_dir: Path, version_name: str, arch: str, split_dir: Path, version_codes: list, referer: str | None = None) -> tuple[bool, str | None]:
         if not dl_source:
             logger.error(f"Critical error: No dl_source {dl_source}. Exiting...")
             return False, "incorrect dl_source"
         
         elif dl_source != "gplay":
-            success, response = self.link_dl(package_name, link, dl_source, outer_dir, version_name)
+            success, response = self.link_dl(package_name, link, dl_source, outer_dir, version_name, referer=referer)
         else:
             success, response = self.gplay_dl(package_name, arch, version_codes, version_name, outer_dir, split_dir)
 
@@ -117,6 +145,7 @@ class Downloader:
             if reason == "is_apk":
                 new_apk = matched_xapk.with_suffix(".apk")
                 matched_xapk.replace(new_apk)
+                matched_xapk = None
                 logger.info(f" └── Mislabeled XAPK detected: Renamed to {new_apk.name}")
 
         matched_apk = next(outer_dir.glob("*.apk"), None)
@@ -129,9 +158,17 @@ class Downloader:
         if result:
             return True, "success"
         elif reason is not None and "incorrect_version" in reason:
-            i_version = reason.split("-")[1]
+            i_version = reason.split("-", 1)[1]
             logger.warning(f" ├── [!] Incorrect version detected ({i_version}). Moving directory...")
             self.move_dir(package_name, outer_dir, i_version)
+
+        # Remove unverified/failed archive so it cannot interfere with the next download source
+        for failed_file in (matched_xapk, matched_apk):
+            if failed_file and failed_file.is_file():
+                try:
+                    failed_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
         return False, reason
 
@@ -270,10 +307,11 @@ class Downloader:
             logger.critical(" └── [!] Download cancelled by user")
             raise
 
-    def link_dl(self, package_name: str, url: str | None, source: str, outer_dir: Path, version_name: str, chunk_size: int = 128 * 1024) -> tuple[bool, str]:
+    def link_dl(self, package_name: str, url: str | None, source: str, outer_dir: Path, version_name: str, chunk_size: int = 128 * 1024, referer: str | None = None) -> tuple[bool, str]:
         logger.info(f" ├── Downloading from {source}...") 
 
         outer_dir.mkdir(parents=True, exist_ok=True)
+        cookies = None
 
         if source == "apkpure":
             is_xapk = "/XAPK/" in url
@@ -307,23 +345,67 @@ class Downloader:
             if token:
                 headers["Authorization"] = f"Bearer {token}"
 
-        elif source =="uptodown":
+        elif source == "uptodown":
             dest_file = outer_dir / f"{package_name}.xapk"
             headers = {
                 "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 16; Pixel 8 Pro Build/BP4A.260205.001)",
                 "Accept": "*/*",
             }
 
+        elif source == "aptoide":
+            dest_file = outer_dir / f"{package_name}.xapk"
+            headers = dict(apkpure_fetcher.APTOIDE_HEADERS)
+            headers["Accept"] = "*/*"
+
+        elif source == "apkmirror":
+            dest_file = outer_dir / f"{package_name}.xapk"
+            headers = dict(apkpure_fetcher.APK_MIRROR_HEADERS)
+            headers["Accept"] = "*/*"
+            headers["Referer"] = referer or "https://www.apkmirror.com/"
+            if apkpure_fetcher.flaresolverr and apkpure_fetcher.flaresolverr.is_flaresolverr_enabled():
+                cached_cookies, cached_ua = apkpure_fetcher.flaresolverr.get_cached_session_data(url)
+                if cached_cookies:
+                    cookies = cached_cookies
+                if cached_ua:
+                    headers["User-Agent"] = cached_ua
+
+        else:
+            logger.error(f" └── [!] Unsupported download source: {source}")
+            return False, f"unsupported source: {source}"
+
         temp_file = dest_file.with_suffix(".tmp")
 
-        try:
-            logger.info(f" └── Downloading {dest_file.name} from {source}...")
-            with requests.get(url, headers=headers, stream=True, timeout=60, allow_redirects=True) as r:
+        def _stream_download(dl_headers: dict, dl_cookies: dict | None) -> tuple[bool, str | None]:
+            with requests.get(url, headers=dl_headers, cookies=dl_cookies, stream=True, timeout=90, allow_redirects=True) as r:
                 r.raise_for_status()
+                ctype = (r.headers.get("content-type") or "").lower()
+                if "text/html" in ctype:
+                    return False, "html_response"
+                first_chunk = True
                 with open(temp_file, "wb") as f:
                     for chunk in r.iter_content(chunk_size=chunk_size):
                         if chunk:
+                            if first_chunk:
+                                first_chunk = False
+                                stripped = chunk.lstrip()
+                                if stripped.startswith(b"<!DOCTYPE") or stripped.startswith(b"<html"):
+                                    return False, "html_response"
                             f.write(chunk)
+            return True, None
+
+        try:
+            logger.info(f" └── Downloading {dest_file.name} from {source}...")
+            ok, err_tag = _stream_download(headers, cookies)
+            if not ok and err_tag == "html_response" and source == "apkmirror":
+                if apkpure_fetcher.flaresolverr and apkpure_fetcher.flaresolverr.is_flaresolverr_enabled():
+                    apkpure_fetcher.flaresolverr.fetch_via_flaresolverr(referer or "https://www.apkmirror.com/")
+                    fresh_cookies, fresh_ua = apkpure_fetcher.flaresolverr.get_cached_session_data(url)
+                    if fresh_ua:
+                        headers["User-Agent"] = fresh_ua
+                    ok, err_tag = _stream_download(headers, fresh_cookies or None)
+            if not ok:
+                raise RuntimeError(f"Received unexpected HTML response instead of APK binary from {source}")
+
             temp_file.replace(dest_file)
             return True, "success"
         
@@ -408,7 +490,9 @@ class Downloader:
                 candidates = [
                                 name for name in inner_files
                                 if name.endswith(f"config.{normalised_arch}.apk")
+                                or name.endswith(f"config.{inner_arch}.apk")
                                 or name.endswith(f"{normalised_arch}.apk")
+                                or name.endswith(f"{inner_arch}.apk")
                                 or (name.endswith(".apk") and "config" not in name)
                             ]
 
@@ -432,11 +516,13 @@ class Downloader:
         try:
             with ZipFile(xapk, "r") as outer_xapk:
                 inner_files = outer_xapk.namelist()
-                candidates = [name for name in inner_files
-                    if name == f"{package_name}.apk" 
-                    or name == f"{package_name}.base.apk"
+                priority_names = (f"{package_name}.apk", f"{package_name}.base.apk", "base.apk")
+                candidates = [
+                    name for name in inner_files
+                    if name in priority_names
                     or (name.endswith(".apk") and "config" not in name)
                 ]
+                candidates.sort(key=lambda n: (0 if n in priority_names else 1, n))
 
                 if not candidates:
                     logger.warning(" └── [!] No base APK found in xapk")

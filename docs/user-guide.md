@@ -103,35 +103,30 @@ Without patch aliases, having both patches enabled could cause collisions or pat
 ### 4.2 Scheduled Automated Builds
 AutoMorph includes an internal daily scheduler. It runs automatically once every 24 hours at the time configured in your system settings.
 
-### 4.3 Patching Strategies & Fallback Flow (Strategy 1 vs. Strategy 2)
-When AutoMorph begins patching a package, it collects the supported package versions across all enabled patches and sorts them from highest to lowest. It then runs through an automated two-stage patching pipeline:
+### 4.3 Patching Strategies (Strategy 1 vs. Strategy 2)
+When AutoMorph begins patching a package, it selects the **latest supported version** (or resolves the latest version from app sources for universal patches) without keeping older backup versions or falling back to older releases. It then runs up to two strategies on that latest version:
 
 ```mermaid
 graph TD
-    A[Start Patching Package] --> B[Collect Supported Versions<br/>Highest to Lowest]
+    A[Start Patching Package] --> B[Select Latest Target Version]
     B --> C[Strategy 1: Attempt All Enabled Patches]
-    C -->|Try Highest Version| D{Patch Succeeded?}
+    C -->|Patch Succeeded?| D{Yes / No}
     D -->|Yes| E[Build Successful! Save APK]
-    D -->|No| F{More Versions Available?}
-    F -->|Yes| G[Step Down to Next Lower Version] --> C
-    F -->|No| H[Strategy 2: Version-Specific Patches Only]
-    H -->|Try Highest Version| I{Patch Succeeded?}
+    D -->|No| H[Strategy 2: Version-Compatible Patches Only]
+    H -->|Retry Same Latest Version| I{Patch Succeeded?}
     I -->|Yes| E
-    I -->|No| J{More Versions Available?}
-    J -->|Yes| K[Step Down to Next Lower Version] --> H
-    J -->|No| L[Build Failed: Log Errors]
+    I -->|No| L[Build Failed: Log Errors]
 ```
 
 #### Strategy 1: All Enabled Patches (Force Mode)
-* **How it works**: AutoMorph attempts to apply **all enabled patches** to the highest listed supported package version (running Morphe CLI with `--force`).
-* **Fallback**: If patching fails (for example, if a newly released app version changed bytecode that a particular patch cannot yet handle), AutoMorph does not immediately give up. It moves down the version list, attempting to patch the next lower supported version with all enabled patches.
-* **Goal**: Maximizes feature coverage by trying to give you every patch you asked for on the most modern version possible.
+* **How it works**: AutoMorph attempts to apply **all enabled patches** to the latest target version (running Morphe CLI with `--force`).
+* **No Older Version Fallback**: AutoMorph never falls back to older versions if downloading or patching the latest version fails.
+* **Goal**: Maximizes feature coverage on the latest version.
 
 #### Strategy 2: Version-Specific Patches Only (Strict Compatibility Mode)
-* **When it activates**: If all supported versions fail under Strategy 1, AutoMorph skips to Strategy 2.
-* **How it works**: AutoMorph resets back to the top of the version list, but this time **only enables patches that are explicitly declared compatible with that exact version** (plus universal patches with no version restrictions). Any patch not certified for that version is excluded.
-* AutoMorph works down the version list under Strategy 2 until it finds a combination that builds cleanly.
-* **Goal**: Guarantees you still get a working, stably patched application even if certain cutting-edge patches are not compatible with newer versions.
+* **When it activates**: If Strategy 1 fails on the latest version across multiple configured repositories, AutoMorph switches to Strategy 2 on the **same latest version**.
+* **How it works**: AutoMorph **only enables patches/repositories compatible with that exact latest version** (plus universal patches with no version restrictions) without `--force`.
+* **Goal**: Retries the latest version cleanly with strictly compatible patches instead of downgrading to an older release.
 
 ---
 

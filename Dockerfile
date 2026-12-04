@@ -6,7 +6,7 @@ RUN apk add --no-cache \
     ca-certificates-bundle \
     binutils
 
-ARG JLINK_MODULES=java.base,java.desktop,java.logging,java.naming,java.sql,java.xml,jdk.net,java.management,jdk.unsupported,jdk.crypto.ec
+ARG JLINK_MODULES=java.base,java.desktop,java.instrument,java.logging,java.management,java.naming,java.net.http,java.scripting,java.sql,java.xml,jdk.crypto.cryptoki,jdk.crypto.ec,jdk.net,jdk.unsupported,jdk.zipfs
 
 RUN mkdir -p /rootfs/opt/java /rootfs/automorph/tools && \
     jlink \
@@ -21,7 +21,8 @@ RUN KEYSTORE=$(find /usr/lib/jvm -name cacerts | head -n 1) && \
     test -n "$KEYSTORE" && \
     cp -L "$KEYSTORE" /rootfs/opt/java/runtime/lib/security/cacerts && \
     test -s /rootfs/opt/java/runtime/lib/security/cacerts && \
-    /rootfs/opt/java/runtime/bin/java -version
+    /rootfs/opt/java/runtime/bin/java -version && \
+    /rootfs/opt/java/runtime/bin/java --list-modules | grep -q '^java\.net\.http@'
 
 
 # ---- Stage 2: app image ----

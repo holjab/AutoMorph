@@ -278,12 +278,33 @@ def is_version_compatible(candidate_ver: str, op: str, target_tuple: tuple[int, 
 
 
 def fetch_html(url: str, source: str | None = None) -> str:
-    headers = APK_MIRROR_HEADERS if source == "apkmirror" else HEADERS_BROWSER
+    headers = dict(APK_MIRROR_HEADERS if source == "apkmirror" else HEADERS_BROWSER)
+    is_apkmirror = source == "apkmirror" or "apkmirror.com" in url
+
+    # 0. Fast path: reuse cached FlareSolverr clearance cookies + User-Agent if available
+    if is_apkmirror and flaresolverr and flaresolverr.is_flaresolverr_enabled():
+        cached_cookies, cached_ua = flaresolverr.get_cached_session_data(url)
+        if cached_cookies or cached_ua:
+            try:
+                fast_headers = dict(headers)
+                if cached_ua:
+                    fast_headers["User-Agent"] = cached_ua
+                resp = requests.get(url, headers=fast_headers, cookies=cached_cookies or None, timeout=20)
+                if (
+                    resp.ok
+                    and len(resp.text) > 200
+                    and "not allowed by policy" not in resp.text
+                    and "Just a moment..." not in resp.text
+                    and "cf-browser-verification" not in resp.text
+                ):
+                    return resp.text
+            except Exception:
+                pass
 
     # 1. Proactive FlareSolverr for APKMirror:
     # APKMirror blocks standard automated scrapers with Cloudflare 403.
     # If FLARESOLVERR_URL is set, immediately bypass via FlareSolverr.
-    if flaresolverr and flaresolverr.is_flaresolverr_enabled() and (source == "apkmirror" or "apkmirror.com" in url):
+    if flaresolverr and flaresolverr.is_flaresolverr_enabled() and is_apkmirror:
         html = flaresolverr.fetch_via_flaresolverr(url)
         if html:
             return html
@@ -294,13 +315,19 @@ def fetch_html(url: str, source: str | None = None) -> str:
     try:
         resp = requests.get(url, headers=headers, timeout=25)
         if resp.ok and len(resp.text) > 200:
-            if "not allowed by policy" not in resp.text and "Just a moment..." not in resp.text:
+            if (
+                "not allowed by policy" not in resp.text
+                and "Just a moment..." not in resp.text
+                and "cf-browser-verification" not in resp.text
+            ):
                 return resp.text
             else:
                 last_err = RuntimeError(f"Cloudflare challenge or policy block on {url}")
         else:
-            if resp.status_code == 403:
-                last_err = requests.HTTPError(f"403 Client Error: Forbidden for url: {url}", response=resp)
+            last_err = requests.HTTPError(
+                f"{resp.status_code} Client Error for url: {url}",
+                response=resp,
+            )
     except Exception as e:
         last_err = e
 
@@ -339,7 +366,11 @@ def fetch_html(url: str, source: str | None = None) -> str:
                 log("APKCombo", f"Direct fallback also failed: {direct_err}")
 
     # 5. Provide clear actionable log when APKMirror is blocked without FlareSolverr
-    if (source == "apkmirror" or "apkmirror.com" in url) and not (flaresolverr and flaresolverr.is_flaresolverr_enabled()):
+    is_blocked_403 = (
+        isinstance(last_err, requests.HTTPError)
+        and getattr(last_err.response, "status_code", None) == 403
+    ) or ("Cloudflare" in str(last_err))
+    if is_apkmirror and is_blocked_403 and not (flaresolverr and flaresolverr.is_flaresolverr_enabled()):
         log("APKMirror", "Blocked by Cloudflare (403 Forbidden). Configure FLARESOLVERR_URL in compose/.env to bypass.")
 
     if last_err is not None:
@@ -1698,6 +1729,131 @@ def make_github_dl_link(package_name: str, target_version: str, repo: str, patte
 # APKMIRROR
 # ==============================================================================
 
+_APKMIRROR_BASE = "https://www.apkmirror.com"
+_GENERIC_PKG_STOP = {
+    "android", "app", "apps", "com", "net", "org", "google",
+    "mobile", "client", "free", "inc", "ltd",
+}
+_KNOWN_ARCH_TOKENS = {
+    "arm64-v8a", "armeabi-v7a", "universal", "noarch", "all", "x86", "x86_64",
+}
+
+
+def _normalise_apkmirror_url(href: str) -> str:
+    href = href.strip()
+    if href.startswith("http"):
+        return href
+    return f"{_APKMIRROR_BASE}/{href.lstrip('/')}"
+
+
+def _is_apkmirror_app_url(url: str) -> bool:
+    parts = [p for p in urlparse(url).path.strip("/").split("/") if p]
+    return len(parts) == 3 and parts[0] == "apk"
+
+
+def _is_apkmirror_release_url(url: str) -> bool:
+    path = urlparse(url).path.strip("/")
+    parts = [p for p in path.split("/") if p]
+    if "-release" in path or "-android-apk-download" in path:
+        return True
+    return len(parts) >= 4 and parts[0] == "apk"
+
+
+def _extract_apkmirror_keywords(
+    package_name: str,
+    clean_title: str | None = None,
+) -> tuple[set[str], set[str], set[str]]:
+    """Return (all_keywords, title_keywords, compact_pkg_keywords) for relevance matching."""
+    raw_pkg = re.findall(r"[a-zA-Z]{3,}", package_name)
+    pkg_keywords = {k.lower() for k in raw_pkg if k.lower() not in _GENERIC_PKG_STOP}
+    all_keywords = set(pkg_keywords)
+    title_keywords: set[str] = set()
+    if clean_title:
+        title_keywords = {
+            w.lower()
+            for w in re.findall(r"[a-zA-Z]{3,}", clean_title)
+            if w.lower() not in _GENERIC_PKG_STOP
+        }
+        all_keywords.update(title_keywords)
+    compact_pkg = {
+        re.sub(r"[^a-z0-9]", "", k)
+        for k in pkg_keywords
+        if len(re.sub(r"[^a-z0-9]", "", k)) >= 4
+    }
+    return all_keywords, title_keywords, compact_pkg
+
+
+def _is_apkmirror_row_relevant(
+    package_name: str,
+    result_title: str,
+    href: str,
+    img_src: str,
+    dev_lower: str,
+    all_keywords: set[str],
+    title_keywords: set[str],
+    compact_pkg: set[str],
+) -> int:
+    """Return relevance score (0 = irrelevant; higher = better match)."""
+    pkg_lower = package_name.lower()
+    title_lower = result_title.lower()
+    href_lower = href.lower()
+    if pkg_lower in img_src or pkg_lower in href_lower or pkg_lower in title_lower:
+        return 4
+    compact_haystack = re.sub(r"[^a-z0-9]", "", f"{title_lower} {href_lower} {dev_lower}")
+    if compact_pkg and any(ck in compact_haystack for ck in compact_pkg):
+        return 3
+    if title_keywords and len(title_keywords) >= 2 and all(
+        k in title_lower or k in href_lower for k in title_keywords
+    ):
+        return 3
+    if all_keywords and any(
+        k in title_lower or k in href_lower or k in dev_lower for k in all_keywords
+    ):
+        return 1
+    return 0
+
+
+def _apkmirror_page_matches_package(
+    html_text: str,
+    package_name: str,
+    meaningful_keywords: set[str],
+    compact_pkg: set[str],
+) -> bool:
+    """Verify an APKMirror page belongs to package_name and not a different Play ID."""
+    lower = html_text.lower()
+    if package_name.lower() in lower:
+        return True
+    play_ids = {
+        pid.lower()
+        for pid in re.findall(r"play\.google\.com/store/apps/details\?id=([a-zA-Z0-9_.]+)", html_text)
+    }
+    if play_ids and package_name.lower() not in play_ids:
+        return False
+    if any(k in lower for k in meaningful_keywords):
+        return True
+    if compact_pkg:
+        compact_html = re.sub(r"[^a-z0-9]", "", lower)
+        if any(ck in compact_html for ck in compact_pkg):
+            return True
+    return False
+
+
+def _unwrap_rss_xml(raw_text: str) -> str:
+    """Unwrap RSS XML if headless browser (FlareSolverr) wrapped it in HTML viewer markup."""
+    if "<rss" not in raw_text and "&lt;rss" in raw_text:
+        import html as html_lib
+        raw_text = html_lib.unescape(raw_text)
+    if "webkit-xml-viewer-source-xml" in raw_text:
+        soup = BeautifulSoup(raw_text, "html.parser")
+        holder = soup.select_one("#webkit-xml-viewer-source-xml")
+        if holder:
+            return holder.decode_contents()
+    m_rss = re.search(r"(<rss\b.*</rss>)", raw_text, re.DOTALL | re.IGNORECASE)
+    if m_rss:
+        return m_rss.group(1)
+    return raw_text
+
+
 def query_apkmirror_app_exists(package_name: str) -> dict | None:
     """Query APKMirror's REST API for app info using Obtainium's credential."""
     try:
@@ -1707,10 +1863,19 @@ def query_apkmirror_app_exists(package_name: str) -> dict | None:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        cookies = None
+        if flaresolverr and flaresolverr.is_flaresolverr_enabled():
+            cached_cookies, cached_ua = flaresolverr.get_cached_session_data(APKMIRROR_API_URL)
+            if cached_cookies:
+                cookies = cached_cookies
+            if cached_ua:
+                headers["User-Agent"] = cached_ua
+
         res = requests.post(
             APKMIRROR_API_URL,
             json={"pnames": [package_name]},
             headers=headers,
+            cookies=cookies,
             timeout=15,
         )
         if res.ok:
@@ -1727,140 +1892,340 @@ def get_apkmirror_feed_releases(app_url: str) -> list[dict]:
     """Parse releases from an APKMirror app page's RSS feed (/feed/)."""
     feed_url = app_url.rstrip("/") + "/feed/"
     try:
-        html = fetch_html(feed_url, source="apkmirror")
+        raw_html = fetch_html(feed_url, source="apkmirror")
+        xml_text = _unwrap_rss_xml(raw_html)
         try:
-            soup = BeautifulSoup(html, "xml")
+            soup = BeautifulSoup(xml_text, "xml")
         except Exception:
-            soup = BeautifulSoup(html, "html.parser")
+            soup = BeautifulSoup(xml_text, "html.parser")
         items = []
         for item in soup.find_all("item"):
             title_el = item.find("title")
             link_el = item.find("link")
             if title_el and link_el:
                 title = title_el.get_text(strip=True)
-                link = link_el.get_text(strip=True) or (link_el.next_sibling.strip() if link_el.next_sibling else "")
+                link = link_el.get_text(strip=True) or (
+                    link_el.next_sibling.strip() if link_el.next_sibling else ""
+                )
                 if title and link:
-                    items.append({"title": title, "link": link})
+                    items.append({"title": title, "link": _normalise_apkmirror_url(link)})
         return items
     except Exception as e:
         logger.debug(f"[APKMirror] Feed fetch failed for {feed_url}: {e}")
         return []
 
 
-def _match_apkmirror_feed_item(feed_items: list[dict], target_version: str, is_latest: bool) -> str | None:
-    """Match a target version string against a list of APKMirror feed items."""
-    for item in feed_items:
-        if is_latest:
-            return item["link"]
-        match = re.search(r"(\d+(?:[.-]\d+)+(?:-[a-zA-Z0-9-]+)?)", item["title"])
-        if match and normalise_version(match.group(1)) == target_version:
-            return item["link"]
-        v_slug = target_version.replace(".", "-")
-        if f"-{v_slug}-" in item["link"]:
-            return item["link"]
+def get_apkmirror_app_releases(app_url: str, max_pages: int = 2) -> list[dict]:
+    """Parse release entries directly from an APKMirror app overview page (/apk/<dev>/<app>/)."""
+    releases: list[dict] = []
+    seen_links: set[str] = set()
+    base_app = app_url.rstrip("/")
+
+    for page in range(1, max_pages + 1):
+        page_url = f"{base_app}/" if page == 1 else f"{base_app}/page/{page}/"
+        try:
+            html = fetch_html(page_url, source="apkmirror")
+        except Exception as e:
+            logger.debug(f"[APKMirror] App page fetch failed for {page_url}: {e}")
+            break
+
+        soup = BeautifulSoup(html, "html.parser")
+        # Restrict to primary content column to ignore sidebar "Latest Uploads" of other apps
+        container = soup.select_one("#primary") or soup.select_one(".content-area") or soup
+        page_count = 0
+        for item in container.select("div.appRow"):
+            if item.find_parent(id="secondary") or item.find_parent(class_="sidebar"):
+                continue
+            link_el = (
+                item.select_one("h5.appRowTitle a")
+                or item.select_one("a.fontBlack")
+                or item.select_one("a.downloadLink")
+            )
+            if not link_el or not link_el.get("href"):
+                continue
+            full_link = _normalise_apkmirror_url(link_el["href"])
+            if not _is_apkmirror_release_url(full_link) or full_link in seen_links:
+                continue
+            title_el = item.select_one(".appRowTitle")
+            title = title_el.get_text(" ", strip=True) if title_el else link_el.get_text(" ", strip=True)
+            seen_links.add(full_link)
+            releases.append({"title": title, "link": full_link})
+            page_count += 1
+
+        if page_count == 0:
+            break
+
+    if not releases:
+        return get_apkmirror_feed_releases(app_url)
+    return releases
+
+
+def _extract_release_version(item: dict) -> str | None:
+    title = item.get("title", "")
+    match = re.search(
+        r"(\d+(?:[.-]\d+)+(?:-[a-zA-Z0-9-]+)?)(?:\s+(?:beta|alpha|rc\d*|\([^)]*\)))*$",
+        title,
+        re.IGNORECASE,
+    )
+    if not match:
+        match = re.search(r"(\d+(?:[.-]\d+)+(?:-[a-zA-Z0-9-]+)?)", title)
+    if match:
+        return match.group(1)
+    link = item.get("link", "")
+    m_slug = re.search(r"-(\d+(?:-\d+)+)-(?:release|android-apk-download)/?$", link)
+    if m_slug:
+        return m_slug.group(1).replace("-", ".")
     return None
+
+
+def _match_apkmirror_feed_item(
+    feed_items: list[dict],
+    target_version: str,
+    is_latest: bool,
+    op: str = "==",
+    target_tuple: tuple[int, ...] | None = None,
+    allow_betas: bool = False,
+) -> str | None:
+    """Match a target version string (or latest stable) against APKMirror release items."""
+    if not feed_items:
+        return None
+
+    if is_latest:
+        stable_cands: list[tuple[tuple[int, ...], int, str]] = []
+        beta_cands: list[tuple[tuple[int, ...], int, str]] = []
+        for idx, item in enumerate(feed_items):
+            link = item.get("link")
+            if not link:
+                continue
+            title = item.get("title", "")
+            ver = _extract_release_version(item)
+            ver_tup = extract_version_tuple(ver) if ver else (0,)
+            is_beta = is_beta_version(title) or is_beta_version(link)
+            entry = (ver_tup, -idx, link)
+            if is_beta:
+                beta_cands.append(entry)
+            else:
+                stable_cands.append(entry)
+        pool = stable_cands if (stable_cands or not allow_betas) else beta_cands
+        if not pool and allow_betas:
+            pool = beta_cands
+        if not pool:
+            pool = beta_cands
+        if pool:
+            return max(pool, key=lambda x: (x[0], x[1]))[2]
+        return None
+
+    norm_target = normalise_version(target_version)
+    v_slug = norm_target.replace(".", "-")
+    exact_stable: list[str] = []
+    exact_beta: list[str] = []
+    compat_cands: list[tuple[int, tuple[int, ...], str]] = []
+
+    for item in feed_items:
+        link = item.get("link", "")
+        title = item.get("title", "")
+        is_beta = is_beta_version(title) or is_beta_version(link)
+        ver = _extract_release_version(item)
+        ver_norm = normalise_version(ver) if ver else ""
+
+        if ver_norm == norm_target or (v_slug and (f"-{v_slug}-" in link or link.endswith(f"-{v_slug}-release/"))):
+            if is_beta:
+                exact_beta.append(link)
+            else:
+                exact_stable.append(link)
+        elif op in (">=", ">") and ver and is_version_compatible(ver, op, target_tuple, norm_target):
+            if allow_betas or not is_beta:
+                compat_cands.append((0 if is_beta else 1, extract_version_tuple(ver), link))
+
+    if exact_stable:
+        return exact_stable[0]
+    if exact_beta:
+        return exact_beta[0]
+    if compat_cands:
+        return max(compat_cands, key=lambda x: (x[0], x[1]))[2]
+    return None
+
+
+def _probe_apkmirror_direct_release_slug(app_url: str, target_version: str) -> str | None:
+    """Try predictable APKMirror release URLs under an app overview URL."""
+    norm_ver = normalise_version(target_version)
+    if not norm_ver:
+        return None
+    v_slug = norm_ver.replace(".", "-")
+    parts = [p for p in urlparse(app_url).path.strip("/").split("/") if p]
+    if len(parts) < 3:
+        return None
+    app_slug = parts[2]
+    base_app = app_url.rstrip("/")
+    candidates = [f"{base_app}/{app_slug}-{v_slug}-release/"]
+    if "-" in app_slug:
+        first_seg, rest = app_slug.split("-", 1)
+        candidates.append(f"{base_app}/{first_seg}-{rest}-{v_slug}-release/")
+    for cand in dict.fromkeys(candidates):
+        try:
+            html = fetch_html(cand, source="apkmirror")
+            if html and ("variants-table" in html or "downloadButton" in html or ".appspec-value" in html or "appspec-value" in html):
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def _discover_apkmirror_via_duckduckgo(
+    package_name: str,
+    clean_title: str | None,
+    clean_version: str,
+    is_latest: bool,
+) -> list[str]:
+    """Fallback search via DuckDuckGo HTML when APKMirror search/API yields no matches."""
+    ddg_queries = [f'site:apkmirror.com/apk "{package_name}"']
+    if clean_title and not is_latest and clean_version:
+        ddg_queries.insert(0, f'site:apkmirror.com/apk "{clean_title}" "{clean_version}"')
+    elif clean_title:
+        ddg_queries.append(f'site:apkmirror.com/apk "{clean_title}"')
+
+    discovered: list[str] = []
+    for q in ddg_queries:
+        try:
+            resp = requests.get(
+                f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(q)}",
+                headers=HEADERS_BROWSER,
+                timeout=10,
+            )
+            if not resp.ok:
+                continue
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for a in soup.select("a.result__url, a.result__a"):
+                href = a.get("href", "")
+                actual = href
+                if "uddg=" in href:
+                    parsed = parse_qs(urlparse(href).query)
+                    if "uddg" in parsed:
+                        actual = parsed["uddg"][0]
+                if "apkmirror.com/apk/" in actual and actual not in discovered:
+                    discovered.append(actual)
+            if discovered:
+                break
+        except Exception:
+            continue
+    return discovered
 
 
 def get_apkmirror_version_url(
     package_name: str,
     version: str,
     custom_url: str | None = None,
+    allow_betas: bool = False,
 ) -> str | None:
     """Find the APKMirror release page matching the requested version name."""
-    clean_version = re.sub(r"^[vV]+", "", version.strip())
-    is_latest = clean_version.lower() in ("latest", "any", "any / latest", "")
-    target_version = "" if is_latest else normalise_version(clean_version)
+    op, clean_ver, target_tuple = parse_version_constraint(version)
+    is_latest = op in ("latest", "any") or not clean_ver
+    target_version = "" if is_latest else (normalise_version(clean_ver) or clean_ver)
+
+    def _match_app_page(app_url: str) -> str | None:
+        releases = get_apkmirror_app_releases(app_url, max_pages=2)
+        matched = _match_apkmirror_feed_item(
+            releases,
+            target_version,
+            is_latest,
+            op=op,
+            target_tuple=target_tuple,
+            allow_betas=allow_betas,
+        )
+        if matched:
+            return matched
+        if not is_latest:
+            return _probe_apkmirror_direct_release_slug(app_url, target_version)
+        return None
 
     # 1. Custom URL directly provided (e.g. from app_sources.yaml)
     if custom_url:
-        c_url = custom_url.strip()
-        if not c_url.startswith("http"):
-            c_url = f"https://www.apkmirror.com/{c_url.lstrip('/')}"
-        # Direct release or variant link
-        if "-release/" in c_url or "-android-apk-download/" in c_url:
+        c_url = _normalise_apkmirror_url(custom_url)
+        if _is_apkmirror_release_url(c_url):
             return c_url
-        # If it's an app overview URL, inspect its RSS feed
-        matched = _match_apkmirror_feed_item(get_apkmirror_feed_releases(c_url), target_version, is_latest)
+        matched = _match_app_page(c_url)
         if matched:
             return matched
 
     # 2. Check APKMirror REST API (Obtainium/APKUpdater endpoint)
     api_info = query_apkmirror_app_exists(package_name)
+    known_app_url: str | None = None
     if api_info:
         rel = api_info.get("release", {})
         rel_ver = rel.get("version", "")
         rel_link = rel.get("link", "")
-        if rel_link and (is_latest or normalise_version(rel_ver) == target_version):
-            return f"https://www.apkmirror.com{rel_link}" if rel_link.startswith("/") else rel_link
+        if rel_link:
+            rel_full = _normalise_apkmirror_url(rel_link)
+            if is_latest and (allow_betas or not is_beta_version(rel_ver)):
+                return rel_full
+            if not is_latest and is_version_compatible(rel_ver, op, target_tuple, target_version):
+                return rel_full
 
-        # Check the primary app's RSS feed
         app_link = api_info.get("app", {}).get("link", "")
         if app_link:
-            app_full = f"https://www.apkmirror.com{app_link}" if app_link.startswith("/") else app_link
-            matched = _match_apkmirror_feed_item(get_apkmirror_feed_releases(app_full), target_version, is_latest)
+            known_app_url = _normalise_apkmirror_url(app_link)
+            matched = _match_app_page(known_app_url)
             if matched:
                 return matched
 
     # Meaningful keywords to verify that candidate releases actually belong to the package
-    generic_stop = {"android", "app", "apps", "com", "net", "org", "google", "mobile", "client", "free", "inc", "ltd"}
-    raw_keywords = re.findall(r"[a-zA-Z]{3,}", package_name)
-    meaningful_keywords = {k.lower() for k in raw_keywords if k.lower() not in generic_stop}
-
-    # Also resolve app title from Morphe catalog or Google Play if available
     app_title = resolve_app_title(package_name)
     clean_title = re.split(r"[-:|–—(]", app_title)[0].strip() if app_title else None
+    all_keywords, title_keywords, compact_pkg = _extract_apkmirror_keywords(package_name, clean_title)
+
+    # 3. Search APKMirror (first app-level search by package name, then release searches)
+    search_requests: list[tuple[str, str]] = [("app", package_name)]
+
+    apk_queries: list[str] = []
     if clean_title:
-        title_keywords = {w.lower() for w in re.findall(r"[a-zA-Z]{3,}", clean_title) if w.lower() not in generic_stop}
-        meaningful_keywords.update(title_keywords)
+        if not is_latest:
+            apk_queries.append(f"{clean_title} {target_version}")
+        apk_queries.append(clean_title)
+        title_words = clean_title.split()
+        if len(title_words) >= 2 and not is_latest:
+            apk_queries.append(f"{' '.join(reversed(title_words))} {target_version}")
 
-    if is_latest:
-        queries = [f"{package_name}"]
-        if clean_title:
-            queries.append(clean_title)
-    else:
-        queries = [f"{package_name} {clean_version}"]
-        parts = clean_version.split(".")
+    if not is_latest:
+        apk_queries.append(f"{package_name} {target_version}")
+        parts = target_version.split(".")
         if len(parts) > 3:
-            queries.append(f"{package_name} {'.'.join(parts[:-1])}")
-        queries.append(f"{package_name}")
+            apk_queries.append(f"{package_name} {'.'.join(parts[:-1])}")
+    apk_queries.append(package_name)
 
-        if clean_title:
-            queries.append(f"{clean_title} {clean_version}")
-            queries.append(clean_title)
-            # Try reversed title words (e.g. 'Proton VPN' -> 'VPN Proton')
-            title_words = clean_title.split()
-            if len(title_words) >= 2:
-                rev_title = " ".join(reversed(title_words))
-                queries.append(f"{rev_title} {clean_version}")
-                queries.append(rev_title)
-
-    # Fallback to app name/slug if reverse domain, avoiding generic words like 'android' or 'app'
     pkg_parts = package_name.split(".")
-    candidates_parts = [p for p in pkg_parts if p.lower() not in generic_stop and len(p) >= 3]
+    candidates_parts = [p for p in pkg_parts if p.lower() not in _GENERIC_PKG_STOP and len(p) >= 3]
     if candidates_parts:
-        if is_latest:
-            queries.append(f"{candidates_parts[-1]}")
-        else:
-            queries.append(f"{candidates_parts[-1]} {clean_version}")
-            queries.append(f"{candidates_parts[-1]}")
+        if not is_latest:
+            apk_queries.append(f"{candidates_parts[-1]} {target_version}")
+        apk_queries.append(candidates_parts[-1])
 
-    # Deduplicate queries while preserving order
-    queries = list(dict.fromkeys(queries))
-    candidate_app_urls = []
+    for q in dict.fromkeys(apk_queries):
+        search_requests.append(("apk", q))
 
-    for i, query in enumerate(queries):
+    candidate_app_urls: list[str] = []
+    if known_app_url:
+        candidate_app_urls.append(known_app_url)
+    probed_apps: set[str] = set()
+    blocked_no_flaresolverr = False
+    flaresolverr_active = bool(flaresolverr and flaresolverr.is_flaresolverr_enabled())
+
+    for i, (search_type, query) in enumerate(search_requests):
         if i > 0:
-            time.sleep(1.0)  # Rate limiting between search requests
+            time.sleep(0.8)
         encoded_query = urllib.parse.quote(query)
         url = (
-            "https://www.apkmirror.com/"
-            f"?post_type=app_release&searchtype=apk&s={encoded_query}"
+            f"{_APKMIRROR_BASE}/"
+            f"?post_type=app_release&searchtype={search_type}&s={encoded_query}"
         )
 
         try:
             html = fetch_html(url, source="apkmirror")
         except Exception as e:
             log("APKMirror", f"Search failed for '{query}': {e}")
+            err_lower = str(e).lower()
+            if not flaresolverr_active and ("403" in err_lower or "cloudflare" in err_lower):
+                blocked_no_flaresolverr = True
+                break
             continue
 
         soup = BeautifulSoup(html, "html.parser")
@@ -1870,8 +2235,18 @@ def get_apkmirror_version_url(
             or soup.select_one("#primary")
             or soup
         )
+
+        release_hits: list[dict] = []
+        scored_apps: list[tuple[int, str]] = []
+
         for item in container.select("div.appRow"):
-            link = item.select_one("a.fontBlack")
+            if item.find_parent(id="secondary") or item.find_parent(class_="sidebar"):
+                continue
+            link = (
+                item.select_one("h5.appRowTitle a")
+                or item.select_one("a.fontBlack")
+                or item.select_one("a.downloadLink")
+            )
             if not link:
                 continue
 
@@ -1883,80 +2258,367 @@ def get_apkmirror_version_url(
             result_title = (
                 version_element.get_text(" ", strip=True)
                 if version_element
-                else link.get_text(strip=True)
+                else link.get_text(" ", strip=True)
             )
-
-            title_lower = result_title.lower()
-            href_lower = href.lower()
-
             img_el = item.select_one("img")
             img_src = img_el.get("src", "").lower() if img_el else ""
-
             dev_el = item.select_one(".byDeveloper")
-            dev_lower = dev_el.get_text(strip=True).lower() if dev_el else ""
+            dev_lower = dev_el.get_text(" ", strip=True).lower() if dev_el else ""
 
-            # Relevance sanity check
-            is_relevant = False
-            pkg_lower = package_name.lower()
-            if pkg_lower in img_src or pkg_lower in href_lower or pkg_lower in title_lower:
-                is_relevant = True
-            elif meaningful_keywords and any(
-                k in title_lower or k in href_lower or k in dev_lower
-                for k in meaningful_keywords
-            ):
-                is_relevant = True
-
-            if not is_relevant:
+            score = _is_apkmirror_row_relevant(
+                package_name, result_title, href, img_src, dev_lower,
+                all_keywords, title_keywords, compact_pkg,
+            )
+            if score == 0:
                 continue
 
-            # Record candidate app parent URLs for feed checking (e.g. /apk/developer/app-name/)
-            parts_href = [p for p in href.strip("/").split("/") if p]
+            full_href = _normalise_apkmirror_url(href)
+            parts_href = [p for p in urlparse(full_href).path.strip("/").split("/") if p]
             if len(parts_href) >= 3 and parts_href[0] == "apk":
-                app_parent = f"https://www.apkmirror.com/apk/{parts_href[1]}/{parts_href[2]}/"
+                app_parent = f"{_APKMIRROR_BASE}/apk/{parts_href[1]}/{parts_href[2]}/"
                 if app_parent not in candidate_app_urls:
                     candidate_app_urls.append(app_parent)
+                    scored_apps.append((score, app_parent))
 
-            if is_latest:
-                if href.startswith("/"):
-                    return f"https://www.apkmirror.com{href}"
-                return href
+            if _is_apkmirror_release_url(full_href):
+                release_hits.append({"title": result_title, "link": full_href, "score": score})
 
-            match = re.search(
-                r"(\d+(?:[.-]\d+)+(?:-[a-zA-Z0-9-]+)?)(?:\s+(?:beta|alpha|rc\d*|\([^)]*\)))*$",
-                result_title,
-                re.IGNORECASE,
+        # Check matching release rows directly (highest relevance score first)
+        if release_hits:
+            release_hits.sort(key=lambda r: r["score"], reverse=True)
+            top_score = release_hits[0]["score"]
+            top_hits = [r for r in release_hits if r["score"] == top_score]
+            matched = _match_apkmirror_feed_item(
+                top_hits,
+                target_version,
+                is_latest,
+                op=op,
+                target_tuple=target_tuple,
+                allow_betas=allow_betas,
             )
-            if not match:
-                match = re.search(
-                    r"(\d+(?:[.-]\d+)+(?:-[a-zA-Z0-9-]+)?)",
-                    result_title,
-                )
+            if matched:
+                return matched
 
-            if match:
-                result_version = match.group(1)
-                if normalise_version(result_version) == target_version:
-                    if href.startswith("/"):
-                        return f"https://www.apkmirror.com{href}"
-                    return href
+        # Probe any newly discovered app overview pages right away (sorted by relevance score)
+        for _, app_parent in sorted(scored_apps, key=lambda x: x[0], reverse=True):
+            if app_parent in probed_apps:
+                continue
+            probed_apps.add(app_parent)
+            try:
+                app_html = fetch_html(app_parent, source="apkmirror")
+                if not _apkmirror_page_matches_package(app_html, package_name, all_keywords, compact_pkg):
+                    continue
+            except Exception:
+                continue
+            matched = _match_app_page(app_parent)
+            if matched:
+                return matched
 
-            # Fallback: check against release slug in href
-            v_slug = target_version.replace(".", "-")
-            if f"-{v_slug}-" in href or href.endswith(f"-{v_slug}-release/"):
-                if href.startswith("/"):
-                    return f"https://www.apkmirror.com{href}"
-                return href
-
-    # 4. Probe feeds of candidate apps discovered in search results
-    for app_url in candidate_app_urls[:3]:
-        matched = _match_apkmirror_feed_item(get_apkmirror_feed_releases(app_url), target_version, is_latest)
+    # 4. Probe remaining candidate app pages discovered earlier
+    for app_url in candidate_app_urls[:4]:
+        if app_url in probed_apps:
+            continue
+        probed_apps.add(app_url)
+        matched = _match_app_page(app_url)
         if matched:
             return matched
+
+    # 5. DuckDuckGo discovery fallback (only if APKMirror pages can actually be fetched)
+    if not blocked_no_flaresolverr:
+        ddg_urls = _discover_apkmirror_via_duckduckgo(package_name, clean_title, target_version, is_latest)
+        for d_url in ddg_urls[:4]:
+            if _is_apkmirror_release_url(d_url):
+                if is_latest or _match_apkmirror_feed_item(
+                    [{"title": d_url, "link": d_url}], target_version, False,
+                    op=op, target_tuple=target_tuple, allow_betas=allow_betas,
+                ):
+                    return d_url
+            elif _is_apkmirror_app_url(d_url) and d_url not in probed_apps:
+                probed_apps.add(d_url)
+                matched = _match_app_page(d_url)
+                if matched:
+                    return matched
 
     log(
         "APKMirror",
         f"Could not find version {version} for {package_name}",
     )
     return None
+
+
+def _extract_apkmirror_row_arch(row) -> list[str]:
+    """Extract candidate architectures from an APKMirror variants-table row."""
+    cells = row.select(".table-cell")
+    if not cells:
+        return []
+    ordered_cells = ([cells[1]] + [c for i, c in enumerate(cells) if i != 1]) if len(cells) > 1 else cells
+    for cell in ordered_cells:
+        txt = cell.get_text(" ", strip=True)
+        tokens = parse_architecture(txt)
+        norm_tokens = [normalise_arch(t) for t in tokens]
+        if any(nt in _KNOWN_ARCH_TOKENS for nt in norm_tokens):
+            return [nt for nt in norm_tokens if nt in _KNOWN_ARCH_TOKENS]
+    fallback_txt = cells[1].get_text(" ", strip=True) if len(cells) > 1 else ""
+    return [normalise_arch(a) for a in parse_architecture(fallback_txt)]
+
+
+def _extract_apkmirror_row_vc(row, link, v_link: str) -> str | None:
+    """Safely extract numeric versionCode from an APKMirror variant row."""
+    link_txt = link.get_text(" ", strip=True)
+    if re.fullmatch(r"\d{2,11}", link_txt):
+        return link_txt
+
+    for selector in ("a.accent_color", "span.colorLightBlack"):
+        el = row.select_one(selector)
+        if el:
+            el_txt = el.get_text(" ", strip=True)
+            if re.fullmatch(r"\d{2,11}", el_txt):
+                return el_txt
+            m_paren = re.search(r"\((\d{2,11})\)", el_txt)
+            if m_paren:
+                return m_paren.group(1)
+
+    row_txt = row.get_text(" ", strip=True)
+    m_paren = re.search(r"\((\d{2,11})\)", row_txt)
+    if m_paren:
+        return m_paren.group(1)
+
+    m_slug = re.search(r"-(\d{4,11})-android-apk-download/?$", v_link)
+    if m_slug:
+        return m_slug.group(1)
+
+    cells = row.select(".table-cell")
+    if cells:
+        c0 = re.sub(r"\b\d+(?:\.\d+)+\b", " ", cells[0].get_text(" ", strip=True))
+        m_num = re.search(r"(?<![.\d])\b(\d{3,11})\b(?!\s*(?:MB|KB|GB|dpi|px))", c0, re.IGNORECASE)
+        if m_num:
+            return m_num.group(1)
+    return None
+
+
+def _parse_apkmirror_variant_page(var_html: str, target_arch: str) -> tuple[str | None, int | None]:
+    """Extract (version_code, arch_tier) from a variant download page HTML."""
+    soup = BeautifulSoup(var_html, "html.parser")
+    appspec_values = [v.get_text(" ", strip=True) for v in soup.select(".appspec-value")]
+    appspec_text = " ".join(appspec_values)
+
+    vc_match = (
+        re.search(r"Version:\s*[\d.]+\s*\((\d+)\)", appspec_text, re.IGNORECASE)
+        or re.search(r"\((\d{3,11})\)", appspec_text)
+        or re.search(r"Version:.*?\((\d{3,11})\)", var_html)
+        or re.search(r"-(\d{4,11})_minAPI", var_html)
+    )
+    vc = vc_match.group(1) if vc_match else None
+
+    cand_archs: list[str] = []
+    for val in appspec_values:
+        parsed = parse_architecture(val)
+        if parsed and any(normalise_arch(p) in _KNOWN_ARCH_TOKENS for p in parsed):
+            cand_archs.extend(p for p in parsed if normalise_arch(p) in _KNOWN_ARCH_TOKENS)
+    if not cand_archs:
+        norm_target_arch = normalise_arch(target_arch)
+        lower = var_html.lower()
+        if "universal" in lower or "noarch" in lower:
+            cand_archs.append("universal")
+        if norm_target_arch in lower:
+            cand_archs.append(norm_target_arch)
+
+    tier = match_architecture_tier(cand_archs, target_arch) if cand_archs else None
+    return vc, tier
+
+
+def get_apkmirror_release_info(
+    package_name: str,
+    target_version: str,
+    target_arch: str,
+    custom_url: str | None = None,
+    allow_betas: bool = False,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Lookup release page URL, versionCode, and matching variant page URL from APKMirror.
+    Returns: (apkmirror_url, version_code, variant_url, error_message)
+    """
+    clean_target = re.sub(r"^[vV]+", "", target_version.strip())
+    log(
+        "APKMirror",
+        f"Looking up {package_name} v{clean_target}...",
+    )
+
+    try:
+        url = get_apkmirror_version_url(
+            package_name, target_version, custom_url=custom_url, allow_betas=allow_betas
+        )
+    except Exception as e:
+        err = f"APKMirror: Search failed: {e}"
+        log("APKMirror", err)
+        return None, None, None, err
+
+    if not url:
+        err = f"APKMirror: Could not find release page for {package_name} v{clean_target}"
+        log("APKMirror", err)
+        return None, None, None, err
+
+    try:
+        rel_html = fetch_html(url, source="apkmirror")
+    except Exception as e:
+        err = f"APKMirror: Failed fetching release page ({url}): {e}"
+        log("APKMirror", err)
+        return url, None, None, err
+
+    soup = BeautifulSoup(rel_html, "html.parser")
+    canon_link = soup.find("link", rel="canonical")
+    final_url = canon_link.get("href") if canon_link and canon_link.get("href") else url
+
+    # Sanity check: verify release page belongs to the requested package
+    all_keywords, _, compact_pkg = _extract_apkmirror_keywords(package_name)
+    if not _apkmirror_page_matches_package(rel_html, package_name, all_keywords, compact_pkg):
+        err = f"APKMirror: Release page ({final_url}) did not match package '{package_name}'"
+        log("APKMirror", err)
+        return None, None, None, err
+
+    # 1. Parse variant table directly on the release page first
+    candidates: list[tuple[int, int, str | None, str]] = []  # (tier, bundle_rank, vc, full_v_link)
+    for row in soup.select("div.table-row"):
+        link = row.select_one('a[href*="-android-apk-download/"]')
+        if not link or not link.get("href"):
+            continue
+        v_link = _normalise_apkmirror_url(link["href"])
+        cand_archs = _extract_apkmirror_row_arch(row)
+        tier = match_architecture_tier(cand_archs, target_arch)
+        if tier is None:
+            continue
+
+        row_txt_lower = row.get_text(" ", strip=True).lower()
+        is_bundle = ("bundle" in row_txt_lower) or bool(
+            row.select_one(".apkm-badge") and "bundle" in row.select_one(".apkm-badge").get_text(strip=True).lower()
+        )
+        vc = _extract_apkmirror_row_vc(row, link, v_link)
+        candidates.append((tier, 1 if is_bundle else 0, vc, v_link))
+
+    if candidates:
+        candidates.sort(key=lambda x: (x[0], x[1]))  # exact arch first, standalone APK before bundle
+        best_tier, _, best_vc, best_v_link = candidates[0]
+        if not best_vc:
+            try:
+                var_html = fetch_html(best_v_link, source="apkmirror")
+                parsed_vc, _ = _parse_apkmirror_variant_page(var_html, target_arch)
+                best_vc = parsed_vc
+            except Exception:
+                pass
+        if best_vc:
+            return final_url, best_vc, best_v_link, None
+
+    # 2. Single-variant release page or direct variant download page (.appspec-value)
+    vc, page_tier = _parse_apkmirror_variant_page(rel_html, target_arch)
+    variant_links = [
+        _normalise_apkmirror_url(m)
+        for m in dict.fromkeys(
+            re.findall(r'href="(?:https://www\.apkmirror\.com)?(/apk/[^"]+-android-apk-download/)"', rel_html)
+        )
+    ]
+
+    if vc and page_tier is not None:
+        direct_variant = final_url if (
+            "-android-apk-download/" in final_url
+            or soup.select_one('a.downloadButton[href], a[href*="download.php"]')
+        ) else (variant_links[0] if variant_links else final_url)
+        return final_url, vc, direct_variant, None
+
+    if not variant_links:
+        direct_match = re.search(r'class="colorDark[^"]*">(\d+)<', rel_html)
+        if direct_match:
+            return final_url, direct_match.group(1), final_url, None
+
+    # 3. Fallback: inspect inner variant pages
+    for v_link in variant_links:
+        try:
+            var_html = fetch_html(v_link, source="apkmirror")
+            var_vc, var_tier = _parse_apkmirror_variant_page(var_html, target_arch)
+            if var_tier is not None and var_vc:
+                return final_url, var_vc, v_link, None
+        except Exception:
+            continue
+
+    err = f"APKMirror: Found release page ({final_url}) but no variant matching arch '{target_arch}' or universal"
+    return final_url, None, None, err
+
+
+def resolve_apkmirror_download_url(variant_url: str) -> tuple[str | None, str | None]:
+    """Resolve the direct binary download.php URL from an APKMirror variant page.
+    Returns: (direct_download_url, referer_url)
+    """
+    if not variant_url:
+        return None, None
+    try:
+        var_html = fetch_html(variant_url, source="apkmirror")
+    except Exception as e:
+        log("APKMirror", f"Failed fetching variant page ({variant_url}): {e}")
+        return None, variant_url
+
+    soup = BeautifulSoup(var_html, "html.parser")
+    btn = (
+        soup.select_one('a.downloadButton[href*="download.php"]')
+        or soup.select_one('a.downloadButton[href*="/download/"]')
+        or soup.select_one('a.downloadButton[href]')
+        or soup.select_one('a[href*="/download/?key="]')
+        or soup.select_one('a[href*="download.php?"]')
+    )
+    if not btn or not btn.get("href"):
+        form = soup.select_one('form#fileDownloadForm, form[action*="download.php"]')
+        if form and form.get("action"):
+            params = {
+                inp["name"]: inp.get("value", "")
+                for inp in form.select("input[name]")
+                if inp.get("name")
+            }
+            step2_url = _normalise_apkmirror_url(form["action"])
+            if params:
+                sep = "&" if "?" in step2_url else "?"
+                step2_url = f"{step2_url}{sep}{urllib.parse.urlencode(params)}"
+        else:
+            log("APKMirror", f"Could not find download button on variant page: {variant_url}")
+            return None, variant_url
+    else:
+        step2_url = _normalise_apkmirror_url(btn["href"])
+
+    # If button already points to direct download.php with a key, return directly
+    if "download.php" in step2_url and "key=" in step2_url:
+        return step2_url, variant_url
+
+    # Otherwise visit intermediate download/?key=... page to get the direct download.php link
+    try:
+        step2_html = fetch_html(step2_url, source="apkmirror")
+    except Exception as e:
+        log("APKMirror", f"Failed fetching intermediate download page ({step2_url}): {e}")
+        return None, variant_url
+
+    s2_soup = BeautifulSoup(step2_html, "html.parser")
+    final_el = (
+        s2_soup.select_one('a[href*="download.php"][href*="forcebaseapk"]')
+        or s2_soup.select_one('a[href*="download.php"][href*="key="]')
+        or s2_soup.select_one('a[href*="download.php"]')
+    )
+    if not final_el:
+        for a in s2_soup.find_all("a", href=True):
+            txt = a.get_text(" ", strip=True).lower()
+            if ("here" in txt or "download" in txt) and ("key=" in a["href"] or "download.php" in a["href"]):
+                final_el = a
+                break
+
+    if final_el and final_el.get("href"):
+        return _normalise_apkmirror_url(final_el["href"]), step2_url
+
+    meta_refresh = s2_soup.find("meta", attrs={"http-equiv": re.compile(r"refresh", re.I)})
+    if meta_refresh and meta_refresh.get("content"):
+        m_url = re.search(r"url\s*=\s*['\"]?([^'\";\s]+)", meta_refresh["content"], re.I)
+        if m_url:
+            return _normalise_apkmirror_url(m_url.group(1)), step2_url
+
+    m_raw = re.search(r"""['"]([^'"]*download\.php\?[^'"]*key=[^'"]+)['"]""", step2_html)
+    if m_raw:
+        return _normalise_apkmirror_url(m_raw.group(1)), step2_url
+
+    log("APKMirror", f"Could not extract final download link from {step2_url}")
+    return None, step2_url
 
 
 def get_apkmirror_details(
@@ -1968,132 +2630,10 @@ def get_apkmirror_details(
     """Lookup release page URL and versionCode from APKMirror.
     Returns: (apkmirror_url, version_code, error_message)
     """
-    clean_target = re.sub(r"^[vV]+", "", target_version.strip())
-    log(
-        "APKMirror",
-        f"Looking up version code for {package_name} v{clean_target}...",
+    apkm_url, vc, _, err = get_apkmirror_release_info(
+        package_name, target_version, target_arch, custom_url=custom_url
     )
-
-    try:
-        url = get_apkmirror_version_url(package_name, target_version, custom_url=custom_url)
-    except Exception as e:
-        err = f"APKMirror: Search failed: {e}"
-        log("APKMirror", err)
-        return None, None, err
-
-    if not url:
-        err = f"APKMirror: Could not find release page for {package_name} v{clean_target}"
-        log("APKMirror", err)
-        return None, None, err
-
-    try:
-        rel_html = fetch_html(url, source="apkmirror")
-    except Exception as e:
-        err = f"APKMirror: Failed fetching release page ({url}): {e}"
-        log("APKMirror", err)
-        return url, None, err
-
-    soup = BeautifulSoup(rel_html, "html.parser")
-    canon_link = soup.find("link", rel="canonical")
-    final_url = canon_link.get("href") if canon_link and canon_link.get("href") else url
-
-    # Sanity check: verify release page belongs to the requested package
-    raw_keywords = re.findall(r"[a-zA-Z]{3,}", package_name)
-    generic_stop = {"android", "app", "apps", "com", "net", "org", "google", "mobile", "client", "free", "inc", "ltd"}
-    meaningful_keywords = {k.lower() for k in raw_keywords if k.lower() not in generic_stop}
-    rel_html_lower = rel_html.lower()
-    if package_name.lower() not in rel_html_lower and not any(k in rel_html_lower for k in meaningful_keywords):
-        err = f"APKMirror: Release page ({final_url}) did not match package '{package_name}'"
-        log("APKMirror", err)
-        return None, None, err
-
-    norm_target_arch = normalise_arch(target_arch)
-
-    # 0. Check direct variant download page or single-variant release (e.g. .appspec-value)
-    appspec_values = [v.get_text(" ", strip=True) for v in soup.select(".appspec-value")]
-    appspec_text = " ".join(appspec_values)
-
-    direct_vc_match = (
-        re.search(r"Version:\s*[\d.]+\s*\((\d+)\)", appspec_text, re.IGNORECASE)
-        or re.search(r"\(([0-9]{5,10})\)", appspec_text)
-        or re.search(r"Version:.*?\(([0-9]+)\)", rel_html)
-        or re.search(r"-(\d{5,10})_minAPI", rel_html)
-    )
-
-    if direct_vc_match:
-        cand_archs = []
-        for val in appspec_values:
-            parsed = parse_architecture(val)
-            if parsed and any(normalise_arch(p) in ("arm64-v8a", "armeabi-v7a", "universal", "noarch", "all", "x86", "x86_64") for p in parsed):
-                cand_archs.extend(parsed)
-        if not cand_archs:
-            cand_archs = parse_architecture(appspec_text) or ([norm_target_arch] if norm_target_arch in rel_html else ["universal"])
-
-        page_tier = match_architecture_tier(cand_archs, target_arch)
-        if page_tier is not None:
-            return final_url, direct_vc_match.group(1), None
-
-    # 1. Parse variant table directly on the release page
-    candidates = []  # list of (tier, vc, v_link)
-    for row in soup.select("div.table-row"):
-        link = row.select_one('a[href*="-android-apk-download/"]')
-        if not link:
-            continue
-        v_link = link.get("href")
-        vc_el = row.select_one("span.colorLightBlack")
-        vc = vc_el.get_text(strip=True) if vc_el else None
-
-        cells = row.select(".table-cell")
-        arch_text = cells[1].get_text(strip=True) if len(cells) > 1 else ""
-        cand_archs = [normalise_arch(a) for a in parse_architecture(arch_text)]
-        tier = match_architecture_tier(cand_archs, target_arch)
-
-        if not vc:
-            m = re.search(r"\((\d+)\)", row.get_text(" ", strip=True))
-            if m:
-                vc = m.group(1)
-
-        if vc and vc.isdigit() and tier is not None:
-            candidates.append((tier, vc, v_link))
-
-    if candidates:
-        candidates.sort(key=lambda x: x[0])  # Sort by tier (exact first, then universal)
-        return final_url, candidates[0][1], None
-
-    # 2. Check for direct versionCode in the release page (if no variant table)
-    variant_links = re.findall(
-        r'href="(/apk/[^"]+-android-apk-download/)"',
-        rel_html,
-    )
-
-    if not variant_links:
-        direct_match = re.search(
-            r'class="colorDark.*?">(\d+)<',
-            rel_html,
-        )
-        if direct_match:
-            return final_url, direct_match.group(1), None
-
-    # 3. Fallback: inspect inner variant pages
-    variant_links = list(dict.fromkeys(variant_links))
-    for v_link in variant_links:
-        try:
-            var_html = fetch_html(
-                f"https://www.apkmirror.com{v_link}",
-                source="apkmirror",
-            )
-            var_archs = ["universal"] if "universal" in var_html.lower() or "noarch" in var_html.lower() else []
-            if norm_target_arch in var_html:
-                var_archs.append(norm_target_arch)
-            if match_architecture_tier(var_archs, target_arch) is not None:
-                code_match = re.search(r"\((\d+)\)", var_html)
-                if code_match:
-                    return final_url, code_match.group(1), None
-        except Exception:
-            continue
-
-    err = f"APKMirror: Found release page ({final_url}) but no variant matching arch '{target_arch}' or universal"
-    return final_url, None, err
+    return apkm_url, vc, err
 
 
 def get_apkmirror_version_code(
@@ -2387,6 +2927,65 @@ def _probe_google_play_latest(package_name: str, arch: str, allow_betas: bool, t
         return {"error": str(e)}
 
 
+def _probe_apkmirror_latest(package_name: str, arch: str, allow_betas: bool, timeout: int) -> dict | None:
+    try:
+        api_info = query_apkmirror_app_exists(package_name)
+        if api_info:
+            rel = api_info.get("release", {})
+            rel_ver = rel.get("version", "")
+            rel_link = rel.get("link", "")
+            if rel_ver and rel_link and (allow_betas or not is_beta_version(rel_ver)):
+                clean_ver = normalise_version(rel_ver)
+                if clean_ver:
+                    _, vc, _, _ = get_apkmirror_release_info(
+                        package_name, clean_ver, arch, custom_url=rel_link, allow_betas=allow_betas
+                    )
+                    if vc:
+                        return {
+                            "source": "apkmirror",
+                            "version": clean_ver,
+                            "version_code": vc,
+                            "raw_version": rel_ver,
+                        }
+            app_link = api_info.get("app", {}).get("link", "")
+            if app_link:
+                releases = get_apkmirror_app_releases(_normalise_apkmirror_url(app_link), max_pages=1)
+                matched_url = _match_apkmirror_feed_item(releases, "latest", True, allow_betas=allow_betas)
+                if matched_url:
+                    apkm_url, vc, _, _ = get_apkmirror_release_info(
+                        package_name, "latest", arch, custom_url=matched_url, allow_betas=allow_betas
+                    )
+                    ver = _extract_release_version({"title": "", "link": apkm_url or matched_url})
+                    clean_ver = normalise_version(ver or "")
+                    if clean_ver and vc:
+                        return {
+                            "source": "apkmirror",
+                            "version": clean_ver,
+                            "version_code": vc,
+                            "raw_version": ver or clean_ver,
+                        }
+
+        if flaresolverr and flaresolverr.is_flaresolverr_enabled():
+            matched_url = get_apkmirror_version_url(package_name, "latest", allow_betas=allow_betas)
+            if matched_url:
+                apkm_url, vc, _, _ = get_apkmirror_release_info(
+                    package_name, "latest", arch, custom_url=matched_url, allow_betas=allow_betas
+                )
+                ver = _extract_release_version({"title": "", "link": apkm_url or matched_url})
+                clean_ver = normalise_version(ver or "")
+                if clean_ver and vc:
+                    return {
+                        "source": "apkmirror",
+                        "version": clean_ver,
+                        "version_code": vc,
+                        "raw_version": ver or clean_ver,
+                    }
+        return None
+    except Exception as e:
+        log("APKMirror", f"Latest version probe failed for {package_name}: {e}")
+        return None
+
+
 def get_latest_version(
     package_name: str,
     arch: str = "arm64-v8a",
@@ -2413,6 +3012,7 @@ def get_latest_version(
     """
     source_labels = {
         "google_play": "Google Play",
+        "apkmirror": "APKMirror",
         "uptodown": "Uptodown",
         "aptoide": "Aptoide",
         "apkcombo": "APKCombo",
@@ -2467,12 +3067,13 @@ def get_latest_version(
     candidates: list[dict] = []
     sources_checked: dict[str, str] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
         future_to_source = {
             executor.submit(_probe_uptodown_latest, package_name, arch, allow_betas, timeout): "uptodown",
             executor.submit(_probe_apkcombo_latest, package_name, arch, allow_betas, timeout): "apkcombo",
             executor.submit(_probe_apkpure_latest, package_name, arch, allow_betas, timeout): "apkpure",
             executor.submit(_probe_aptoide_latest, package_name, arch, allow_betas, timeout): "aptoide",
+            executor.submit(_probe_apkmirror_latest, package_name, arch, allow_betas, max(timeout, 25)): "apkmirror",
             executor.submit(_probe_google_play_latest, package_name, arch, allow_betas, max(timeout, 25)): "google_play",
         }
         for future in concurrent.futures.as_completed(future_to_source):
@@ -2512,8 +3113,15 @@ def get_latest_version(
         c["padded_tuple"] = pad_version_tuple(c["tuple"], max_len)
 
     # Source tie-breaking priority when version is identical:
-    # Google Play > Uptodown > Aptoide > APKCombo > APKPure
-    source_priority = {"google_play": 5, "uptodown": 4, "aptoide": 3, "apkcombo": 2, "apkpure": 1}
+    # Google Play > APKMirror > Uptodown > Aptoide > APKCombo > APKPure
+    source_priority = {
+        "google_play": 6,
+        "apkmirror": 5,
+        "uptodown": 4,
+        "aptoide": 3,
+        "apkcombo": 2,
+        "apkpure": 1,
+    }
 
     def sort_key(cand: dict) -> tuple[tuple[int, ...], int]:
         src_rank = source_priority.get(cand["source"], 0)
@@ -2578,6 +3186,9 @@ def process_package(
     aptoide_version_code = None
     apkmirror_url = None
     apkmirror_version_code = None
+    apkmirror_variant_url = None
+    apkmirror_dl_link = None
+    apkmirror_referer = None
     error_msg = None
 
     if static_sources:
@@ -2737,10 +3348,12 @@ def process_package(
             if vc is not None
         }
 
-        # Query APKMirror if proactively requested or if version_codes need reconciliation / fallback
-        need_apkmirror = check_apkmirror or (len(version_codes) != 1)
+        has_any_dl = any((uptodown_dl_link, apkcombo_dl_link, apkpure_dl_link, aptoide_dl_link))
+
+        # Query APKMirror if proactively requested, version_codes need reconciliation/fallback, or no direct link found
+        need_apkmirror = check_apkmirror or (len(version_codes) != 1) or (not has_any_dl)
         if need_apkmirror:
-            apkmirror_url, apkmirror_version_code, apkmirror_err = get_apkmirror_details(
+            apkmirror_url, apkmirror_version_code, apkmirror_variant_url, apkmirror_err = get_apkmirror_release_info(
                 package_name, target_version, arch, custom_url=custom_apkmirror_url
             )
             if apkmirror_err:
@@ -2749,6 +3362,10 @@ def process_package(
                 log("APKMirror", f"Found version code: {apkmirror_version_code}")
                 if not version_codes:
                     version_codes.add(apkmirror_version_code)
+            if apkmirror_variant_url and not has_any_dl:
+                apkmirror_dl_link, apkmirror_referer = resolve_apkmirror_download_url(apkmirror_variant_url)
+                if apkmirror_dl_link:
+                    log("APKMirror", "Download link found.")
 
         # ==========================================================================
         # STEP 4: RECONCILE VERSION CODES
@@ -2788,6 +3405,7 @@ def process_package(
         "apkcombo": apkcombo_dl_link,
         "apkpure": apkpure_dl_link,
         "aptoide": aptoide_dl_link,
+        "apkmirror": apkmirror_dl_link,
     }
 
     result = {
@@ -2802,6 +3420,9 @@ def process_package(
         "git_dl_link": git_dl_link,
         "apkmirror_url": apkmirror_url,
         "apkmirror_versioncode": apkmirror_version_code,
+        "apkmirror_variant_url": apkmirror_variant_url,
+        "apkmirror_dl_link": apkmirror_dl_link,
+        "apkmirror_referer": apkmirror_referer,
         "aptoide_dl_link": aptoide_dl_link,
         "aptoide_versioncode": aptoide_version_code,
     }
