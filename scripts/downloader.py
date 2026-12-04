@@ -22,7 +22,7 @@ class Downloader:
 #        DOWNLOAD LOGIC         #
 #################################
 
-    def download_package_main(self, package_name: str, target_version: str, target_vc: int | str, arch: str) -> tuple[dict | None, str | None]: 
+    def download_package_main(self, package_name: str, target_version: str, target_vc: int | str, arch: str) -> tuple[dict | None, str | None, dict]: 
         logger.info(f"\n[*] {package_name} | v{target_version} | vc: {target_vc} | {arch}")
 
         package = {}

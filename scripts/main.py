@@ -217,7 +217,7 @@ def parse_yaml(conf: dict) -> tuple:
 
     return striplibs, detailed_app_list, repo_details, low_spec_mode, max_original_packages, max_patched_packages, global_arch
 
-def check_patched_version(package_req: dict | list, patched: Path, sources: Path, force: bool, detailed_app_list: dict, morphe: Morphe):
+def check_patched_version(package_req: dict, patched: Path, sources: Path, force: bool, detailed_app_list: dict, morphe: Morphe):
     logger.debug(f"\npackage_req:\n{package_req}\n")
     needs_patching = {}
 
