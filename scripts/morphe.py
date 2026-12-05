@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 class Morphe:
 
-    def __init__(self, project_root: Path, original_dir: Path, detailed_app_list: dict[str, dict], repo_details: dict[str, dict], low_spec_mode: bool, force: bool, base_url: str, patched_data: dict) -> None:
+    def __init__(self, project_root: Path, original_dir: Path, detailed_app_list: dict[str, dict], repo_details: dict[str, dict], low_spec_mode: bool, force: bool, base_url: str, patched_data: dict[str, dict[str, dict]]) -> None:
         self.project_root = project_root
         self.repo_details = repo_details
         self.low_spec_mode = low_spec_mode
@@ -765,21 +765,21 @@ class Morphe:
                                 pkg = section.split()[0]
 
                                 if pkg in enabled_patches_per_app:
-                                    version_search = re.search(r"Compatible versions:[ \t]*\r?\n((?:[ \t]+[\d.]+[ \t]*(?:\r?\n|$))+)", section)
-                                    versions = version_search.group(1).split() if version_search else []
+                                    version_search = re.search(r"^([ \t]*)Compatible versions:[ \t]*\r?\n((?:\1[ \t]+[^\r\n]+\r?(?:\n|$))+)", section, re.MULTILINE)
+                                    versions = ([line.strip() for line in version_search.group(2).splitlines() if line.strip()] if version_search else [])
+                                    vc_search = re.search(r"^([ \t]*)Version codes:[ \t]*\r?\n((?:\1[ \t]+[^\r\n]+\r?(?:\n|$))+)", section, re.MULTILINE)
+                                    vc_block = vc_search.group(2) if vc_search else ""
 
                                     for version in (versions or ["0.0.0"]):
                                         version_digits = re.findall(r"\d+", version)
                                         tup_ver = tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)
-                                        ver_str = version.strip() if version_digits else "0.0.0"
+                                        ver_str = version.strip()
 
                                         abi_version_codes = {}
-                                        vcs = re.search(rf"^\s*{re.escape(ver_str)}:\s*(.+)$", section, re.MULTILINE)
-                                        if not vcs:
-                                            vcs = re.search(r"Version codes:\s*(.+)", section)
-                
+                                        vcs = (re.search(rf"^[ \t]*{re.escape(ver_str)}:[ \t]*(.+)$", vc_block, re.MULTILINE) if vc_block else re.search(r"Version codes:[ \t]+([A-Z0-9_]+=\d+.*)", section))
+
                                         if vcs:
-                                            version_codes = vcs.group(1).strip().splitlines()[0] if vcs else ""
+                                            version_codes = vcs.group(1).strip()
                                             abi_codes = re.findall(r"([A-Z0-9_]+)=(\d+)", version_codes)
                                             normalised_abis = {'ARM64_V8A': 'arm64-v8a', 'ARMEABI_V7A': 'armeabi-v7a', 'X86_64': 'x86_64', 'X86': 'x86'}
                                             abi_version_codes = {normalised_abis.get(abi, abi.lower()): int(vc) for abi, vc in abi_codes}

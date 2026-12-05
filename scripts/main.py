@@ -231,14 +231,14 @@ def check_patched_version(package_req: dict, patched: Path, sources: Path, force
 
             if isinstance(version_list, dict):
                 version_info = version_list[version]
-                version_tup = version_info.get('tup_ver', (0, 0, 0)), False
+                version_tup = version_info.get('tup_ver', (0, 0, 0)), False, str(version)
                 target_vc = "No version codes supplied by patch"
 
                 if version_info.get('abi_version_codes'):
                     target_vc = version_info['abi_version_codes'].get(arch, "No version code for target arch")
             else:
                 version_digits = re.findall(r"\d+", str(version))
-                version_tup = (tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)), False
+                version_tup = (tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)), False, str(version)
                 target_vc = "No version codes supplied by patch"
 
             logger.info(f"\n[*] {package_name} | {arch} | v{version} | vc: {target_vc}")
@@ -248,7 +248,7 @@ def check_patched_version(package_req: dict, patched: Path, sources: Path, force
                 version_dict = apkpure_fetcher.get_latest_version(package_name, arch, sources)
                 version = version_dict['version']
                 version_digits = re.findall(r"\d+", version)
-                version_tup = (tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)), True
+                version_tup = (tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)), True, str(version)
 
             if not version:
                 logger.warning(f" └── [!] Could not resolve version for {package_name}. Skipping...")

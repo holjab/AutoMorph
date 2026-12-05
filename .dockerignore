@@ -41,6 +41,7 @@ example.env
 setup.txt
 default_compose.yaml
 TODO.md
+compose.dev.yaml
 
 # Whitelist
 !tools/automorph-data/

@@ -3,7 +3,6 @@ import apkpure_fetcher
 import json
 import shutil
 import requests
-import filecmp
 import re
 import os
 from pathlib import Path
@@ -107,7 +106,9 @@ class Downloader:
             return False, "incorrect dl_source"
         
         elif dl_source != "gplay":
-            success, response = self.link_dl(package_name, link, dl_source, outer_dir, version_name)
+            if not link:
+                return False, f"No download URL provided for {dl_source}"
+            success, response = self.link_dl(package_name, link, dl_source, outer_dir)
         else:
             success, response = self.gplay_dl(package_name, arch, version_codes, version_name, outer_dir, split_dir)
 
@@ -136,12 +137,12 @@ class Downloader:
 
         if result:
             return True, "success"
-        elif reason is not None and "incorrect_version" in reason:
-            i_version = reason.split("-")[1]
+        elif isinstance(reason, str) and "incorrect_version" in reason:
+            i_version = reason.split("-", 1)[1]
             logger.warning(f" ├── [!] Incorrect version detected ({i_version}). Moving directory...")
             self.move_dir(package_name, outer_dir, i_version)
 
-        return False, reason
+        return False, str(reason) if isinstance(reason, int) else reason
 
 #################################
 #          DOWNLOADERS          #
@@ -161,7 +162,7 @@ class Downloader:
         else:
             found, vc, vn = self.goopdl_latest(package_name, arch)
         
-        if found and vn == version_name:
+        if found and vc is not None and vn == version_name:
             result, reason = self.goopdl(package_name, arch, vc, outer_dir, split_dir)
             
             if result:
@@ -281,7 +282,7 @@ class Downloader:
             logger.critical(" └── [!] Download cancelled by user")
             raise
 
-    def link_dl(self, package_name: str, url: str | None, source: str, outer_dir: Path, version_name: str, chunk_size: int = 128 * 1024) -> tuple[bool, str]:
+    def link_dl(self, package_name: str, url: str, source: str, outer_dir: Path, chunk_size: int = 128 * 1024) -> tuple[bool, str]:
         logger.info(f" ├── Downloading from {source}...") 
 
         outer_dir.mkdir(parents=True, exist_ok=True)
@@ -345,6 +346,9 @@ class Downloader:
                 "Connection": "keep-alive",
             }
 
+        else:
+            return False, f"Unsupported source: {source}"
+
         temp_file = dest_file.with_suffix(".tmp")
 
         try:
@@ -371,7 +375,7 @@ class Downloader:
 #            CHECKS             #
 #################################
 
-    def check_exists(self, outer_dir: Path, arch: str, version_name: str, version_code: int | str, package_name: str, split_dir: Path) -> tuple[bool, str]:
+    def check_exists(self, outer_dir: Path, arch: str, version_name: str, version_code: int | str, package_name: str, split_dir: Path) -> tuple[bool, int | str | None]:
         xapks = list(outer_dir.glob("*.xapk"))
 
         if split_dir.exists() and not xapks:
@@ -400,7 +404,7 @@ class Downloader:
         
         return False, None
         
-    def check_xapk(self, xapk: Path, arch: str, version_name: str, package_name: str, version_code: int | str) -> tuple[bool, str]:
+    def check_xapk(self, xapk: Path, arch: str, version_name: str, package_name: str, version_code: int | str | None) -> tuple[bool, int | str | None]:
         is_apk, reason = self.is_apk(xapk)
 
         if is_apk:
@@ -410,13 +414,11 @@ class Downloader:
         
         if arch_result:
             version_result, reason = self.check_xapk_version(xapk, version_name, package_name)
-            is_valid_vc = isinstance(version_code, int) or (isinstance(version_code, str) and str(version_code).isdigit())
-            if version_result and is_valid_vc:
-                if int(reason) != int(version_code):
-                    logger.info(f" ├── [!] Base XAPK version code does not match target: ({version_code})")
-                    return False, "Version code does not match target version code"
-                return True, reason
-            elif version_result:
+            if version_result:
+                if reason is not None and (isinstance(version_code, int) or (isinstance(version_code, str) and version_code.isdigit())):
+                    if int(reason) != int(version_code):
+                        logger.info(f" ├── [!] Base XAPK version code does not match target: ({version_code})")
+                        return False, "Version code does not match target version code"
                 return True, reason
         return False, reason 
 
@@ -464,7 +466,7 @@ class Downloader:
         except (BadZipFile, OSError):
                 return False, "no_xapk"
 
-    def check_xapk_version(self, xapk: Path, version_name: str, package_name: str) -> tuple[bool, str | None, int | None]:
+    def check_xapk_version(self, xapk: Path, version_name: str, package_name: str) -> tuple[bool, int | str | None]:
         try:
             with ZipFile(xapk, "r") as outer_xapk:
                 inner_files = outer_xapk.namelist()
@@ -479,6 +481,7 @@ class Downloader:
                     return False, "no apk found in xapk"
 
                 detected_version = None
+                normalised_target_version = self.normalise_version_name(version_name)
                 
                 for candidate in candidates:
                     try:
@@ -487,7 +490,7 @@ class Downloader:
 
                         normalised_detected_version = self.normalise_version_name(detected_version)
                         
-                        if detected_version == version_name or normalised_detected_version == version_name:
+                        if detected_version and (detected_version == version_name or normalised_detected_version == version_name or (normalised_target_version and normalised_target_version == normalised_detected_version)):
                             logger.info(f" ├── Base APK matches target version ({version_name})")
                             version_code = APK(apk_bytes, raw=True).version_code
                             return True, int(version_code)
@@ -504,17 +507,16 @@ class Downloader:
         except (BadZipFile, OSError):
             return False, "no_xapk"
 
-    def check_apk(self, apk: Path, arch: str, version_name: str, version_code: int | str) -> tuple[bool, str | None]:
+    def check_apk(self, apk: Path, arch: str, version_name: str, version_code: int | str | None) -> tuple[bool, int | str | None]:
         arch_result, reason = self.apk_arch(apk, arch)
+
         if arch_result:
             version_result, reason = self.apk_version(apk, version_name)
-            is_valid_vc = isinstance(version_code, int) or (isinstance(version_code, str) and str(version_code).isdigit())
-            if version_result and is_valid_vc:
-                if int(reason) != int(version_code):
-                    logger.info(f" ├── [!] Base APK version code does not match target: ({version_code})")
-                    return False, "Version code does not match target version code"
-                return True, reason
             if version_result:
+                if reason is not None and (isinstance(version_code, int) or (isinstance(version_code, str) and version_code.isdigit())):
+                    if int(reason) != int(version_code):
+                        logger.info(f" ├── [!] Base APK version code does not match target: ({version_code})")
+                        return False, "Version code does not match target version code"
                 return True, reason
         return False, reason
 
@@ -535,12 +537,13 @@ class Downloader:
         except (BadZipFile, OSError):
                 return False, "no_apk"
 
-    def apk_version(self, package: Path, target_version: str) -> tuple[bool, str | None]:
+    def apk_version(self, package: Path, target_version: str) -> tuple[bool, int | str | None]:
         detected_version = APK(package).version_name
 
         normalise_detected_version = self.normalise_version_name(detected_version)
+        normalise_target_version = self.normalise_version_name(target_version)
 
-        if detected_version == target_version or normalise_detected_version == target_version:
+        if detected_version and (detected_version == target_version or normalise_detected_version == target_version or (normalise_target_version and normalise_target_version == normalise_detected_version)):
             logger.info(f" ├── [✓] Base APK matches target version ({target_version})")
             version_code = APK(package).version_code
             return True, int(version_code)
@@ -589,7 +592,7 @@ class Downloader:
         download_dir.mkdir(parents=True, exist_ok=True)
         return Path(download_dir)
 
-    def normalise_version_name(self, version: str) -> str:
+    def normalise_version_name(self, version: str | None) -> str:
         if not version:
             return ""
         version = re.sub(r"^[vV]", "", version.strip())
