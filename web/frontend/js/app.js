@@ -174,11 +174,7 @@ function setupEventListeners() {
   });
   document.getElementById('btn-update-copy-cmd')?.addEventListener('click', () => {
     const cmd = document.getElementById('update-modal-cmd')?.textContent || 'docker compose pull && docker compose up -d';
-    navigator.clipboard.writeText(cmd.trim()).then(() => {
-      showToast('Upgrade command copied to clipboard!', 'success');
-    }).catch(() => {
-      showToast('Failed to copy command', 'error');
-    });
+    copyToClipboard(cmd.trim(), 'Upgrade command copied to clipboard!', 'Failed to copy command');
   });
 
   // Tabs Switching
@@ -227,11 +223,7 @@ function setupEventListeners() {
   document.getElementById('btn-res-modal-copy')?.addEventListener('click', () => {
     if (!state.currentResultJson) return;
     const jsonStr = JSON.stringify(state.currentResultJson, null, 2);
-    navigator.clipboard.writeText(jsonStr).then(() => {
-      showToast('result.json copied to clipboard!', 'success');
-    }).catch(() => {
-      showToast('Failed to copy to clipboard', 'error');
-    });
+    copyToClipboard(jsonStr, 'result.json copied to clipboard!', 'Failed to copy to clipboard');
   });
 
   // App Search Input
@@ -3217,9 +3209,7 @@ function appendTerminalLine(text) {
 
 function copyTerminalOutput() {
   const text = document.getElementById('terminal-output')?.innerText || '';
-  navigator.clipboard.writeText(text).then(() => {
-    showToast('Logs copied to clipboard');
-  });
+  copyToClipboard(text, 'Logs copied to clipboard', 'Failed to copy logs');
 }
 
 async function openLastRunLogModal() {
@@ -4991,9 +4981,7 @@ function clearPatchFetchLogs() {
 function copyPatchFetchLogs() {
   const consoleEl = document.getElementById('patch-fetch-log-console');
   if (!consoleEl) return;
-  navigator.clipboard.writeText(consoleEl.textContent || '')
-    .then(() => showToast('Execution log copied to clipboard', 'info'))
-    .catch(() => showToast('Failed to copy log', 'warning'));
+  copyToClipboard(consoleEl.textContent || '', 'Execution log copied to clipboard', 'Failed to copy log', 'info');
 }
 
 async function handleSeeAvailablePatches(isWizard, force = false) {
@@ -6174,6 +6162,61 @@ function escapeHtml(str) {
 }
 
 // ---------------------------------------------------------------------------
+// Clipboard Copy Utility (Secure Context + Plain HTTP Fallback)
+// ---------------------------------------------------------------------------
+function legacyCopyToClipboard(text) {
+  const previouslyFocused = document.activeElement;
+  const host = document.querySelector('.modal-backdrop.open') || document.body;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.setAttribute('aria-hidden', 'true');
+  textarea.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;outline:none;opacity:0;pointer-events:none;';
+
+  host.appendChild(textarea);
+  let copied = false;
+  try {
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    copied = document.execCommand('copy');
+  } catch (_) {
+    copied = false;
+  } finally {
+    textarea.remove();
+    if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
+      try {
+        previouslyFocused.focus({ preventScroll: true });
+      } catch (_) {}
+    }
+  }
+  return copied;
+}
+
+async function writeTextToClipboard(text) {
+  const value = String(text ?? '');
+  if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch (_) {
+      // Fall through to execCommand fallback if Clipboard API permission is denied
+    }
+  }
+  return legacyCopyToClipboard(value);
+}
+
+async function copyToClipboard(text, successMessage, errorMessage = 'Failed to copy to clipboard', toastType = 'success') {
+  const ok = await writeTextToClipboard(text);
+  if (ok) {
+    if (successMessage) showToast(successMessage, toastType);
+  } else {
+    showToast(errorMessage, 'error');
+  }
+  return ok;
+}
+
+// ---------------------------------------------------------------------------
 // Hash Routing & Deep Linking (#/files, #/files/<pkg>)
 // ---------------------------------------------------------------------------
 function handleHashRouting() {
@@ -6615,6 +6658,8 @@ async function openObtainiumModal(specificPackage = null) {
     qrContainer.innerHTML = '<span class="material-symbols-rounded" style="font-size: 32px; color: #0d0e12; animation: spin 1s infinite linear;">sync</span>';
   }
 
+  cachedObtainiumExport = null;
+
   try {
     const res = await fetch('/api/obtainium/export');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -6713,35 +6758,36 @@ function closeObtainiumModal() {
   document.getElementById('modal-obtainium')?.classList.remove('open');
 }
 
-function copyObtainiumJson() {
+async function copyObtainiumJson() {
   if (!cachedObtainiumExport) {
-    fetch('/api/obtainium/export')
-      .then(res => res.json())
-      .then(data => {
-        cachedObtainiumExport = data;
-        navigator.clipboard.writeText(JSON.stringify(data, null, 2)).then(() => {
-          showToast('Obtainium JSON copied to clipboard!', 'success');
-        });
-      })
-      .catch(err => showToast('Failed to copy: ' + err.message, 'error'));
+    try {
+      const res = await fetch('/api/obtainium/export');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      cachedObtainiumExport = data;
+      const ok = await writeTextToClipboard(JSON.stringify(data, null, 2));
+      if (ok) {
+        showToast('Obtainium JSON copied to clipboard!', 'success');
+      } else {
+        showToast('Obtainium JSON loaded — click Copy JSON Payload again to copy', 'info');
+      }
+    } catch (err) {
+      showToast('Failed to copy: ' + err.message, 'error');
+    }
     return;
   }
-  navigator.clipboard.writeText(JSON.stringify(cachedObtainiumExport, null, 2)).then(() => {
-    showToast('Obtainium JSON copied to clipboard!', 'success');
-  }).catch(err => {
-    showToast('Failed to copy to clipboard', 'error');
-  });
+  await copyToClipboard(
+    JSON.stringify(cachedObtainiumExport, null, 2),
+    'Obtainium JSON copied to clipboard!',
+    'Failed to copy to clipboard'
+  );
 }
 
 function copyFdroidRepoUrl() {
   const customBase = state.settings?.system?.base_url;
   const base = (customBase && customBase.trim()) ? customBase.trim().replace(/\/+$/, '') : window.location.origin;
   const repoUrl = `${base}/repo`;
-  navigator.clipboard.writeText(repoUrl).then(() => {
-    showToast(`F-Droid Repo URL copied: ${repoUrl}`, 'success');
-  }).catch(() => {
-    showToast('Failed to copy URL', 'error');
-  });
+  copyToClipboard(repoUrl, `F-Droid Repo URL copied: ${repoUrl}`, 'Failed to copy URL');
 }
 
 // ============================================================================
