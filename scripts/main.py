@@ -343,7 +343,12 @@ def patch_piepline(package_name: str, details: dict, downloader: Downloader, mor
             logger.info(f" └── [✓] {package_name} {arch} v{target_version} is already patched.")
             return True, attempt_details, {'arch': arch, 'repos': None, "strat": run, 'output_dest': patched_package, 'attempt': None}
 
-        patch_list, dl_reason, package = downloader.download_package_main(package_name, target_version, target_vc, arch)
+        try:
+            patch_list, dl_reason, package = downloader.download_package_main(package_name, target_version, target_vc, arch)
+
+        except Exception as e:
+            logger.exception(f" └── [!] Unexpected error downloading v{target_version}: {e}")
+            patch_list, dl_reason, package = None, f"Unexpected download error: {e}", None
 
         if not patch_list:
             logger.warning(f" └── [!] Base APK download/verification failed for v{target_version}.")
