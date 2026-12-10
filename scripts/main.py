@@ -243,16 +243,29 @@ def check_patched_version(package_req: dict, patched: Path, sources: Path, force
 
             logger.info(f"\n[*] {package_name} | {arch} | v{version} | vc: {target_vc}")
 
-            if version is None or str(version).strip().lower() in ("0.0.0", "any", "latest", "any / latest"):
-                logger.info(f" ├── [!] No version requirement for {package_name}. Looking for most up-to-date version for download...")
-                version_dict = apkpure_fetcher.get_latest_version(package_name, arch, sources)
-                version = version_dict['version']
-                version_digits = re.findall(r"\d+", version)
-                version_tup = (tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)), True, str(version)
-
             if not version:
                 logger.warning(f" └── [!] Could not resolve version for {package_name}. Skipping...")
                 continue
+
+            if str(version).strip().lower() in ("0.0.0", "any", "latest", "any / latest"):
+                if len(version_list) == 1:
+                    logger.info(f" ├── [!] No version requirement for {package_name}. Looking for most up-to-date version for download...")
+
+                elif not version_info.get('universal', True):
+                    logger.info(f" ├── [!] An app specific patch for {package_name} has no version requirement. Looking for most up-to-date version for download...")
+                
+                else:
+                    continue
+
+                version_dict = apkpure_fetcher.get_latest_version(package_name, arch, sources)
+                version = version_dict.get('version', None)
+
+                if not version:
+                    logger.warning(f" └── [!] Could not resolve latest version for {package_name}. Skipping...")
+                    continue
+
+                version_digits = re.findall(r"\d+", version)
+                version_tup = (tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)), True, str(version)
 
             if force:
                 logger.info(" └── Forced via automorph console. Added to needs patching list..")
@@ -343,7 +356,12 @@ def patch_piepline(package_name: str, details: dict, downloader: Downloader, mor
             logger.info(f" └── [✓] {package_name} {arch} v{target_version} is already patched.")
             return True, attempt_details, {'arch': arch, 'repos': None, "strat": run, 'output_dest': patched_package, 'attempt': None}
 
-        patch_list, dl_reason, package = downloader.download_package_main(package_name, target_version, target_vc, arch)
+        try:
+            patch_list, dl_reason, package = downloader.download_package_main(package_name, target_version, target_vc, arch)
+
+        except Exception as e:
+            logger.exception(f" └── [!] Unexpected error downloading v{target_version}: {e}")
+            patch_list, dl_reason, package = None, f"Unexpected download error: {e}", None
 
         if not patch_list:
             logger.warning(f" └── [!] Base APK download/verification failed for v{target_version}.")

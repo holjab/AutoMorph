@@ -2299,44 +2299,6 @@ def _probe_apkpure_latest(package_name: str, arch: str, allow_betas: bool, timeo
         return None
 
 
-def _probe_aptoide_latest(package_name: str, arch: str, allow_betas: bool, timeout: int) -> dict | None:
-    try:
-        params = {"package_name": package_name}
-        for base_url in APTOIDE_BASE_URLS:
-            try:
-                resp = requests.get(
-                    f"{base_url}/app/getMeta",
-                    params=params,
-                    headers=APTOIDE_HEADERS,
-                    timeout=timeout,
-                )
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    data = payload.get("data") or payload.get("nodes", {}).get("meta", {}).get("data")
-                    if not data:
-                        continue
-                    file_info = data.get("file", {})
-                    raw_ver = file_info.get("vername", "")
-                    clean_ver = normalise_version(raw_ver)
-                    if not clean_ver:
-                        return None
-                    if not allow_betas and is_beta_version(raw_ver):
-                        return None
-                    vc = str(file_info.get("vercode")) if file_info.get("vercode") is not None else None
-                    return {
-                        "source": "aptoide",
-                        "version": clean_ver,
-                        "version_code": vc,
-                        "raw_version": raw_ver,
-                    }
-            except Exception:
-                continue
-        return None
-    except Exception as e:
-        log("Aptoide", f"Latest version probe failed for {package_name}: {e}")
-        return None
-
-
 def _probe_google_play_latest(package_name: str, arch: str, allow_betas: bool, timeout: int) -> dict | None:
     try:
         goopdl_bin = "goopdl"
@@ -2462,7 +2424,6 @@ def get_latest_version(
     source_labels = {
         "google_play": "Google Play",
         "uptodown": "Uptodown",
-        "aptoide": "Aptoide",
         "apkcombo": "APKCombo",
         "apkpure": "APKPure",
         "github": "GitHub",
@@ -2535,12 +2496,11 @@ def get_latest_version(
     candidates: list[dict] = []
     sources_checked: dict[str, str] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         future_to_source = {
             executor.submit(_probe_uptodown_latest, package_name, arch, allow_betas, timeout): "uptodown",
             executor.submit(_probe_apkcombo_latest, package_name, arch, allow_betas, timeout): "apkcombo",
             executor.submit(_probe_apkpure_latest, package_name, arch, allow_betas, timeout): "apkpure",
-            executor.submit(_probe_aptoide_latest, package_name, arch, allow_betas, timeout): "aptoide",
             executor.submit(_probe_google_play_latest, package_name, arch, allow_betas, max(timeout, 25)): "google_play",
         }
         for future in concurrent.futures.as_completed(future_to_source):
@@ -2580,8 +2540,8 @@ def get_latest_version(
         c["padded_tuple"] = pad_version_tuple(c["tuple"], max_len)
 
     # Source tie-breaking priority when version is identical:
-    # Google Play > Uptodown > Aptoide > APKCombo > APKPure
-    source_priority = {"google_play": 5, "uptodown": 4, "aptoide": 3, "apkcombo": 2, "apkpure": 1}
+    # Google Play > Uptodown > APKCombo > APKPure
+    source_priority = {"google_play": 4, "uptodown": 3, "apkcombo": 2, "apkpure": 1}
 
     def sort_key(cand: dict) -> tuple[tuple[int, ...], int]:
         src_rank = source_priority.get(cand["source"], 0)

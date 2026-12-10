@@ -803,6 +803,7 @@ class Morphe:
                                                 repo_entry['versions'][ver_str] = {
                                                     'version_name_tuple': tup_ver,
                                                     'abi_version_codes': abi_version_codes,
+                                                    'universal': False
                                                 }
 
                         else:
@@ -815,7 +816,8 @@ class Morphe:
                                             'versions': {
                                                 '0.0.0': {
                                                     'version_name_tuple': (0, 0, 0),
-                                                    'abi_version_codes': {}
+                                                    'abi_version_codes': {},
+                                                    'universal': True
                                                 }
                                             }
                                         }
@@ -834,21 +836,24 @@ class Morphe:
             for aliase_details in aliases.values():
                 for repo_details in aliase_details.values():
                     for str_ver, details in repo_details['versions'].items():
-                        tup_ver = details.get('version_name_tuple')
                         abi_version_codes = details.get('abi_version_codes')
 
                         if str_ver not in package_req_tup:
-                            package_req_tup[str_ver] = {'tup_ver': tup_ver, 'abi_version_codes': dict(abi_version_codes) if abi_version_codes else {}}
+                            package_req_tup[str_ver] = {'tup_ver': details.get('version_name_tuple'), 
+                                                        'abi_version_codes': dict(abi_version_codes) if abi_version_codes else {},
+                                                        'universal': details.get('universal')}
 
-                        elif abi_version_codes:
-                            if not package_req_tup[str_ver].get('abi_version_codes'):
-                                package_req_tup[str_ver]['abi_version_codes'] = dict(abi_version_codes)
+                        else:
+                            if not details.get('universal', False):
+                                package_req_tup[str_ver]['universal'] = False
+                            if abi_version_codes:
+                                if not package_req_tup[str_ver].get('abi_version_codes'):
+                                    package_req_tup[str_ver]['abi_version_codes'] = dict(abi_version_codes)
+                                else:
+                                    for abi, code in abi_version_codes.items():
+                                        package_req_tup[str_ver]['abi_version_codes'].setdefault(abi, code)
 
-                            else:
-                                for abi, code in abi_version_codes.items():
-                                    package_req_tup[str_ver]['abi_version_codes'].setdefault(abi, code)
-   
-            sorted_versions = dict(sorted(package_req_tup.items(), key=lambda item: item[1]['tup_ver'], reverse=True))
+            sorted_versions = dict(sorted(package_req_tup.items(), key=lambda item: (item[0] == '0.0.0', item[1]['tup_ver']), reverse=True))
             output[package_name] = sorted_versions
         
         return output

@@ -326,6 +326,18 @@ class Downloader:
                 "Accept": "*/*",
             }
 
+        elif source == 'aptoide':
+            dest_file = outer_dir / f"{package_name}.apk"
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Mobile Safari/537.36"
+                ),
+                "Accept": "*/*",
+                "Connection": "keep-alive",
+            }
+
         elif source == "html":
             dest_file = outer_dir / f"{package_name}.apk"
             headers = {
