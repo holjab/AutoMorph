@@ -20,7 +20,7 @@ from typing import Any
 import urllib.parse
 import uuid
 
-from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi import Body, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
@@ -179,6 +179,13 @@ class EmailSettingsRequest(BaseModel):
 class TestEmailRequest(BaseModel):
     email_config: dict[str, Any] | None = None
     recipient: str | None = None
+
+
+class DeleteAppRequest(BaseModel):
+    delete_config: bool = True
+    delete_patched: bool = False
+    delete_original: bool = False
+    delete_options: bool = False
 
 
 def format_bytes(bytes_count: int) -> str:
@@ -623,12 +630,112 @@ async def toggle_app(req: AppToggleRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _rebuild_feeds_and_invalidate_cache(base_url: str) -> bool:
+    """Rebuilds index-v2.json and obtainium-export.json from patched.json and clears storage cache."""
+    global _last_storage_stats, _last_storage_stats_time
+    _last_storage_stats = {}
+    _last_storage_stats_time = 0.0
+
+    state_dir = config_manager.STATE_DIR
+    patched_json = config_manager.PATCHED_JSON_PATH
+    if not patched_json.is_file():
+        return False
+
+    try:
+        scripts_dir = PROJECT_ROOT / "scripts"
+        if not scripts_dir.is_dir():
+            scripts_dir = Path(__file__).resolve().parent.parent.parent / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import manager
+        manager.build_all_jsons(state_dir, patched_json, base_url)
+        return True
+    except Exception as e:
+        logger.error(f"Error rebuilding Obtainium/FDroid JSONs: {e}")
+        return False
+
+
+@app.get("/api/config/app/{package}/artifacts")
+async def get_app_artifacts(package: str) -> dict[str, Any]:
+    """Returns disk usage and counts for a package's original, patched, and options artifacts."""
+    pkg = _validate_package_name(package)
+    stats = config_manager.get_package_artifact_stats(pkg)
+    for key in ("original", "patched", "options"):
+        section = stats[key]
+        section["formatted_size"] = format_bytes(section["total_bytes"])
+    return {
+        "package": pkg,
+        "pipeline_running": runner.is_running or mutex.get_active_lock() is not None,
+        **stats,
+    }
+
+
 @app.delete("/api/config/app/{package}")
-async def delete_app(package: str) -> dict[str, Any]:
-    success = config_manager.delete_app(package)
-    if not success:
-        raise HTTPException(status_code=404, detail="App package not found in config.")
-    return {"status": "success", "package": package}
+async def delete_app(
+    package: str,
+    request: Request,
+    req: DeleteAppRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    pkg = _validate_package_name(package)
+    if runner.is_running or mutex.get_active_lock() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot remove an app while a patching pipeline run is active.",
+        )
+
+    opts = req or DeleteAppRequest()
+    if not (opts.delete_config or opts.delete_patched or opts.delete_original or opts.delete_options):
+        raise HTTPException(status_code=400, detail="No deletion targets selected.")
+
+    config_removed = False
+    if opts.delete_config:
+        config_removed = config_manager.delete_app(pkg)
+        if not config_removed:
+            raise HTTPException(status_code=404, detail="App package not found in config.")
+
+    run_state_res = {"package_run_removed": False, "last_report_updated": False}
+    if opts.delete_config or opts.delete_patched:
+        run_state_res = config_manager.cleanup_package_run_state(pkg)
+
+    freed_bytes = 0
+    removed: dict[str, bool] = {
+        "config": config_removed,
+        "run_state": run_state_res["package_run_removed"] or run_state_res["last_report_updated"],
+        "patched_files": False,
+        "patched_registry": False,
+        "feeds_rebuilt": False,
+        "original_files": False,
+        "options_files": False,
+    }
+
+    if opts.delete_patched:
+        patched_existed, patched_freed = config_manager.delete_package_dir(
+            config_manager.resolve_patched_root(), pkg
+        )
+        freed_bytes += patched_freed
+        removed["patched_files"] = patched_existed
+        removed["patched_registry"] = config_manager.remove_package_from_patched_json(pkg)
+        removed["feeds_rebuilt"] = _rebuild_feeds_and_invalidate_cache(_get_base_url(request))
+
+    if opts.delete_original:
+        orig_existed, orig_freed = config_manager.delete_package_dir(
+            config_manager.resolve_original_root(), pkg
+        )
+        freed_bytes += orig_freed
+        removed["original_files"] = orig_existed
+
+    if opts.delete_options:
+        opt_res = config_manager.cleanup_package_options(pkg)
+        freed_bytes += opt_res["freed_bytes"]
+        removed["options_files"] = opt_res["dir_removed"] or opt_res["checksums_updated"]
+
+    return {
+        "status": "success",
+        "package": pkg,
+        "removed": removed,
+        "freed_bytes": freed_bytes,
+        "formatted_freed": format_bytes(freed_bytes),
+    }
 
 
 @app.get("/api/config/repos")
@@ -963,6 +1070,134 @@ async def api_list_patched_files(path: str = "") -> dict[str, Any]:
     }
 
 
+def _resolve_patched_target(path: str) -> tuple[Path, Path, tuple[str, ...]]:
+    """Validates and resolves a non-root relative path inside `apps/patched/`."""
+    patched_root = config_manager.resolve_patched_root()
+    cleaned = path.strip().strip("/")
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Target path cannot be empty or root.")
+    target_path = (patched_root / cleaned).resolve()
+    try:
+        rel = target_path.relative_to(patched_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if target_path == patched_root:
+        raise HTTPException(status_code=400, detail="Cannot delete root patched directory.")
+    if not target_path.exists():
+        raise HTTPException(status_code=404, detail="File or directory not found.")
+    return patched_root, target_path, rel.parts
+
+
+def _summarize_patched_target(target_path: Path, rel_parts: tuple[str, ...]) -> dict[str, Any]:
+    """Computes recursive file/dir counts, size, file entries, and patched.json feed impact."""
+    is_dir = target_path.is_dir()
+    file_count = 0
+    dir_count = 0
+    total_bytes = 0
+    files_list: list[dict[str, Any]] = []
+
+    if is_dir:
+        for entry in target_path.rglob("*"):
+            try:
+                if entry.is_dir():
+                    dir_count += 1
+                elif entry.is_file():
+                    sz = entry.stat().st_size
+                    file_count += 1
+                    total_bytes += sz
+                    files_list.append({
+                        "path": entry.relative_to(target_path).as_posix(),
+                        "name": entry.name,
+                        "size": sz,
+                        "formatted_size": format_bytes(sz),
+                    })
+            except OSError:
+                pass
+        files_list.sort(key=lambda item: item["path"].lower())
+    else:
+        file_count = 1
+        try:
+            total_bytes = target_path.stat().st_size
+        except OSError:
+            total_bytes = 0
+        files_list.append({
+            "path": target_path.name,
+            "name": target_path.name,
+            "size": total_bytes,
+            "formatted_size": format_bytes(total_bytes),
+        })
+
+    max_entries = 200
+    files_truncated = len(files_list) > max_entries
+    if files_truncated:
+        files_list = files_list[:max_entries]
+
+    affected_versions = config_manager.get_patched_path_impact(rel_parts, target_path)
+    return {
+        "path": "/".join(rel_parts),
+        "name": target_path.name,
+        "is_dir": is_dir,
+        "file_count": file_count,
+        "dir_count": dir_count,
+        "total_bytes": total_bytes,
+        "formatted_size": format_bytes(total_bytes),
+        "files": files_list,
+        "files_truncated": files_truncated,
+        "affected_versions": affected_versions,
+    }
+
+
+@app.get("/api/files/info")
+async def api_get_patched_item_info(path: str) -> dict[str, Any]:
+    """Returns recursive file counts, total size, and feed impact for a file/dir in apps/patched/."""
+    _, target_path, rel_parts = _resolve_patched_target(path)
+    info = _summarize_patched_target(target_path, rel_parts)
+    info["pipeline_running"] = runner.is_running or mutex.get_active_lock() is not None
+    return info
+
+
+@app.delete("/api/files")
+async def api_delete_patched_item(request: Request, path: str) -> dict[str, Any]:
+    """Deletes a file or directory inside apps/patched/ and syncs patched.json & repo feeds."""
+    if runner.is_running or mutex.get_active_lock() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete patched files while a patching pipeline run is active.",
+        )
+
+    _, target_path, rel_parts = _resolve_patched_target(path)
+    info = _summarize_patched_target(target_path, rel_parts)
+
+    if info["is_dir"]:
+        shutil.rmtree(target_path)
+    else:
+        target_path.unlink()
+
+    affected = info["affected_versions"]
+    registry_updated, emptied_pkgs = config_manager.remove_versions_from_patched_json(affected)
+    for pkg in emptied_pkgs:
+        config_manager.cleanup_package_run_state(pkg)
+
+    feeds_rebuilt = False
+    if registry_updated:
+        feeds_rebuilt = _rebuild_feeds_and_invalidate_cache(_get_base_url(request))
+    else:
+        global _last_storage_stats, _last_storage_stats_time
+        _last_storage_stats = {}
+        _last_storage_stats_time = 0.0
+
+    return {
+        "status": "deleted",
+        "path": info["path"],
+        "name": info["name"],
+        "is_dir": info["is_dir"],
+        "freed_bytes": info["total_bytes"],
+        "formatted_freed": info["formatted_size"],
+        "registry_updated": registry_updated,
+        "feeds_rebuilt": feeds_rebuilt,
+    }
+
+
 @app.api_route("/repo/files", methods=["GET", "HEAD"])
 @app.api_route("/repo/files/{subpath:path}", methods=["GET", "HEAD"])
 async def serve_patched_files(request: Request, subpath: str = "") -> Response:
@@ -1232,17 +1467,9 @@ _catalog_compat_cache: dict[str, Any] = {"mtime": 0.0, "versions": {}}
 
 def _resolve_original_root() -> Path:
     """Resolves the unpatched original APK root directory from config.yaml or default."""
-    rel_or_abs = Path("apps/original")
-    try:
-        _, data = config_manager.load_config_raw()
-        raw_loc = data.get("unpatched_app_location")
-        if raw_loc and str(raw_loc).strip():
-            rel_or_abs = Path(str(raw_loc).strip())
-    except Exception:
-        pass
-    resolved = rel_or_abs if rel_or_abs.is_absolute() else (PROJECT_ROOT / rel_or_abs)
+    resolved = config_manager.resolve_original_root()
     resolved.mkdir(parents=True, exist_ok=True)
-    return resolved.resolve()
+    return resolved
 
 
 def _validate_package_name(package_name: str) -> str:

@@ -157,8 +157,10 @@ function setupEventListeners() {
   document.getElementById('btn-obtainium-copy-json')?.addEventListener('click', copyObtainiumJson);
   document.getElementById('btn-obtainium-copy-repo')?.addEventListener('click', copyFdroidRepoUrl);
 
-  // Manual Base Package Upload Modal Controls
+  // Manual Base Package Upload Modal & Delete Modals Controls
   initUploadPackageModalListeners();
+  initDeleteAppModalListeners();
+  initDeleteFileModalListeners();
   initCardMoreMenuListeners();
 
   // Docker Image Update Modal Controls
@@ -2961,22 +2963,254 @@ async function saveEmailWizard() {
 }
 
 // ---------------------------------------------------------------------------
-// App Deletion
+// App Deletion Modal & Selective Artifact Cleanup
 // ---------------------------------------------------------------------------
-async function deleteConfigApp(pkg) {
-  if (!confirm(`Remove ${pkg} from config.yaml?`)) return;
+const deleteAppModalState = {
+  pkg: '',
+  isDeleting: false,
+  pipelineRunning: false,
+};
+
+function initDeleteAppModalListeners() {
+  const modal = document.getElementById('modal-delete-app');
+  document.getElementById('btn-delete-modal-close-x')?.addEventListener('click', closeDeleteAppModal);
+  document.getElementById('btn-delete-cancel')?.addEventListener('click', closeDeleteAppModal);
+  document.getElementById('btn-delete-confirm')?.addEventListener('click', confirmDeleteApp);
+  ['del-opt-config', 'del-opt-patched', 'del-opt-original', 'del-opt-options'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', () => {
+      setDeleteControlsLocked(deleteAppModalState.isDeleting);
+    });
+  });
+  modal?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-delete-app' && !deleteAppModalState.isDeleting) {
+      closeDeleteAppModal();
+    }
+  });
+}
+
+function hasAnyDeleteTargetSelected() {
+  return ['del-opt-config', 'del-opt-patched', 'del-opt-original', 'del-opt-options'].some((id) => {
+    const cb = document.getElementById(id);
+    return Boolean(cb && !cb.disabled && cb.checked);
+  });
+}
+
+function setDeleteConfigOptionState(configSection) {
+  const cb = document.getElementById('del-opt-config');
+  const meta = document.getElementById('del-meta-config');
+  const row = document.getElementById('del-row-config');
+  if (!cb || !meta) return;
+
+  const isConfigured = configSection ? Boolean(configSection.exists) : true;
+  const hasRunState = Boolean(configSection?.has_run_state);
+
+  cb.disabled = !isConfigured;
+  cb.checked = isConfigured;
+  if (row) {
+    row.style.opacity = isConfigured ? '1' : '0.55';
+    row.style.cursor = isConfigured ? 'pointer' : 'not-allowed';
+  }
+
+  if (!isConfigured) {
+    meta.textContent = 'Not in config';
+  } else if (hasRunState) {
+    meta.textContent = 'Configured + logs';
+  } else {
+    meta.textContent = 'Configured';
+  }
+}
+
+function setDeleteOptionState(checkboxId, metaId, rowId, section, defaultChecked) {
+  const cb = document.getElementById(checkboxId);
+  const meta = document.getElementById(metaId);
+  const row = document.getElementById(rowId);
+  if (!cb || !meta) return;
+
+  const exists = Boolean(section && section.exists);
+  const count = Number(section?.file_count || 0);
+  const inRegistry = Boolean(section?.in_registry);
+  const hasContent = exists || inRegistry;
+
+  cb.disabled = !hasContent;
+  cb.checked = hasContent ? defaultChecked : false;
+  if (row) {
+    row.style.opacity = hasContent ? '1' : '0.55';
+    row.style.cursor = hasContent ? 'pointer' : 'not-allowed';
+  }
+
+  if (!hasContent) {
+    meta.textContent = 'None on disk';
+  } else if (count === 0 && inRegistry) {
+    meta.textContent = 'In feed only';
+  } else if (count === 0) {
+    meta.textContent = 'Empty folder';
+  } else {
+    meta.textContent = `${count} file${count === 1 ? '' : 's'} · ${section.formatted_size || '0 B'}`;
+  }
+}
+
+function showDeleteError(msg) {
+  const box = document.getElementById('delete-error-box');
+  const text = document.getElementById('delete-error-text');
+  if (!box || !text) return;
+  if (!msg) {
+    box.classList.add('hidden');
+    text.textContent = '';
+  } else {
+    text.textContent = msg;
+    box.classList.remove('hidden');
+  }
+}
+
+function setDeleteControlsLocked(locked) {
+  deleteAppModalState.isDeleting = locked;
+  const closeX = document.getElementById('btn-delete-modal-close-x');
+  const cancelBtn = document.getElementById('btn-delete-cancel');
+  const confirmBtn = document.getElementById('btn-delete-confirm');
+  if (closeX) closeX.disabled = locked;
+  if (cancelBtn) cancelBtn.disabled = locked;
+  if (confirmBtn) {
+    confirmBtn.disabled = locked || deleteAppModalState.pipelineRunning || !hasAnyDeleteTargetSelected();
+    confirmBtn.innerHTML = locked
+      ? `<span class="material-symbols-rounded" style="font-size: 16px; animation: spin 1s infinite linear;">sync</span><span>Deleting...</span>`
+      : `<span class="material-symbols-rounded" style="font-size: 16px;">delete</span><span>Delete Selected</span>`;
+  }
+}
+
+function closeDeleteAppModal() {
+  if (deleteAppModalState.isDeleting) return;
+  document.getElementById('modal-delete-app')?.classList.remove('open');
+}
+
+async function openDeleteAppModal(pkg) {
+  const modal = document.getElementById('modal-delete-app');
+  if (!modal) return;
+
+  const catalogItem = (typeof morpheCatalogData !== 'undefined' && morpheCatalogData && morpheCatalogData[pkg])
+    ? morpheCatalogData[pkg]
+    : null;
+  const friendlyName = catalogItem?.name || getFallbackAppName(pkg);
+
+  deleteAppModalState.pkg = pkg;
+  deleteAppModalState.isDeleting = false;
+  deleteAppModalState.pipelineRunning = false;
+
+  const titleEl = document.getElementById('delete-modal-app-name');
+  const pkgEl = document.getElementById('delete-modal-pkg-name');
+  const inlineEl = document.getElementById('delete-modal-pkg-inline');
+  const warnEl = document.getElementById('delete-pipeline-warning');
+
+  if (titleEl) titleEl.textContent = `Remove ${friendlyName}`;
+  if (pkgEl) pkgEl.textContent = pkg;
+  if (inlineEl) inlineEl.textContent = friendlyName || pkg;
+  if (warnEl) warnEl.classList.add('hidden');
+  showDeleteError('');
+
+  // Reset placeholders while loading artifact sizes
+  [
+    ['del-opt-config', 'del-meta-config', 'del-row-config', true],
+    ['del-opt-patched', 'del-meta-patched', 'del-row-patched', true],
+    ['del-opt-original', 'del-meta-original', 'del-row-original', true],
+    ['del-opt-options', 'del-meta-options', 'del-row-options', false],
+  ].forEach(([cbId, metaId, rowId, checked]) => {
+    const cb = document.getElementById(cbId);
+    const meta = document.getElementById(metaId);
+    const row = document.getElementById(rowId);
+    if (cb) {
+      cb.disabled = true;
+      cb.checked = checked;
+    }
+    if (meta) meta.textContent = 'Checking...';
+    if (row) {
+      row.style.opacity = '1';
+      row.style.cursor = 'pointer';
+    }
+  });
+
+  setDeleteControlsLocked(false);
+  modal.classList.add('open');
+
+  try {
+    const res = await fetch(`/api/config/app/${encodeURIComponent(pkg)}/artifacts`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (deleteAppModalState.pkg !== pkg) return;
+
+    deleteAppModalState.pipelineRunning = Boolean(data.pipeline_running);
+    if (warnEl) warnEl.classList.toggle('hidden', !deleteAppModalState.pipelineRunning);
+
+    setDeleteConfigOptionState(data.config);
+    setDeleteOptionState('del-opt-patched', 'del-meta-patched', 'del-row-patched', data.patched, true);
+    setDeleteOptionState('del-opt-original', 'del-meta-original', 'del-row-original', data.original, true);
+    setDeleteOptionState('del-opt-options', 'del-meta-options', 'del-row-options', data.options, false);
+    setDeleteControlsLocked(false);
+  } catch (e) {
+    if (deleteAppModalState.pkg !== pkg) return;
+    ['del-meta-config', 'del-meta-patched', 'del-meta-original', 'del-meta-options'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = 'Unknown';
+    });
+    ['del-opt-config', 'del-opt-patched', 'del-opt-original', 'del-opt-options'].forEach((id) => {
+      const cb = document.getElementById(id);
+      if (cb) cb.disabled = false;
+    });
+    setDeleteControlsLocked(false);
+  }
+}
+
+async function confirmDeleteApp() {
+  const pkg = deleteAppModalState.pkg;
+  if (!pkg || deleteAppModalState.isDeleting || deleteAppModalState.pipelineRunning) return;
+
+  const deleteConfig = Boolean(document.getElementById('del-opt-config')?.checked);
+  const deletePatched = Boolean(document.getElementById('del-opt-patched')?.checked);
+  const deleteOriginal = Boolean(document.getElementById('del-opt-original')?.checked);
+  const deleteOptions = Boolean(document.getElementById('del-opt-options')?.checked);
+
+  if (!deleteConfig && !deletePatched && !deleteOriginal && !deleteOptions) return;
+
+  showDeleteError('');
+  setDeleteControlsLocked(true);
 
   try {
     const res = await fetch(`/api/config/app/${encodeURIComponent(pkg)}`, {
       method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        delete_config: deleteConfig,
+        delete_patched: deletePatched,
+        delete_original: deleteOriginal,
+        delete_options: deleteOptions,
+      }),
     });
-    if (!res.ok) throw new Error('Deletion failed');
-    showToast(`Removed ${pkg}`, 'success');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Deletion failed (HTTP ${res.status})`);
+    }
+
+    setDeleteControlsLocked(false);
+    closeDeleteAppModal();
+
+    const freedMsg = data.freed_bytes > 0 ? ` (freed ${data.formatted_freed})` : '';
+    const actionPrefix = deleteConfig ? `Removed ${pkg}` : `Deleted selected data for ${pkg}`;
+    showToast(`${actionPrefix}${freedMsg}`, 'success');
+
     loadConfig();
     loadStatus();
+    if (deletePatched && state.activeTab === 'files') {
+      const currentPath = (state.currentFilesPath || '').replace(/^\/+|\/+$/g, '');
+      const insideDeleted = currentPath === pkg || currentPath.startsWith(`${pkg}/`);
+      loadFiles(insideDeleted ? '' : currentPath);
+    }
   } catch (e) {
+    setDeleteControlsLocked(false);
+    showDeleteError(e.message);
     showToast(`Error deleting app: ${e.message}`, 'error');
   }
+}
+
+async function deleteConfigApp(pkg) {
+  await openDeleteAppModal(pkg);
 }
 
 // ---------------------------------------------------------------------------
@@ -6315,8 +6549,9 @@ async function loadFiles(subpath = '') {
 
       // Directories
       for (const d of data.dirs) {
+        const encodedDirPath = encodeURIComponent(d.path);
         rowsHtml += `
-          <tr class="file-table-row" style="border-bottom: 1px solid var(--border-subtle); cursor: pointer;" onclick="loadFiles('${escapeHtml(d.path)}')">
+          <tr class="file-table-row" style="border-bottom: 1px solid var(--border-subtle); cursor: pointer;" onclick="loadFiles(decodeURIComponent('${encodedDirPath}'))">
             <td style="padding: 10px 16px; width: 36px; text-align: center;">
               <span class="material-symbols-rounded" style="color: var(--primary-cyan); font-size: 20px; vertical-align: middle;">folder</span>
             </td>
@@ -6330,10 +6565,15 @@ async function loadFiles(subpath = '') {
             </td>
             <td class="col-mtime" style="padding: 10px 16px; color: var(--text-dim); font-size: 0.8125rem; font-family: var(--font-mono);">${escapeHtml(d.mtime)}</td>
             <td style="padding: 10px 16px; text-align: right;">
-              <button class="btn btn-secondary btn-sm" type="button" onclick="event.stopPropagation(); loadFiles('${escapeHtml(d.path)}')">
-                <span>Open</span>
-                <span class="material-symbols-rounded" style="font-size: 15px;">arrow_forward</span>
-              </button>
+              <div style="display: inline-flex; gap: 6px; justify-content: flex-end; align-items: center;">
+                <button class="btn btn-secondary btn-sm" type="button" onclick="event.stopPropagation(); loadFiles(decodeURIComponent('${encodedDirPath}'))">
+                  <span>Open</span>
+                  <span class="material-symbols-rounded" style="font-size: 15px;">arrow_forward</span>
+                </button>
+                <button class="btn btn-danger btn-sm btn-icon-only" type="button" title="Delete directory" aria-label="Delete ${escapeHtml(d.name)}" onclick="event.stopPropagation(); openDeleteFileModal(decodeURIComponent('${encodedDirPath}'))">
+                  <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+                </button>
+              </div>
             </td>
           </tr>
         `;
@@ -6344,6 +6584,7 @@ async function loadFiles(subpath = '') {
         let iconHtml = '<span class="material-symbols-rounded" style="color: var(--text-dim); font-size: 20px; vertical-align: middle;">description</span>';
         let badgeHtml = '';
         let actionButtonsHtml = '';
+        const encodedFilePath = encodeURIComponent(f.path);
 
         if (f.is_apk) {
           iconHtml = '<span class="material-symbols-rounded" style="color: var(--color-success); font-size: 20px; vertical-align: middle;">android</span>';
@@ -6357,16 +6598,14 @@ async function loadFiles(subpath = '') {
         } else if (f.is_result_json) {
           iconHtml = '<span class="material-symbols-rounded" style="color: var(--primary-cyan); font-size: 20px; vertical-align: middle;">analytics</span>';
           actionButtonsHtml = `
-            <div style="display: inline-flex; gap: 6px; justify-content: flex-end;">
-              <button onclick="viewResultJson('${f.url}', '${escapeHtml(f.name)}', '${escapeHtml(data.current_path)}')" class="btn btn-primary btn-sm" type="button" style="display: inline-flex; align-items: center; gap: 4px;" title="View patch audit results">
-                <span class="material-symbols-rounded" style="font-size: 15px;">visibility</span>
-                <span class="file-action-text">View</span>
-              </button>
-              <a href="${f.url}?download=1" download="${escapeHtml(f.name)}" class="btn btn-secondary btn-sm" style="display: inline-flex; align-items: center; gap: 4px;" title="Download raw result.json">
-                <span class="material-symbols-rounded" style="font-size: 15px;">download</span>
-                <span class="file-action-text">Download</span>
-              </a>
-            </div>
+            <button onclick="viewResultJson('${f.url}', '${escapeHtml(f.name)}', '${escapeHtml(data.current_path)}')" class="btn btn-primary btn-sm" type="button" style="display: inline-flex; align-items: center; gap: 4px;" title="View patch audit results">
+              <span class="material-symbols-rounded" style="font-size: 15px;">visibility</span>
+              <span class="file-action-text">View</span>
+            </button>
+            <a href="${f.url}?download=1" download="${escapeHtml(f.name)}" class="btn btn-secondary btn-sm" style="display: inline-flex; align-items: center; gap: 4px;" title="Download raw result.json">
+              <span class="material-symbols-rounded" style="font-size: 15px;">download</span>
+              <span class="file-action-text">Download</span>
+            </a>
           `;
         } else {
           actionButtonsHtml = `
@@ -6389,7 +6628,12 @@ async function loadFiles(subpath = '') {
             <td style="padding: 10px 16px; color: var(--text-muted); font-size: 0.8125rem; font-family: var(--font-mono);">${escapeHtml(f.size)}</td>
             <td class="col-mtime" style="padding: 10px 16px; color: var(--text-dim); font-size: 0.8125rem; font-family: var(--font-mono);">${escapeHtml(f.mtime)}</td>
             <td style="padding: 10px 16px; text-align: right;">
-              ${actionButtonsHtml}
+              <div style="display: inline-flex; gap: 6px; justify-content: flex-end; align-items: center;">
+                ${actionButtonsHtml}
+                <button class="btn btn-danger btn-sm btn-icon-only" type="button" title="Delete file" aria-label="Delete ${escapeHtml(f.name)}" onclick="openDeleteFileModal(decodeURIComponent('${encodedFilePath}'))">
+                  <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+                </button>
+              </div>
             </td>
           </tr>
         `;
@@ -6790,6 +7034,242 @@ function copyFdroidRepoUrl() {
   copyToClipboard(repoUrl, `F-Droid Repo URL copied: ${repoUrl}`, 'Failed to copy URL');
 }
 
+// ---------------------------------------------------------------------------
+// Browse APKs File/Directory Deletion Modal
+// ---------------------------------------------------------------------------
+const deleteFileModalState = {
+  path: '',
+  isDeleting: false,
+  pipelineRunning: false,
+  loaded: false,
+};
+
+function initDeleteFileModalListeners() {
+  const modal = document.getElementById('modal-delete-file');
+  document.getElementById('btn-delete-file-close-x')?.addEventListener('click', closeDeleteFileModal);
+  document.getElementById('btn-delete-file-cancel')?.addEventListener('click', closeDeleteFileModal);
+  document.getElementById('btn-delete-file-confirm')?.addEventListener('click', confirmDeleteFile);
+  document.getElementById('btn-delete-file-expand')?.addEventListener('click', toggleDeleteFileList);
+  modal?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-delete-file' && !deleteFileModalState.isDeleting) {
+      closeDeleteFileModal();
+    }
+  });
+}
+
+function setDeleteFileListExpanded(expanded) {
+  const listEl = document.getElementById('delete-file-list');
+  const btnEl = document.getElementById('btn-delete-file-expand');
+  if (listEl) listEl.classList.toggle('hidden', !expanded);
+  if (btnEl) {
+    btnEl.classList.toggle('open', expanded);
+    btnEl.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    btnEl.title = expanded ? 'Hide files' : 'Show files';
+  }
+}
+
+function setDeleteFileExpandable(expandable) {
+  const btnEl = document.getElementById('btn-delete-file-expand');
+  const iconEl = document.getElementById('delete-file-expand-icon');
+  if (!btnEl || !iconEl) return;
+  btnEl.disabled = !expandable;
+  btnEl.style.pointerEvents = expandable ? 'auto' : 'none';
+  btnEl.style.cursor = expandable ? 'pointer' : 'default';
+  btnEl.style.padding = expandable ? '2px 6px' : '0';
+  btnEl.style.marginRight = expandable ? '-6px' : '0';
+  iconEl.classList.toggle('hidden', !expandable);
+}
+
+function toggleDeleteFileList() {
+  const listEl = document.getElementById('delete-file-list');
+  const btnEl = document.getElementById('btn-delete-file-expand');
+  if (!listEl || !btnEl || btnEl.disabled) return;
+  const willExpand = listEl.classList.contains('hidden');
+  setDeleteFileListExpanded(willExpand);
+}
+
+function showDeleteFileError(msg) {
+  const box = document.getElementById('delete-file-error-box');
+  const text = document.getElementById('delete-file-error-text');
+  if (!box || !text) return;
+  if (!msg) {
+    box.classList.add('hidden');
+    text.textContent = '';
+  } else {
+    text.textContent = msg;
+    box.classList.remove('hidden');
+  }
+}
+
+function setDeleteFileControlsLocked(locked) {
+  deleteFileModalState.isDeleting = locked;
+  const closeX = document.getElementById('btn-delete-file-close-x');
+  const cancelBtn = document.getElementById('btn-delete-file-cancel');
+  const confirmBtn = document.getElementById('btn-delete-file-confirm');
+  if (closeX) closeX.disabled = locked;
+  if (cancelBtn) cancelBtn.disabled = locked;
+  if (confirmBtn) {
+    confirmBtn.disabled = locked || deleteFileModalState.pipelineRunning || !deleteFileModalState.loaded;
+    confirmBtn.innerHTML = locked
+      ? `<span class="material-symbols-rounded" style="font-size: 16px; animation: spin 1s infinite linear;">sync</span><span>Deleting...</span>`
+      : `<span class="material-symbols-rounded" style="font-size: 16px;">delete</span><span>Delete</span>`;
+  }
+}
+
+function closeDeleteFileModal() {
+  if (deleteFileModalState.isDeleting) return;
+  document.getElementById('modal-delete-file')?.classList.remove('open');
+}
+
+async function openDeleteFileModal(relPath) {
+  const modal = document.getElementById('modal-delete-file');
+  if (!modal) return;
+
+  deleteFileModalState.path = relPath;
+  deleteFileModalState.isDeleting = false;
+  deleteFileModalState.pipelineRunning = false;
+  deleteFileModalState.loaded = false;
+
+  const titleEl = document.getElementById('delete-file-modal-title');
+  const pathEl = document.getElementById('delete-file-modal-path');
+  const summaryEl = document.getElementById('delete-file-modal-summary');
+  const typeEl = document.getElementById('delete-file-type');
+  const contentsEl = document.getElementById('delete-file-contents');
+  const sizeEl = document.getElementById('delete-file-size');
+  const warnEl = document.getElementById('delete-file-pipeline-warning');
+  const feedEl = document.getElementById('delete-file-feed-notice');
+  const feedTextEl = document.getElementById('delete-file-feed-text');
+  const expandBtn = document.getElementById('btn-delete-file-expand');
+  const listEl = document.getElementById('delete-file-list');
+
+  const leafName = relPath.split('/').filter(Boolean).pop() || relPath;
+  if (titleEl) titleEl.textContent = `Delete ${leafName}`;
+  if (pathEl) pathEl.textContent = `apps/patched/${relPath}`;
+  if (summaryEl) summaryEl.textContent = 'Inspecting item details...';
+  if (typeEl) typeEl.textContent = 'Checking...';
+  if (contentsEl) contentsEl.textContent = 'Checking...';
+  if (sizeEl) sizeEl.textContent = 'Checking...';
+  if (warnEl) warnEl.classList.add('hidden');
+  if (feedEl) feedEl.classList.add('hidden');
+  if (feedTextEl) feedTextEl.textContent = '';
+  if (listEl) listEl.innerHTML = '';
+  setDeleteFileExpandable(false);
+  setDeleteFileListExpanded(false);
+  showDeleteFileError('');
+
+  setDeleteFileControlsLocked(false);
+  modal.classList.add('open');
+
+  try {
+    const res = await fetch(`/api/files/info?path=${encodeURIComponent(relPath)}`, { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    if (deleteFileModalState.path !== relPath) return;
+
+    deleteFileModalState.pipelineRunning = Boolean(data.pipeline_running);
+    deleteFileModalState.loaded = true;
+    if (warnEl) warnEl.classList.toggle('hidden', !deleteFileModalState.pipelineRunning);
+
+    if (titleEl) titleEl.textContent = data.is_dir ? `Delete ${data.name}/` : `Delete ${data.name}`;
+    if (summaryEl) {
+      summaryEl.textContent = data.is_dir
+        ? 'This directory and all files inside it will be permanently deleted.'
+        : 'This file will be permanently deleted from disk.';
+    }
+    if (typeEl) typeEl.textContent = data.is_dir ? 'Directory' : 'File';
+
+    if (contentsEl) {
+      if (data.is_dir) {
+        const fileWord = data.file_count === 1 ? 'file' : 'files';
+        const subText = data.dir_count > 0
+          ? ` across ${data.dir_count} ${data.dir_count === 1 ? 'subfolder' : 'subfolders'}`
+          : '';
+        contentsEl.textContent = `${data.file_count} ${fileWord}${subText}`;
+      } else {
+        contentsEl.textContent = '1 file';
+      }
+    }
+    if (sizeEl) sizeEl.textContent = data.formatted_size || '0 B';
+
+    const fileEntries = Array.isArray(data.files) ? data.files : [];
+    if (expandBtn && listEl) {
+      if (data.is_dir && fileEntries.length > 0) {
+        let rows = fileEntries.map((entry) => `
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; font-size: 0.75rem; font-family: var(--font-mono);">
+            <span style="color: var(--text-muted); word-break: break-all; min-width: 0;" title="${escapeHtml(entry.path)}">${escapeHtml(entry.path)}</span>
+            <span style="color: var(--text-main); flex-shrink: 0; white-space: nowrap;">${escapeHtml(entry.formatted_size || '0 B')}</span>
+          </div>
+        `).join('');
+        if (data.files_truncated) {
+          rows += `<div style="font-size: 0.75rem; color: var(--text-dim); font-style: italic;">Showing first ${fileEntries.length} of ${data.file_count} files...</div>`;
+        }
+        listEl.innerHTML = rows;
+        setDeleteFileExpandable(true);
+      } else {
+        setDeleteFileExpandable(false);
+        listEl.innerHTML = '';
+      }
+      setDeleteFileListExpanded(false);
+    }
+
+    const affected = Array.isArray(data.affected_versions) ? data.affected_versions : [];
+    if (feedEl && feedTextEl) {
+      if (affected.length > 0) {
+        const verCount = affected.length;
+        feedTextEl.textContent = `This will also remove ${verCount} ${verCount === 1 ? 'version' : 'versions'} from patched.json and update Obtainium / F-Droid feeds. config.yaml and apps/original/ are not modified.`;
+        feedEl.classList.remove('hidden');
+      } else {
+        feedEl.classList.add('hidden');
+      }
+    }
+
+    setDeleteFileControlsLocked(false);
+  } catch (e) {
+    if (deleteFileModalState.path !== relPath) return;
+    if (summaryEl) summaryEl.textContent = 'Could not load item details.';
+    if (typeEl) typeEl.textContent = 'Unknown';
+    if (contentsEl) contentsEl.textContent = 'Unknown';
+    if (sizeEl) sizeEl.textContent = 'Unknown';
+    showDeleteFileError(e.message);
+  }
+}
+
+async function confirmDeleteFile() {
+  const relPath = deleteFileModalState.path;
+  if (!relPath || deleteFileModalState.isDeleting || deleteFileModalState.pipelineRunning || !deleteFileModalState.loaded) {
+    return;
+  }
+
+  showDeleteFileError('');
+  setDeleteFileControlsLocked(true);
+
+  try {
+    const res = await fetch(`/api/files?path=${encodeURIComponent(relPath)}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Deletion failed (HTTP ${res.status})`);
+    }
+
+    setDeleteFileControlsLocked(false);
+    closeDeleteFileModal();
+
+    const freedMsg = data.freed_bytes > 0 ? ` (freed ${data.formatted_freed})` : '';
+    showToast(`Deleted ${data.name}${freedMsg}`, 'success');
+
+    loadFiles(state.currentFilesPath || '');
+    loadStatus();
+    if (data.registry_updated) {
+      loadConfig();
+    }
+  } catch (e) {
+    setDeleteFileControlsLocked(false);
+    showDeleteFileError(e.message);
+    showToast(`Error deleting item: ${e.message}`, 'error');
+  }
+}
+
 // ============================================================================
 // Card Overflow Menu (⋮)
 // ============================================================================
@@ -6803,6 +7283,12 @@ function initCardMoreMenuListeners() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeAllCardMoreMenus();
+      if (document.getElementById('modal-delete-app')?.classList.contains('open')) {
+        closeDeleteAppModal();
+      }
+      if (document.getElementById('modal-delete-file')?.classList.contains('open')) {
+        closeDeleteFileModal();
+      }
     }
   });
 }
