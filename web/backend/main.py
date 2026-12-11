@@ -20,7 +20,7 @@ from typing import Any
 import urllib.parse
 import uuid
 
-from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi import Body, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
@@ -179,6 +179,13 @@ class EmailSettingsRequest(BaseModel):
 class TestEmailRequest(BaseModel):
     email_config: dict[str, Any] | None = None
     recipient: str | None = None
+
+
+class DeleteAppRequest(BaseModel):
+    delete_config: bool = True
+    delete_patched: bool = False
+    delete_original: bool = False
+    delete_options: bool = False
 
 
 def format_bytes(bytes_count: int) -> str:
@@ -623,12 +630,104 @@ async def toggle_app(req: AppToggleRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/api/config/app/{package}/artifacts")
+async def get_app_artifacts(package: str) -> dict[str, Any]:
+    """Returns disk usage and counts for a package's original, patched, and options artifacts."""
+    pkg = _validate_package_name(package)
+    stats = config_manager.get_package_artifact_stats(pkg)
+    for key in ("original", "patched", "options"):
+        section = stats[key]
+        section["formatted_size"] = format_bytes(section["total_bytes"])
+    return {
+        "package": pkg,
+        "pipeline_running": runner.is_running or mutex.get_active_lock() is not None,
+        **stats,
+    }
+
+
 @app.delete("/api/config/app/{package}")
-async def delete_app(package: str) -> dict[str, Any]:
-    success = config_manager.delete_app(package)
-    if not success:
-        raise HTTPException(status_code=404, detail="App package not found in config.")
-    return {"status": "success", "package": package}
+async def delete_app(
+    package: str,
+    request: Request,
+    req: DeleteAppRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    pkg = _validate_package_name(package)
+    if runner.is_running or mutex.get_active_lock() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot remove an app while a patching pipeline run is active.",
+        )
+
+    opts = req or DeleteAppRequest()
+    if not (opts.delete_config or opts.delete_patched or opts.delete_original or opts.delete_options):
+        raise HTTPException(status_code=400, detail="No deletion targets selected.")
+
+    config_removed = False
+    if opts.delete_config:
+        config_removed = config_manager.delete_app(pkg)
+        if not config_removed:
+            raise HTTPException(status_code=404, detail="App package not found in config.")
+
+    run_state_res = {"package_run_removed": False, "last_report_updated": False}
+    if opts.delete_config or opts.delete_patched:
+        run_state_res = config_manager.cleanup_package_run_state(pkg)
+
+    freed_bytes = 0
+    removed: dict[str, bool] = {
+        "config": config_removed,
+        "run_state": run_state_res["package_run_removed"] or run_state_res["last_report_updated"],
+        "patched_files": False,
+        "patched_registry": False,
+        "feeds_rebuilt": False,
+        "original_files": False,
+        "options_files": False,
+    }
+
+    if opts.delete_patched:
+        patched_existed, patched_freed = config_manager.delete_package_dir(
+            config_manager.resolve_patched_root(), pkg
+        )
+        freed_bytes += patched_freed
+        removed["patched_files"] = patched_existed
+        removed["patched_registry"] = config_manager.remove_package_from_patched_json(pkg)
+
+        state_dir = config_manager.STATE_DIR
+        patched_json = config_manager.PATCHED_JSON_PATH
+        if patched_json.is_file():
+            try:
+                scripts_dir = str(PROJECT_ROOT / "scripts")
+                if scripts_dir not in sys.path:
+                    sys.path.insert(0, scripts_dir)
+                import manager
+                base_url = _get_base_url(request)
+                manager.build_all_jsons(state_dir, patched_json, base_url)
+                removed["feeds_rebuilt"] = True
+            except Exception as e:
+                logger.error(f"Error rebuilding Obtainium/FDroid JSONs after removing {pkg}: {e}")
+
+        global _last_storage_stats, _last_storage_stats_time
+        _last_storage_stats = {}
+        _last_storage_stats_time = 0.0
+
+    if opts.delete_original:
+        orig_existed, orig_freed = config_manager.delete_package_dir(
+            config_manager.resolve_original_root(), pkg
+        )
+        freed_bytes += orig_freed
+        removed["original_files"] = orig_existed
+
+    if opts.delete_options:
+        opt_res = config_manager.cleanup_package_options(pkg)
+        freed_bytes += opt_res["freed_bytes"]
+        removed["options_files"] = opt_res["dir_removed"] or opt_res["checksums_updated"]
+
+    return {
+        "status": "success",
+        "package": pkg,
+        "removed": removed,
+        "freed_bytes": freed_bytes,
+        "formatted_freed": format_bytes(freed_bytes),
+    }
 
 
 @app.get("/api/config/repos")
@@ -1232,17 +1331,9 @@ _catalog_compat_cache: dict[str, Any] = {"mtime": 0.0, "versions": {}}
 
 def _resolve_original_root() -> Path:
     """Resolves the unpatched original APK root directory from config.yaml or default."""
-    rel_or_abs = Path("apps/original")
-    try:
-        _, data = config_manager.load_config_raw()
-        raw_loc = data.get("unpatched_app_location")
-        if raw_loc and str(raw_loc).strip():
-            rel_or_abs = Path(str(raw_loc).strip())
-    except Exception:
-        pass
-    resolved = rel_or_abs if rel_or_abs.is_absolute() else (PROJECT_ROOT / rel_or_abs)
+    resolved = config_manager.resolve_original_root()
     resolved.mkdir(parents=True, exist_ok=True)
-    return resolved.resolve()
+    return resolved
 
 
 def _validate_package_name(package_name: str) -> str:

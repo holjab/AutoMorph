@@ -29,7 +29,9 @@ if (PROJECT_ROOT / ".env").is_file():
 
 CONFIG_PATH = PROJECT_ROOT / "tools" / "automorph-data" / "config.yaml"
 BACKUP_PATH = CONFIG_PATH.parent / "config.yaml.bak"
+ORIGINAL_DIR = PROJECT_ROOT / "apps" / "original"
 PATCHED_DIR = PROJECT_ROOT / "apps" / "patched"
+OPTIONS_DIR = CONFIG_PATH.parent / "options"
 STATE_DIR = PROJECT_ROOT / "tools" / "automorph-data" / "state"
 PATCHED_JSON_PATH = STATE_DIR / "patched.json"
 
@@ -1106,6 +1108,219 @@ def delete_app(package: str) -> bool:
     del lines[start_idx:end_idx]
     save_raw_lines(lines)
     return True
+
+
+def _resolve_app_storage_root(config_key: str, default_dir: Path) -> Path:
+    """Resolves a package storage directory from config.yaml, falling back to default_dir."""
+    target = default_dir
+    try:
+        _, data = load_config_raw()
+        raw_loc = data.get(config_key) if isinstance(data, dict) else None
+        if raw_loc and str(raw_loc).strip():
+            candidate = Path(str(raw_loc).strip())
+            target = candidate if candidate.is_absolute() else (PROJECT_ROOT / candidate)
+    except Exception:
+        pass
+    return target.resolve()
+
+
+def resolve_original_root() -> Path:
+    """Resolves the configured unpatched/original APK directory."""
+    return _resolve_app_storage_root("unpatched_app_location", ORIGINAL_DIR)
+
+
+def resolve_patched_root() -> Path:
+    """Resolves the configured patched APK directory."""
+    return _resolve_app_storage_root("patched_app_location", PATCHED_DIR)
+
+
+def _safe_package_subdir(root_dir: Path, package: str) -> Path:
+    """Resolves `<root_dir>/<package>` and guarantees it stays strictly inside `root_dir`."""
+    cleaned = package.strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise ValueError(f"Invalid package name: '{package}'")
+    root_resolved = root_dir.resolve()
+    candidate = (root_resolved / cleaned).resolve()
+    candidate.relative_to(root_resolved)
+    if candidate == root_resolved:
+        raise ValueError(f"Invalid package subdir for '{package}'")
+    return candidate
+
+
+def _dir_stats(directory: Path) -> tuple[int, int]:
+    """Returns `(file_count, total_bytes)` for all files under `directory`."""
+    if not directory.is_dir():
+        return 0, 0
+    file_count = 0
+    total_bytes = 0
+    for entry in directory.rglob("*"):
+        try:
+            if entry.is_file():
+                file_count += 1
+                total_bytes += entry.stat().st_size
+        except OSError:
+            pass
+    return file_count, total_bytes
+
+
+def is_app_configured(package: str) -> bool:
+    """Returns True if `package` has an active or commented block in config.yaml."""
+    package = package.strip()
+    if not CONFIG_PATH.is_file():
+        return False
+    with CONFIG_PATH.open("r", encoding="utf-8") as f:
+        lines = f.readlines()
+    _, _, blocks = _find_apps_blocks(lines)
+    return any(b["package"] == package for b in blocks)
+
+
+def get_package_artifact_stats(package: str) -> dict[str, Any]:
+    """Inspects on-disk artifacts and state entries belonging to a single package."""
+    orig_dir = _safe_package_subdir(resolve_original_root(), package)
+    patched_dir = _safe_package_subdir(resolve_patched_root(), package)
+    opts_dir = _safe_package_subdir(OPTIONS_DIR, package)
+
+    orig_count, orig_bytes = _dir_stats(orig_dir)
+    patched_count, patched_bytes = _dir_stats(patched_dir)
+    opts_count, opts_bytes = _dir_stats(opts_dir)
+
+    registry = load_patched_registry()
+    in_patched_registry = package in registry
+
+    pkg_run_file = STATE_DIR / "package_runs" / f"{package}.json"
+    has_run_state = pkg_run_file.is_file()
+
+    return {
+        "config": {
+            "exists": is_app_configured(package),
+            "has_run_state": has_run_state,
+        },
+        "original": {
+            "exists": orig_dir.is_dir(),
+            "file_count": orig_count,
+            "total_bytes": orig_bytes,
+        },
+        "patched": {
+            "exists": patched_dir.is_dir() or in_patched_registry,
+            "dir_exists": patched_dir.is_dir(),
+            "in_registry": in_patched_registry,
+            "file_count": patched_count,
+            "total_bytes": patched_bytes,
+        },
+        "options": {
+            "exists": opts_dir.is_dir(),
+            "file_count": opts_count,
+            "total_bytes": opts_bytes,
+        },
+        "has_run_state": has_run_state,
+    }
+
+
+def delete_package_dir(root_dir: Path, package: str) -> tuple[bool, int]:
+    """Deletes `<root_dir>/<package>` if present and returns `(existed, freed_bytes)`."""
+    target = _safe_package_subdir(root_dir, package)
+    if not target.exists():
+        return False, 0
+    _, freed_bytes = _dir_stats(target)
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        freed_bytes = target.stat().st_size
+        target.unlink(missing_ok=True)
+    return True, freed_bytes
+
+
+def remove_package_from_patched_json(package: str) -> bool:
+    """Removes `package` from patched.json if present. Returns True if modified."""
+    target = PATCHED_JSON_PATH
+    if not target.is_file():
+        alt = PROJECT_ROOT / "tools" / "state" / "patched.json"
+        if alt.is_file():
+            target = alt
+        else:
+            return False
+
+    try:
+        with target.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        logger.warning(f"Failed reading {target} for removal of {package}: {e}")
+        return False
+
+    if not isinstance(data, dict) or package not in data:
+        return False
+
+    data.pop(package, None)
+    with target.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    return True
+
+
+def cleanup_package_run_state(package: str) -> dict[str, bool]:
+    """Removes per-package run report and prunes stale entries from last_run_report.json."""
+    pkg_run_removed = False
+    last_report_updated = False
+
+    pkg_run_file = STATE_DIR / "package_runs" / f"{package}.json"
+    if pkg_run_file.is_file():
+        try:
+            pkg_run_file.unlink()
+            pkg_run_removed = True
+        except OSError as e:
+            logger.warning(f"Failed removing {pkg_run_file}: {e}")
+
+    last_report_file = STATE_DIR / "logs" / "last_run_report.json"
+    if last_report_file.is_file():
+        try:
+            with last_report_file.open("r", encoding="utf-8") as f:
+                rep = json.load(f)
+            if isinstance(rep, dict):
+                changed = False
+                for section in ("success", "failures"):
+                    bucket = rep.get(section)
+                    if isinstance(bucket, dict) and package in bucket:
+                        bucket.pop(package, None)
+                        changed = True
+                if changed:
+                    with last_report_file.open("w", encoding="utf-8") as f:
+                        json.dump(rep, f, indent=2)
+                    last_report_updated = True
+        except Exception as e:
+            logger.warning(f"Failed pruning {package} from {last_report_file}: {e}")
+
+    return {
+        "package_run_removed": pkg_run_removed,
+        "last_report_updated": last_report_updated,
+    }
+
+
+def cleanup_package_options(package: str) -> dict[str, Any]:
+    """Deletes `options/<package>` and removes matching keys from options_checksum.json."""
+    dir_removed, freed_bytes = delete_package_dir(OPTIONS_DIR, package)
+    checksums_updated = False
+
+    checksum_file = STATE_DIR / "options_checksum.json"
+    if checksum_file.is_file():
+        try:
+            with checksum_file.open("r", encoding="utf-8") as f:
+                checksums = json.load(f)
+            if isinstance(checksums, dict):
+                prefix = f"{package}/"
+                to_delete = [k for k in checksums if isinstance(k, str) and k.startswith(prefix)]
+                if to_delete:
+                    for k in to_delete:
+                        checksums.pop(k, None)
+                    with checksum_file.open("w", encoding="utf-8") as f:
+                        json.dump(checksums, f, indent=2, sort_keys=True)
+                    checksums_updated = True
+        except Exception as e:
+            logger.warning(f"Failed pruning {package} from {checksum_file}: {e}")
+
+    return {
+        "dir_removed": dir_removed,
+        "freed_bytes": freed_bytes,
+        "checksums_updated": checksums_updated,
+    }
 
 
 def get_patch_repos() -> list[str]:

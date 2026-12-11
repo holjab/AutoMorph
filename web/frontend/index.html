@@ -1979,11 +1979,119 @@
     </div>
   </div>
 
+  <!-- ========================================================================
+       MODAL 8: Remove App & Artifact Cleanup Confirmation
+       ======================================================================== -->
+  <div id="modal-delete-app" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 520px; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 10px;">
+          <span class="material-symbols-rounded" style="color: var(--color-danger); font-size: 24px;">delete_forever</span>
+          <div>
+            <div id="delete-modal-app-name" style="font-size: 1rem; font-weight: 700;">Remove App</div>
+            <div id="delete-modal-pkg-name" style="font-size: 0.75rem; color: var(--text-dim); font-weight: 400; font-family: var(--font-mono);">com.example</div>
+          </div>
+        </div>
+        <button id="btn-delete-modal-close-x" class="btn btn-secondary btn-icon-only btn-sm" aria-label="Close modal" type="button">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="modal-scroll-body" style="padding: 20px 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px;">
+        <p style="font-size: 0.8125rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
+          Select which items to permanently delete for <strong id="delete-modal-pkg-inline" style="color: var(--text-main);">this app</strong>:
+        </p>
+
+        <!-- Active Pipeline Warning -->
+        <div id="delete-pipeline-warning" class="hidden" style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 0.8125rem; color: var(--color-warning); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="font-size: 18px; flex-shrink: 0; margin-top: 1px;">warning</span>
+          <span>A patching pipeline run is currently active. Wait for it to finish before deleting app data.</span>
+        </div>
+
+        <!-- Error Banner -->
+        <div id="delete-error-box" class="hidden" style="font-size: 0.8125rem; padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--color-danger); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="font-size: 18px; flex-shrink: 0;">error</span>
+          <span id="delete-error-text" style="word-break: break-word;"></span>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 10px;">
+          <!-- Option 1: App Configuration & Run History -->
+          <label id="del-row-config" style="display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer; user-select: none;">
+            <input type="checkbox" id="del-opt-config" checked style="accent-color: var(--color-danger); width: 16px; height: 16px; margin-top: 2px; cursor: pointer; flex-shrink: 0;">
+            <div style="flex: 1; min-width: 0;">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">App Configuration &amp; Run History</span>
+                <span id="del-meta-config" style="font-size: 0.75rem; font-family: var(--font-mono); color: var(--text-dim);">Checking...</span>
+              </div>
+              <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 3px; line-height: 1.4;">
+                Remove from <code>config.yaml</code> and clear per-app run history. Uncheck to keep the app configured and only purge selected files below.
+              </div>
+            </div>
+          </label>
+
+          <!-- Option 2: Patched APKs & Repository Feed -->
+          <label id="del-row-patched" style="display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer; user-select: none;">
+            <input type="checkbox" id="del-opt-patched" checked style="accent-color: var(--color-danger); width: 16px; height: 16px; margin-top: 2px; cursor: pointer; flex-shrink: 0;">
+            <div style="flex: 1; min-width: 0;">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">Patched APKs &amp; Repository Feed</span>
+                <span id="del-meta-patched" style="font-size: 0.75rem; font-family: var(--font-mono); color: var(--text-dim);">Checking...</span>
+              </div>
+              <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 3px; line-height: 1.4;">
+                Delete files in <code>apps/patched/</code>, remove from <code>patched.json</code>, and update Obtainium / F-Droid feeds.
+              </div>
+            </div>
+          </label>
+
+          <!-- Option 2: Original / Base APKs -->
+          <label id="del-row-original" style="display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer; user-select: none;">
+            <input type="checkbox" id="del-opt-original" checked style="accent-color: var(--color-danger); width: 16px; height: 16px; margin-top: 2px; cursor: pointer; flex-shrink: 0;">
+            <div style="flex: 1; min-width: 0;">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">Original / Base APKs</span>
+                <span id="del-meta-original" style="font-size: 0.75rem; font-family: var(--font-mono); color: var(--text-dim);">Checking...</span>
+              </div>
+              <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 3px; line-height: 1.4;">
+                Delete downloaded or manually uploaded base packages in <code>apps/original/</code>.
+              </div>
+            </div>
+          </label>
+
+          <!-- Option 3: Saved Patch Options -->
+          <label id="del-row-options" style="display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer; user-select: none;">
+            <input type="checkbox" id="del-opt-options" style="accent-color: var(--color-danger); width: 16px; height: 16px; margin-top: 2px; cursor: pointer; flex-shrink: 0;">
+            <div style="flex: 1; min-width: 0;">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">Saved Patch Options</span>
+                <span id="del-meta-options" style="font-size: 0.75rem; font-family: var(--font-mono); color: var(--text-dim);">Checking...</span>
+              </div>
+              <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 3px; line-height: 1.4;">
+                Delete customized patch selections and option files in <code>options/</code>. Uncheck to keep them if you plan to re-add this app later.
+              </div>
+            </div>
+          </label>
+        </div>
+
+        <div style="font-size: 0.75rem; color: var(--text-dim); line-height: 1.4;">
+          Shared patch bundles, Morphe catalog, and <code>config.yaml.bak</code> are never deleted.
+        </div>
+      </div>
+
+      <div class="modal-footer" style="padding: 14px 24px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: flex-end; align-items: center; gap: 10px;">
+        <button id="btn-delete-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+        <button id="btn-delete-confirm" class="btn btn-danger btn-sm" type="button">
+          <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+          <span>Delete Selected</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container" style="position: fixed; bottom: 24px; right: 24px; display: flex; flex-direction: column; gap: 8px; z-index: 200;"></div>
 
   <!-- Script logic -->
   <script src="js/qrcode.min.js"></script>
-  <script src="js/app.js?v=4.8"></script>
+  <script src="js/app.js?v=4.10"></script>
 </body>
 </html>
