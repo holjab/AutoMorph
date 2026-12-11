@@ -1256,6 +1256,101 @@ def remove_package_from_patched_json(package: str) -> bool:
     return True
 
 
+def _load_patched_json_target() -> tuple[Path | None, dict[str, Any]]:
+    """Returns `(path, parsed_dict)` for patched.json if present."""
+    target = PATCHED_JSON_PATH
+    if not target.is_file():
+        alt = PROJECT_ROOT / "tools" / "state" / "patched.json"
+        if alt.is_file():
+            target = alt
+        else:
+            return None, {}
+    try:
+        with target.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        return target, (data if isinstance(data, dict) else {})
+    except Exception as e:
+        logger.warning(f"Failed reading {target}: {e}")
+        return target, {}
+
+
+def get_patched_path_impact(rel_parts: tuple[str, ...], target_path: Path) -> list[dict[str, str]]:
+    """
+    Determines which `(package, version)` entries in `patched.json` are backed by
+    a relative path inside `apps/patched/` (e.g. `<pkg>`, `<pkg>/<ver>`, or `<pkg>/<ver>/<apk>`).
+    """
+    if not rel_parts:
+        return []
+    _, registry = _load_patched_json_target()
+    pkg = rel_parts[0]
+    versions = registry.get(pkg)
+    if not isinstance(versions, dict) or not versions:
+        return []
+
+    affected: list[dict[str, str]] = []
+    if len(rel_parts) == 1:
+        for ver in versions.keys():
+            affected.append({"package": pkg, "version": str(ver)})
+        return affected
+
+    ver_part = rel_parts[1]
+    if len(rel_parts) == 2:
+        if ver_part in versions:
+            affected.append({"package": pkg, "version": ver_part})
+        return affected
+
+    # File or nested path inside `<pkg>/<ver>/...`
+    if target_path.is_file():
+        resolved_target = target_path.resolve()
+        for ver_name, info in versions.items():
+            if not isinstance(info, dict):
+                continue
+            file_info = info.get("file", {}) if isinstance(info.get("file"), dict) else {}
+            loc_str = str(file_info.get("location") or info.get("location") or "")
+            file_name = str(file_info.get("file_name") or "")
+            matches_loc = False
+            if loc_str:
+                try:
+                    matches_loc = Path(loc_str).resolve() == resolved_target
+                except OSError:
+                    matches_loc = False
+            matches_rel = (str(ver_name) == ver_part and file_name == target_path.name)
+            if matches_loc or matches_rel:
+                affected.append({"package": pkg, "version": str(ver_name)})
+    return affected
+
+
+def remove_versions_from_patched_json(affected: list[dict[str, str]]) -> tuple[bool, list[str]]:
+    """
+    Removes specific `{package, version}` entries from `patched.json`, popping any
+    package whose versions dict becomes empty. Returns `(modified, emptied_packages)`.
+    """
+    if not affected:
+        return False, []
+    target, data = _load_patched_json_target()
+    if target is None or not data:
+        return False, []
+
+    modified = False
+    emptied_packages: list[str] = []
+    for item in affected:
+        pkg = item.get("package", "")
+        ver = item.get("version", "")
+        pkg_versions = data.get(pkg)
+        if isinstance(pkg_versions, dict) and ver in pkg_versions:
+            pkg_versions.pop(ver, None)
+            modified = True
+            if not pkg_versions:
+                data.pop(pkg, None)
+                if pkg not in emptied_packages:
+                    emptied_packages.append(pkg)
+
+    if modified:
+        with target.open("w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    return modified, emptied_packages
+
+
 def cleanup_package_run_state(package: str) -> dict[str, bool]:
     """Removes per-package run report and prunes stale entries from last_run_report.json."""
     pkg_run_removed = False

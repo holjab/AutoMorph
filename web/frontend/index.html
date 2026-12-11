@@ -2087,11 +2087,83 @@
     </div>
   </div>
 
+  <!-- ========================================================================
+       MODAL 9: Delete File or Directory in Browse APKs
+       ======================================================================== -->
+  <div id="modal-delete-file" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 480px; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 10px;">
+          <span class="material-symbols-rounded" style="color: var(--color-danger); font-size: 24px;">delete_forever</span>
+          <div>
+            <div id="delete-file-modal-title" style="font-size: 1rem; font-weight: 700;">Delete Item</div>
+            <div id="delete-file-modal-path" style="font-size: 0.75rem; color: var(--text-dim); font-weight: 400; font-family: var(--font-mono); word-break: break-all;">apps/patched/...</div>
+          </div>
+        </div>
+        <button id="btn-delete-file-close-x" class="btn btn-secondary btn-icon-only btn-sm" aria-label="Close modal" type="button">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="modal-scroll-body" style="padding: 20px 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px;">
+        <p id="delete-file-modal-summary" style="font-size: 0.8125rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
+          This item will be permanently deleted from disk.
+        </p>
+
+        <!-- Active Pipeline Warning -->
+        <div id="delete-file-pipeline-warning" class="hidden" style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 0.8125rem; color: var(--color-warning); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="font-size: 18px; flex-shrink: 0; margin-top: 1px;">warning</span>
+          <span>A patching pipeline run is currently active. Wait for it to finish before deleting patched files.</span>
+        </div>
+
+        <!-- Error Banner -->
+        <div id="delete-file-error-box" class="hidden" style="font-size: 0.8125rem; padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--color-danger); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="font-size: 18px; flex-shrink: 0;">error</span>
+          <span id="delete-file-error-text" style="word-break: break-word;"></span>
+        </div>
+
+        <!-- Details Summary Card -->
+        <div style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; font-size: 0.8125rem;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+            <span style="color: var(--text-dim);">Type</span>
+            <span id="delete-file-type" style="color: var(--text-main); font-weight: 600;">Checking...</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+            <span style="color: var(--text-dim);">Contents</span>
+            <button id="btn-delete-file-expand" class="patch-count-btn" type="button" aria-expanded="false" aria-controls="delete-file-list" title="Show files" disabled style="font-family: var(--font-mono); font-size: 0.8125rem; color: var(--text-main); padding: 0; margin-right: 0; pointer-events: none;">
+              <span id="delete-file-contents">Checking...</span>
+              <span id="delete-file-expand-icon" class="material-symbols-rounded chevron hidden" style="color: var(--text-dim);">expand_more</span>
+            </button>
+          </div>
+          <div id="delete-file-list" class="hidden" style="max-height: 170px; overflow-y: auto; border-top: 1px solid var(--border-subtle); border-bottom: 1px solid var(--border-subtle); padding: 8px 0; display: flex; flex-direction: column; gap: 6px;"></div>
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+            <span style="color: var(--text-dim);">Disk Size</span>
+            <span id="delete-file-size" style="color: var(--text-main); font-family: var(--font-mono); font-weight: 600;">Checking...</span>
+          </div>
+        </div>
+
+        <!-- Feed Sync Notice -->
+        <div id="delete-file-feed-notice" class="hidden" style="background: rgba(32, 207, 206, 0.08); border: 1px solid rgba(32, 207, 206, 0.3); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 0.8125rem; color: var(--text-muted); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="color: var(--primary-cyan); font-size: 18px; flex-shrink: 0; margin-top: 1px;">sync</span>
+          <span id="delete-file-feed-text"></span>
+        </div>
+      </div>
+
+      <div class="modal-footer" style="padding: 14px 24px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: flex-end; align-items: center; gap: 10px;">
+        <button id="btn-delete-file-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+        <button id="btn-delete-file-confirm" class="btn btn-danger btn-sm" type="button">
+          <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+          <span>Delete</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container" style="position: fixed; bottom: 24px; right: 24px; display: flex; flex-direction: column; gap: 8px; z-index: 200;"></div>
 
   <!-- Script logic -->
   <script src="js/qrcode.min.js"></script>
-  <script src="js/app.js?v=4.10"></script>
+  <script src="js/app.js?v=4.13"></script>
 </body>
 </html>

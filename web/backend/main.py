@@ -630,6 +630,31 @@ async def toggle_app(req: AppToggleRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _rebuild_feeds_and_invalidate_cache(base_url: str) -> bool:
+    """Rebuilds index-v2.json and obtainium-export.json from patched.json and clears storage cache."""
+    global _last_storage_stats, _last_storage_stats_time
+    _last_storage_stats = {}
+    _last_storage_stats_time = 0.0
+
+    state_dir = config_manager.STATE_DIR
+    patched_json = config_manager.PATCHED_JSON_PATH
+    if not patched_json.is_file():
+        return False
+
+    try:
+        scripts_dir = PROJECT_ROOT / "scripts"
+        if not scripts_dir.is_dir():
+            scripts_dir = Path(__file__).resolve().parent.parent.parent / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import manager
+        manager.build_all_jsons(state_dir, patched_json, base_url)
+        return True
+    except Exception as e:
+        logger.error(f"Error rebuilding Obtainium/FDroid JSONs: {e}")
+        return False
+
+
 @app.get("/api/config/app/{package}/artifacts")
 async def get_app_artifacts(package: str) -> dict[str, Any]:
     """Returns disk usage and counts for a package's original, patched, and options artifacts."""
@@ -690,24 +715,7 @@ async def delete_app(
         freed_bytes += patched_freed
         removed["patched_files"] = patched_existed
         removed["patched_registry"] = config_manager.remove_package_from_patched_json(pkg)
-
-        state_dir = config_manager.STATE_DIR
-        patched_json = config_manager.PATCHED_JSON_PATH
-        if patched_json.is_file():
-            try:
-                scripts_dir = str(PROJECT_ROOT / "scripts")
-                if scripts_dir not in sys.path:
-                    sys.path.insert(0, scripts_dir)
-                import manager
-                base_url = _get_base_url(request)
-                manager.build_all_jsons(state_dir, patched_json, base_url)
-                removed["feeds_rebuilt"] = True
-            except Exception as e:
-                logger.error(f"Error rebuilding Obtainium/FDroid JSONs after removing {pkg}: {e}")
-
-        global _last_storage_stats, _last_storage_stats_time
-        _last_storage_stats = {}
-        _last_storage_stats_time = 0.0
+        removed["feeds_rebuilt"] = _rebuild_feeds_and_invalidate_cache(_get_base_url(request))
 
     if opts.delete_original:
         orig_existed, orig_freed = config_manager.delete_package_dir(
@@ -1059,6 +1067,134 @@ async def api_list_patched_files(path: str = "") -> dict[str, Any]:
         "total_bytes": total_bytes,
         "formatted_total_bytes": format_bytes(total_bytes),
         "apk_count": apk_count,
+    }
+
+
+def _resolve_patched_target(path: str) -> tuple[Path, Path, tuple[str, ...]]:
+    """Validates and resolves a non-root relative path inside `apps/patched/`."""
+    patched_root = config_manager.resolve_patched_root()
+    cleaned = path.strip().strip("/")
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Target path cannot be empty or root.")
+    target_path = (patched_root / cleaned).resolve()
+    try:
+        rel = target_path.relative_to(patched_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if target_path == patched_root:
+        raise HTTPException(status_code=400, detail="Cannot delete root patched directory.")
+    if not target_path.exists():
+        raise HTTPException(status_code=404, detail="File or directory not found.")
+    return patched_root, target_path, rel.parts
+
+
+def _summarize_patched_target(target_path: Path, rel_parts: tuple[str, ...]) -> dict[str, Any]:
+    """Computes recursive file/dir counts, size, file entries, and patched.json feed impact."""
+    is_dir = target_path.is_dir()
+    file_count = 0
+    dir_count = 0
+    total_bytes = 0
+    files_list: list[dict[str, Any]] = []
+
+    if is_dir:
+        for entry in target_path.rglob("*"):
+            try:
+                if entry.is_dir():
+                    dir_count += 1
+                elif entry.is_file():
+                    sz = entry.stat().st_size
+                    file_count += 1
+                    total_bytes += sz
+                    files_list.append({
+                        "path": entry.relative_to(target_path).as_posix(),
+                        "name": entry.name,
+                        "size": sz,
+                        "formatted_size": format_bytes(sz),
+                    })
+            except OSError:
+                pass
+        files_list.sort(key=lambda item: item["path"].lower())
+    else:
+        file_count = 1
+        try:
+            total_bytes = target_path.stat().st_size
+        except OSError:
+            total_bytes = 0
+        files_list.append({
+            "path": target_path.name,
+            "name": target_path.name,
+            "size": total_bytes,
+            "formatted_size": format_bytes(total_bytes),
+        })
+
+    max_entries = 200
+    files_truncated = len(files_list) > max_entries
+    if files_truncated:
+        files_list = files_list[:max_entries]
+
+    affected_versions = config_manager.get_patched_path_impact(rel_parts, target_path)
+    return {
+        "path": "/".join(rel_parts),
+        "name": target_path.name,
+        "is_dir": is_dir,
+        "file_count": file_count,
+        "dir_count": dir_count,
+        "total_bytes": total_bytes,
+        "formatted_size": format_bytes(total_bytes),
+        "files": files_list,
+        "files_truncated": files_truncated,
+        "affected_versions": affected_versions,
+    }
+
+
+@app.get("/api/files/info")
+async def api_get_patched_item_info(path: str) -> dict[str, Any]:
+    """Returns recursive file counts, total size, and feed impact for a file/dir in apps/patched/."""
+    _, target_path, rel_parts = _resolve_patched_target(path)
+    info = _summarize_patched_target(target_path, rel_parts)
+    info["pipeline_running"] = runner.is_running or mutex.get_active_lock() is not None
+    return info
+
+
+@app.delete("/api/files")
+async def api_delete_patched_item(request: Request, path: str) -> dict[str, Any]:
+    """Deletes a file or directory inside apps/patched/ and syncs patched.json & repo feeds."""
+    if runner.is_running or mutex.get_active_lock() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete patched files while a patching pipeline run is active.",
+        )
+
+    _, target_path, rel_parts = _resolve_patched_target(path)
+    info = _summarize_patched_target(target_path, rel_parts)
+
+    if info["is_dir"]:
+        shutil.rmtree(target_path)
+    else:
+        target_path.unlink()
+
+    affected = info["affected_versions"]
+    registry_updated, emptied_pkgs = config_manager.remove_versions_from_patched_json(affected)
+    for pkg in emptied_pkgs:
+        config_manager.cleanup_package_run_state(pkg)
+
+    feeds_rebuilt = False
+    if registry_updated:
+        feeds_rebuilt = _rebuild_feeds_and_invalidate_cache(_get_base_url(request))
+    else:
+        global _last_storage_stats, _last_storage_stats_time
+        _last_storage_stats = {}
+        _last_storage_stats_time = 0.0
+
+    return {
+        "status": "deleted",
+        "path": info["path"],
+        "name": info["name"],
+        "is_dir": info["is_dir"],
+        "freed_bytes": info["total_bytes"],
+        "formatted_freed": info["formatted_size"],
+        "registry_updated": registry_updated,
+        "feeds_rebuilt": feeds_rebuilt,
     }
 
 
