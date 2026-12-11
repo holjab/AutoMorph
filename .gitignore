@@ -35,6 +35,7 @@ scripts/testing
 setup.txt
 test_email.html
 *test_email*
+compose.dev.yaml
 
 # Whitelist
 !tools/automorph-data/app_sources.yaml
@@ -44,3 +45,6 @@ node_modules/
 test-results/
 playwright-report/
 .playwright/
+
+MIGRATION_CLEANUP_V1.md
+MIGRATION_WEB_V1.md

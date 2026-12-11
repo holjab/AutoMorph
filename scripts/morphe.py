@@ -5,7 +5,6 @@ import requests
 import hashlib
 import subprocess
 import urllib.parse
-import time
 from pathlib import Path
 import logging
 from datetime import datetime
@@ -14,55 +13,66 @@ logger = logging.getLogger(__name__)
 
 class Morphe:
 
-    def __init__(self, project_root: Path, original_dir: Path, patched_dir: Path, architecture: str, detailed_app_list: dict[str, dict], repo_details: dict[str, dict], low_spec_mode: bool, force: bool, base_url: str) -> None:
+    def __init__(self, project_root: Path, original_dir: Path, detailed_app_list: dict[str, dict], repo_details: dict[str, dict], low_spec_mode: bool, force: bool, base_url: str, patched_data: dict[str, dict[str, dict]]) -> None:
         self.project_root = project_root
         self.repo_details = repo_details
-        self.arch = architecture
         self.low_spec_mode = low_spec_mode
-        self.detailed_patch_list = detailed_app_list
+        self.detailed_package_list = detailed_app_list
         self.force = force
         self.base_url = base_url
+        self.patched_data = patched_data
         
         self.options_dir = project_root / "tools" / "automorph-data" / "options"
         self.original_dir = original_dir
-        self.patched_dir = patched_dir
         self.state_dir = project_root / "tools" / "automorph-data" / "state" 
         self.morphe_location = project_root / "tools" / "morphe.jar"
         
         self.repo_versions_json = self.state_dir / "repo_versions.json"
         self.options_checksum_json = self.state_dir / "options_checksum.json"
 
-        self.repo_search: dict[str, set[str]] = {}
+        self.repo_search: dict[str, dict[str, set[str]]] = {}
         self.enabled_patches_per_app: dict[str, dict[str, dict[str, str]]]
 
-    def get_cached_repo(self, repo: str) -> Path | None:
+    def get_cached_repo(self, repo: str, channel: str, warn_missing: bool = True) -> Path | None:
         owner = self.repo_details[repo]['owner']
         repo_name = self.repo_details[repo]['repo_name']
         cached_repo_dir = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}"
 
         if not cached_repo_dir.is_dir():
-            logger.error(f"\n[!] Skipping options for '{owner}/{repo_name}': cache directory does not exist.")
+            if warn_missing:
+                logger.error(f"\n[!] Skipping options for '{owner}/{repo_name}': cache directory does not exist.")
             return None
 
-        cached_repo = next(cached_repo_dir.iterdir(), None)
-        
-        return cached_repo
+        pattern = re.compile(rf"^\d+(?:\.\d+)*_{re.escape(channel)}_.+\.mpp$")
+        for cached_repo in cached_repo_dir.glob("*.mpp"):
+            if pattern.match(cached_repo.name):
+                version = cached_repo.name.split("_", 1)[0]
+                self.repo_details[repo].setdefault('cached_repos', {})[channel] = {
+                    'location': cached_repo,
+                    'version': version                    
+                }
+                return cached_repo
+            
+        if warn_missing:
+            logger.warning(f" └── [!] No cached {channel} .mpp bundle found for '{owner}/{repo_name}'.")
+
+        return None
 
 #################################
 #             MAIN              #
 #################################
 
-    def package_req_main(self) -> tuple[dict[str, list[str]], dict] | None:
+    def package_req_main(self) -> tuple[dict[str, dict[str, dict]], dict] | None:
         self.repo_search = self.scan_updates()
 
         if self.force:
-            (package_name, details), = self.detailed_patch_list.items()
-            self.repo_search = dict.fromkeys(details["repos"], {package_name})
+            (package_name, details), = self.detailed_package_list.items()
+            self.repo_search = {repo: {ch: {package_name}} for repo, ch in details["repos"].items()}
         
         if not self.repo_search:
             logger.info("\n[✓] No updated option files or new/updated repos found.\n Exiting...")
             return None
-        
+
         enabled_patches_per_app, all_enabled_repos = self.options_main()
         package_version_req, enabled_patches_per_app_versions = self.get_patch_versions_main(enabled_patches_per_app, all_enabled_repos)
         return package_version_req, enabled_patches_per_app_versions
@@ -71,178 +81,280 @@ class Morphe:
 #    FIND NEW/UPDATED REPOS     #
 #################################
 
-    def scan_updates(self) -> dict[str, set[str]]:
+    def scan_updates(self) -> dict[str, dict[str, set[str]]]:
         new_repo_versions = self.find_repo_version()
+
+        if new_repo_versions is None:
+            return {}
+
         updated_repos = self.check_repo_update(new_repo_versions)
 
         if updated_repos:
             self.build_repo_cache(updated_repos)  
             self.write_repo_versions_json(new_repo_versions)
+        
+        for repo, details in self.repo_details.items():
+            for channel in details['channels']:
+                self.get_cached_repo(repo, channel, warn_missing=False)
+
+        for package in self.detailed_package_list:
+            if self.check_repo_version(package):
+                for repo, channel in self.detailed_package_list[package]['repos'].items():
+                    updated_repos.setdefault(repo, {}).setdefault(channel, set()).add(package)
 
         if all(repo in updated_repos for repo in self.repo_details):
             return updated_repos
         
         return self.check_options_change(updated_repos)
 
-    def find_repo_version(self) -> dict[str, list[str]] | None:
+    def find_repo_version(self) -> dict[str, dict[str, list[str]]] | None:
         repo_version = {}
+        token = os.getenv("GITHUB_TOKEN")
 
         for repo in self.repo_details:
             owner = self.repo_details[repo]['owner']
             repo_name = self.repo_details[repo]['repo_name']
-            repo_type = self.repo_details[repo]['repo_type']
 
             if not owner or not repo_name:
                 logger.error(f"Unable to find owner or repo of {repo}")
                 return None
 
-            if repo_type == 'github' or repo_type == 'gitlab':
-                headers = {
-                    "User-Agent": "MorpheUpdater",
-                    "Accept": "application/json",
-                }
+            self.make_api_urls(repo, token)
 
-            if repo_type == 'github':
-                api_url = f"https://api.github.com/repos/{owner}/{repo_name}/releases/latest"      
+            for api_url in self.repo_details[repo]['api_urls']:
+                try:
+                    headers = self.repo_details[repo]['headers']
+                    response = requests.get(api_url, headers=headers, timeout=10)
+                    if response.status_code == 200:
+                        if api_url.endswith("/latest"):
+                            version = re.findall(r"\d+", response.json().get("tag_name", ""))
+                            repo_version.setdefault(repo, {})['latest'] = version
+                            self.repo_details[repo]['channels']['latest'] = version
 
-                token = os.getenv("GITHUB_TOKEN")
-                if token:
-                    headers["Authorization"] = f"Bearer {token}"
+                        else:
+                            version = re.findall(r"\d+", js[0].get("tag_name", "")) if (js := response.json()) else []
+                            repo_version.setdefault(repo, {})['pre-release'] = version
+                            self.repo_details[repo]['channels']['pre-release'] = version
 
-            elif repo_type == 'gitlab':
-                project_path = urllib.parse.quote(f"{owner}/{repo_name}", safe="")
-                api_url = f"https://gitlab.com/api/v4/projects/{project_path}/releases/permalink/latest"
-            
-            else:
-                logger.warning(f" └── [✗] Unknown repo type: {repo_type} for {repo}")
-                continue
+                    elif response.status_code == 404:
+                        logger.warning(" └── [!] 404 error")
+                    response.raise_for_status()
 
-            self.repo_details[repo].update({'api_url': api_url, 'headers': headers}) 
-
-            try:
-                response = requests.get(api_url, headers=headers, timeout=10)
-                if response.status_code == 200:
-                    repo_version[repo] = re.findall(r"\d+", response.json().get("tag_name"))
-                    # repo_version[repo] = tuple(int(n) for n in re.findall(r"\d+", response.json().get("tag_name")))
-
-                elif response.status_code == 404:
-                    logger.warning(" └── [!] 404 error")
-                response.raise_for_status()
-
-            except requests.exceptions.RequestException as e:
-                logger.error(f" └── [!] Failed checking release for {owner}/{repo}: {e}")
+                except requests.exceptions.RequestException as e:
+                    logger.error(f" └── [!] Failed checking release for {owner}/{repo}: {e}")
 
         return repo_version
 
-    def check_repo_update(self, new_repo_versions: dict[str, list[str]]) -> dict[str, set[str]]:
+    def make_api_urls(self, repo: str, token: str | None) -> None:
+        owner = self.repo_details[repo]['owner']
+        repo_name = self.repo_details[repo]['repo_name']
+        repo_type = self.repo_details[repo]['repo_type']
+        repo_options = self.repo_details[repo]['channels']
+
+        if repo_type == 'github' or repo_type == 'gitlab':
+            headers = {
+                "User-Agent": "MorpheUpdater",
+                "Accept": "application/json",
+            }
+        else:
+            logger.warning(f" └── [✗] Unknown repo type: {repo_type} for {owner} - {repo_name}")
+            return            
+
+        if len(repo_options) == 1:
+            if 'latest' in repo_options:
+                if repo_type == 'github':
+                    api_urls = [f"https://api.github.com/repos/{owner}/{repo_name}/releases/latest"]
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+
+                else:
+                    project_path = urllib.parse.quote(f"{owner}/{repo_name}", safe="")
+                    api_urls = [f"https://gitlab.com/api/v4/projects/{project_path}/releases/permalink/latest"]
+            
+            elif 'pre-release' in repo_options:
+                if repo_type == 'github':
+                    api_urls = [f"https://api.github.com/repos/{owner}/{repo_name}/releases"]
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+
+                else:
+                    project_path = urllib.parse.quote(f"{owner}/{repo_name}", safe="")
+                    api_urls = [f"https://gitlab.com/api/v4/projects/{project_path}/releases"]
+        
+        else:
+            if repo_type == 'github':
+                api_urls = [
+                    f"https://api.github.com/repos/{owner}/{repo_name}/releases/latest",
+                    f"https://api.github.com/repos/{owner}/{repo_name}/releases"
+                ]
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+
+            else:
+                project_path = urllib.parse.quote(f"{owner}/{repo_name}", safe="")
+                api_urls = [
+                    f"https://gitlab.com/api/v4/projects/{project_path}/releases/permalink/latest",
+                    f"https://gitlab.com/api/v4/projects/{project_path}/releases"
+                ]
+
+        self.repo_details[repo].update({'api_urls': api_urls, 'headers': headers})
+
+    def check_repo_update(self, new_repo_versions: dict[str, dict[str, list[str]]]) -> dict[str, dict[str, set[str]]]:
         repo_search = {} 
 
         if self.repo_versions_json.is_file():
             logger.info("[*] Checking for repo updates...")
+
             with open(self.repo_versions_json, "r", encoding="utf-8") as f:
                 cached_data = json.load(f)
+                
                 for repo in self.repo_details:
                     owner = self.repo_details[repo]['owner']
+
                     if repo not in cached_data:
                         logger.info(f" └── [!] {owner} repo is new. Will add to updated repos list")
-                        repo_search[repo] = self.check_repo(repo)    
-                    elif repo not in new_repo_versions:
-                        logger.warning(f" └── [✗] {owner} repo missing from parsed versions. Skipping.")
-                    else:
-                        cached_version = tuple(int(n) for n in cached_data[repo])
-                        new_version = tuple(int(n) for n in new_repo_versions[repo])
+                        repo_search.setdefault(repo, {}).update(self.check_repo("new", repo))
+                        continue
 
-                        if new_version > cached_version:
-                            logger.info(f" └── [!] New repo version for {owner} repo. Will add to updated repos list.")
-                            repo_search[repo] = self.check_repo(repo)
-                        else:
-                            logger.info(f" └── [✓] Latest version of {owner} already used.") 
+                    if repo not in new_repo_versions:
+                        logger.warning(f" └── [✗] {owner} repo missing from parsed versions. Skipping.")
+                        continue
+
+                    for channel in self.repo_details[repo]['channels']:
+                        if channel not in cached_data[repo]:
+                            logger.info(f" └── [!] {owner} repo channel: {channel} is new. Will add to updated repos list")
+                            repo_search.setdefault(repo, {}).update(self.check_repo(channel, repo))
+                            continue
+
+                        cached_version = tuple(int(n) for n in cached_data[repo].get(channel, ""))
+                        new_version = tuple(int(n) for n in new_repo_versions[repo].get(channel, []))
+
+                        cached_mpp = self.get_cached_repo(repo, channel, warn_missing=False)
+
+                        if cached_mpp is None:
+                            logger.info(f" └── [!] Missing or legacy cached bundle for {owner} - {channel}. Will add to updated repos list.")
+                            repo_search.setdefault(repo, {}).update(self.check_repo(channel, repo))
+                            continue
+
+                        disk_version = tuple(int(n) for n in cached_mpp.name.split("_", 1)[0].split("."))
+
+                        if new_version and (new_version > cached_version or new_version > disk_version):
+                            logger.info(f" └── [!] New repo version for {owner} repo - {channel} branch. Will add to updated repos list.")
+                            repo_search.setdefault(repo, {}).update(self.check_repo(channel, repo))
+                            continue
+
+                        if channel not in repo_search.get(repo, {}):
+                            logger.info(f" └── [✓] Latest versions of {owner} - {channel} already used.")
       
         else:
             logger.info(f"[*] No repo_versions.json found. Adding all repos to updated repos list...")
             for repo in self.repo_details:
-                repo_search[repo] = self.check_repo(repo)
+                repo_search.setdefault(repo, {}).update(self.check_repo("new", repo))
 
         return repo_search
 
-    def build_repo_cache(self, updated_repos: dict[str, set[str]]) -> None:
+    def build_repo_cache(self, updated_repos: dict[str, dict[str, set[str]]]) -> None:
         for repo in updated_repos:
             owner = self.repo_details[repo]['owner']
             repo_name = self.repo_details[repo]['repo_name']
             repo_type = self.repo_details[repo]['repo_type']
-            api_url = self.repo_details[repo]['api_url']
+            api_urls = self.repo_details[repo]['api_urls']
             headers = self.repo_details[repo]['headers']
 
-            try:
-                res = (requests.get(api_url, headers=headers, timeout=15))
-                res.raise_for_status()
-                response = res.json()
-            except requests.exceptions.RequestException as e:
-                status = getattr(getattr(e, "response", None), "status_code", None)
-                if status == 404:
-                    logger.error(f" └── [!] Repo or release not found (404) for '{owner}/{repo_name}'. Skipping...")
-                else:
-                    logger.error(f" └── [!] Failed checking release for '{owner}/{repo_name}': {e}")
-                continue
+            for api_url in api_urls:
+                channel = 'latest' if api_url.endswith("/latest") else 'pre-release'
+                
+                if channel not in updated_repos[repo]:
+                    continue
 
-            if repo_type == 'github':
-                asset_list = response.get("assets", [])
-            elif repo_type == 'gitlab':
-                asset_list = response.get("assets", {}).get("links", [])
+                try:
+                    res = (requests.get(api_url, headers=headers, timeout=15))
+                    res.raise_for_status()
+                    response = res.json()
+                except requests.exceptions.RequestException as e:
+                    status = getattr(getattr(e, "response", None), "status_code", None)
+                    if status == 404:
+                        logger.error(f" └── [!] Repo or release not found (404) for '{owner}/{repo_name}'. Skipping...")
+                    else:
+                        logger.error(f" └── [!] Failed checking release for '{owner}/{repo_name}': {e}")
+                    continue
 
-            mpp_asset = next((a for a in asset_list if a.get("name", "").endswith(".mpp")), None)
-
-            if mpp_asset:
                 if repo_type == 'github':
-                    download_url = mpp_asset["browser_download_url"]
+                    if channel == 'pre-release':
+                        asset_list = response[0].get("assets", []) if response else []
+                        tag_name = response[0].get("tag_name", "") if response else ""
+                    else:   
+                        asset_list = response.get("assets", []) if response else []
+                        tag_name = response.get("tag_name", "") if response else ""
                 elif repo_type == 'gitlab':
-                    download_url = mpp_asset["direct_asset_url"]
-                file_name = mpp_asset["name"]
-            else:
-                logger.error("No .mpp asset found in release.")
-                continue    
+                    asset_list = response.get("assets", {}).get("links", [])
 
-            tag_name = response.get('tag_name', "")
-            dest = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}" / f"{tag_name}__{file_name}"
-            dest.parent.mkdir(parents=True, exist_ok=True)
+                mpp_asset = next((a for a in asset_list if a.get("name", "").endswith(".mpp")), None)
 
-            for item in dest.parent.iterdir():
-                if item.is_file():
-                    item.unlink(missing_ok=True)
+                if mpp_asset:
+                    if repo_type == 'github':
+                        download_url = mpp_asset["browser_download_url"]
+                    elif repo_type == 'gitlab':
+                        download_url = mpp_asset["direct_asset_url"]
+                    file_name = mpp_asset["name"]
+                else:
+                    logger.error("No .mpp asset found in release.")
+                    continue    
 
-            dl_headers = {"User-Agent": "MorpheDownloader"}
-            try:
-                with requests.get(download_url, headers=dl_headers, stream=True, timeout=60) as r:
-                    r.raise_for_status()
-                    tmp_path = dest.with_suffix(".tmp")
-                    with open(tmp_path, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=128 * 1024):
-                            if chunk:
-                                f.write(chunk)
-                    tmp_path.replace(dest)
-                    logger.info(f" └── [✓] Download complete for '{owner}': {dest.name}")
-                    self.repo_details[repo]['cached_repo'] = {'cached_mpp_path': dest}
-            except requests.exceptions.RequestException as e:
-                logger.error(f" └── [!] Download failed for '{file_name}': {e}")
-                if "tmp_path" in locals() and tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
-                continue
+                ver = self.repo_details[repo]['channels'].get(channel)
 
-    def check_options_change(self, updated_repos: dict[str, set[str]]) -> dict[str, set[str]]:
+                if not isinstance(ver, list) or not ver:
+                    ver = re.findall(r"\d+", tag_name) if repo_type == 'github' else []
+
+                id = ".".join(ver)
+                dest = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}" / f"{id}_{channel}_{file_name}"
+
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dl_headers = {"User-Agent": "MorpheDownloader"}
+
+                try:
+                    with requests.get(download_url, headers=dl_headers, stream=True, timeout=60) as r:
+                        r.raise_for_status()
+                        tmp_path = dest.with_suffix(".tmp")
+                        with open(tmp_path, "wb") as f:
+                            for chunk in r.iter_content(chunk_size=128 * 1024):
+                                if chunk:
+                                    f.write(chunk)
+                    
+                        tmp_path.replace(dest)
+
+                        channel_pattern = re.compile(rf"^\d+(?:\.\d+)*_{re.escape(channel)}_.+\.mpp$")
+                        legacy_pattern = re.compile(r"^v?\d+(?:\.\d+)*__.*\.mpp$")
+                        for item in dest.parent.iterdir():
+                            if item.is_file() and item != dest:
+                                if channel_pattern.match(item.name) or legacy_pattern.match(item.name):
+                                    item.unlink(missing_ok=True)
+
+                        logger.info(f" └── [✓] Download complete for '{owner}': {dest.name}")
+                
+                except requests.exceptions.RequestException as e:
+                    logger.error(f" └── [!] Download failed for '{file_name}': {e}")
+                    
+                    if "tmp_path" in locals() and tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                    
+                    continue
+
+    def check_options_change(self, updated_repos: dict[str, dict[str, set[str]]]) -> dict[str, dict[str, set[str]]]:
         logger.info(f"\n[*] Checking for updates to options files...")
 
         repo_options_list = []
-        for app, details in self.detailed_patch_list.items():
+        for app, details in self.detailed_package_list.items():
             app_options_dir = self.options_dir / app
             expected_repos = details.get('repos', [])
 
-            for repo in expected_repos:
+            for repo, channel in expected_repos.items():
                 if repo in self.repo_details:
-                    expected_options = app_options_dir / f"{self.repo_details[repo]['owner']}_options.json"
+                    expected_options = app_options_dir / f"{self.repo_details[repo]['owner']}_options_{channel}.json"
                     if not expected_options.is_file():
-                        updated_repos.setdefault(repo, set()).add(app)
-            
-            repo_options_list.extend(app_options_dir.glob('*.json'))
+                        updated_repos.setdefault(repo, {}).setdefault(channel, set()).add(app)
+                    else:
+                        repo_options_list.append(expected_options)
 
         checksums = self.generate_checksum(repo_options_list)
 
@@ -253,7 +365,7 @@ class Morphe:
         except FileNotFoundError:
             logger.info(f" └── [!] No checksum json found. Will add all repos to update repos list...")
             for repo in self.repo_details:
-                updated_repos[repo] = self.check_repo(repo)
+                updated_repos.setdefault(repo, {}).update(self.check_repo("new", repo))
             return updated_repos
 
         for options_json, checksum in checksums.items():
@@ -264,23 +376,24 @@ class Morphe:
                         cached_checksum = v
                         break
 
-            if cached_checksum is not None:
-                if not checksum == cached_checksum:
-                    options_file = options_json.split("/")[-1]
-                    package_name = options_json.split("/")[-2]
-                    options_owner = options_json.split("/")[-1].split("_options.json")[0]
-                    owner_to_repo = {d['owner']: r for r, d in self.repo_details.items()}
+            if checksum != cached_checksum:
+                options_file = options_json.split("/")[-1]
+                package_name = options_json.split("/")[-2]
+                options_owner = re.sub(r"_options_(latest|pre-release)\.json$", "", options_file)
+                owner_to_repo = {d['owner']: r for r, d in self.repo_details.items()}
 
-                    logger.info(f" └── [!] Options file '{package_name}/{options_file}' has changed. Will add to update repos list.")
-          
-                    if options_owner not in owner_to_repo:
-                        logger.warning(f" └── [!] Could not locate repo for '{options_owner}'. Skipping...")
-                        continue
-                    matched_repo = owner_to_repo[options_owner]
-                    updated_repos.setdefault(matched_repo, set()).add(package_name)
+                logger.info(f" └── [!] Options file '{package_name}/{options_file}' has changed. Will add to update repos list.")
+        
+                if options_owner not in owner_to_repo:
+                    logger.warning(f" └── [!] Could not locate repo for '{options_owner}'. Skipping...")
+                    continue
+                matched_repo = owner_to_repo[options_owner]
+                channel = self.detailed_package_list[package_name]['repos'][matched_repo]
+                updated_repos.setdefault(matched_repo, {}).setdefault(channel, set()).add(package_name)
+
         return updated_repos
                     
-    def write_repo_versions_json(self, new_repo_versions: dict[str, list[str]]) -> None:
+    def write_repo_versions_json(self, new_repo_versions: dict[str, dict[str, list[str]]]) -> None:
         logger.info("\n[*] Updating/creating repo version cache...")
 
         try:
@@ -291,52 +404,77 @@ class Morphe:
             self.repo_versions_json.parent.mkdir(parents=True, exist_ok=True)
             data = {}
 
-        data.update(new_repo_versions)
+        data = {k: v for k, v in data.items() if isinstance(v, dict)} # only needed for migration
+
+        for repo, channels in new_repo_versions.items():
+            if not isinstance(data.get(repo), dict):
+                data[repo] = {}
+
+            for channel, version in channels.items():
+                if version:
+                    data[repo][channel] = version
 
         try:
             with open(self.repo_versions_json, "w", encoding="utf-8") as fi:
-                fi.write("{\n")
-                entries = [f'  {json.dumps(repo)}: {json.dumps(version)}' for repo, version in data.items()]
-                fi.write(",\n".join(entries))
-                fi.write("\n}\n") 
+                json.dump(data, fi, indent=2)
             logger.info(f" └── [✓] '{self.repo_versions_json}' successfully updated.")
 
         except OSError as e:
             logger.error(f" └── [!] Failed to write {self.repo_versions_json.name}: {e}")
 
-    def check_repo(self, repo: str | None = None) -> set[str]:
-        app_set = set()
+    def check_repo(self, channel: str, repo: str | None = None) -> dict[str, set[str]]:
+        apps = {}
 
-        helper = {package_name: details['repos'] for package_name, details in self.detailed_patch_list.items()}
+        for package_name, details in self.detailed_package_list.items():
+            ch = details['repos'].get(repo)
+            if ch in ('latest', 'pre-release') and channel in (ch, 'new'):
+                apps.setdefault(ch, set()).add(package_name)
 
-        for package, repos in helper.items():
-            if repo in repos:
-                app_set.add(package)
+        return apps
 
-        return app_set
+    def check_repo_version(self, package: str, version: str | None = None) -> bool:
+        entries = self.patched_data.get(package)
 
-    def get_cached_repo_path(self, owner: str, repo_name: str, repo: str) -> Path | None:
-        mpp_path = self.repo_details.get(repo, {}).get("cached_repo", {}).get("cached_mpp_path")
+        if not isinstance(entries, dict) or not entries:
+            return True
 
-        if not mpp_path:
-            cached_dir = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}"
-            if cached_dir.is_dir():
-                mpp_path = next((f for f in cached_dir.iterdir() if f.is_file() and f.name.endswith(".mpp")), None)
-                if mpp_path:
-                    self.repo_details.setdefault(repo, {}).setdefault("cached_repo", {})["cached_mpp_path"] = mpp_path
-                else:
-                    logger.warning(f" └── [!] Unable to find cached repo mpp for {owner}")
-                    return None
-            else:
-                return None
+        if version is not None:
+            entry = entries.get(version)
+        else:
+            entry = max(entries.values(), key=lambda e: e.get('metadata', {}).get('time_ms', 0))
 
-        return mpp_path if mpp_path else None
+        if not isinstance(entry, dict):
+            return True
 
+        built_repos = entry.get("patch", {}).get('repos', {})
+        if not isinstance(built_repos, dict) or not built_repos:
+            return True
+
+        def int_ver(v):
+            return tuple(int(d) for d in v.split(".")) if v else (0, 0, 0)
+
+        required_repos = self.detailed_package_list[package]['repos']
+
+        for r, chs in built_repos.items():
+            if r not in required_repos and isinstance(chs, dict):
+                for details in chs.values():
+                    if isinstance(details, dict) and details.get('applied', True):
+                        return True
+                
+        for repo, channel in required_repos.items():
+            cached_version = self.repo_details.get(repo, {}).get('cached_repos', {}).get(channel, {}).get('version', None)
+            patched_version = built_repos.get(repo, {}).get(channel, {}).get('version', None)
+
+            if cached_version and (patched_version is None or int_ver(cached_version) != int_ver(patched_version)):
+                return True
+
+        return False
+    
 #################################
 #           OPTIONS             #
 #################################
 
-    def options_main(self) -> tuple[dict[str, dict[str, dict[str, str]]], set[str]]:
+    def options_main(self) -> tuple[dict[str, dict[str, dict[str, str]]], dict[str, set[str]]]:
         repo_options_locations = self.make_options()
         checksums = self.generate_checksum(repo_options_locations)
         self.write_options_checksum_json(checksums)
@@ -348,61 +486,60 @@ class Morphe:
         repo_options_locations = []
 
         for repo in self.repo_search:     
-            cached_repo = self.get_cached_repo(repo)  
+            for channel, packages in self.repo_search[repo].items():
+                cached_repo = self.get_cached_repo(repo, channel)
+                if not cached_repo:
+                    continue
 
-            if not cached_repo:
-                continue
+                logger.info(f"\n[*] Creating options json(s) from cached repo: '{cached_repo.parent.name}/{cached_repo.name}'")  
+                owner = self.repo_details[repo]['owner']
 
-            owner = self.repo_details[repo]['owner']
+                for package_name in packages:
+                    app_options_dir = self.options_dir / package_name
+                    app_options_dir.mkdir(parents=True, exist_ok=True)
+                    repo_options = app_options_dir / f"{owner}_options_{channel}.json" 
 
-            logger.info(f"\n[*] Creating options json(s) from cached repo: '{cached_repo.parent.name}/{cached_repo.name}'")  
+                    result = subprocess.run(
+                        [
+                            "java",
+                            "-jar",
+                            str(self.morphe_location),
+                            "options-create",
+                            "-p",
+                            cached_repo,
+                            "-o",
+                            str(repo_options),
+                            "-f",
+                            package_name,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    
+                    if result.returncode in (130, 143, -2, -15, -9) or result.returncode < 0:
+                        logger.critical("\n └── [!] Options creation cancelled by user.")
+                        raise KeyboardInterrupt("Cancelled by user")
 
-            for package_name in self.repo_search[repo]:
-                app_options_dir = self.options_dir / package_name
-                app_options_dir.mkdir(parents=True, exist_ok=True)
-                repo_options = app_options_dir / f"{owner}_options.json" 
-
-                result = subprocess.run(
-                    [
-                        "java",
-                        "-jar",
-                        str(self.morphe_location),
-                        "options-create",
-                        "-p",
-                        cached_repo,
-                        "-o",
-                        str(repo_options),
-                        "-f",
-                        package_name,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                
-                if result.returncode in (130, 143, -2, -15, -9) or result.returncode < 0:
-                    logger.critical("\n └── [!] Options creation cancelled by user.")
-                    raise KeyboardInterrupt("Cancelled by user")
-
-                if result.returncode == 0:
-                    logger.info(f" └── [✓] Created options file: '{repo_options.name}' for '{package_name}'.")
-                    repo_options_locations.append(repo_options)
-                else:
-                    logger.error(f" └── [✗] Failed to create options for '{package_name}' from '{repo}'.")
-                    if result.stderr and result.stderr.strip():
-                        logger.error(result.stderr.strip())
+                    if result.returncode == 0:
+                        logger.info(f" └── [✓] Created options file: '{repo_options.name}' for '{package_name}'.")
+                        repo_options_locations.append(repo_options)
+                    else:
+                        logger.error(f" └── [✗] Failed to create options for '{package_name}' from '{repo}'.")
+                        if result.stderr and result.stderr.strip():
+                            logger.error(result.stderr.strip())
 
         return repo_options_locations
 
-    def filter_repos(self) -> tuple[dict[str, dict[str, dict[str, str]]], set[str]]:
+    def filter_repos(self) -> tuple[dict[str, dict[str, dict[str, str]]], dict[str, set[str]]]:
         enabled_patches_per_app = {}
-        all_enabled_repos = set()
+        all_enabled_repos = {}
 
-        for app, details in self.detailed_patch_list.items():
+        for app, details in self.detailed_package_list.items():
             app_options_dir = self.options_dir / app
-            for repo in details.get('repos', []):
+            for repo, channel in details.get('repos', {}).items():
                 owner = self.repo_details.get(repo, {}).get('owner')
-                options_file_name = app_options_dir / f"{owner}_options.json"
+                options_file_name = app_options_dir / f"{owner}_options_{channel}.json"
 
                 if not options_file_name.is_file():
                     continue
@@ -418,14 +555,15 @@ class Morphe:
                         patches_dict = {}
 
                     for patch, values in patches_dict.items():
-                        aliase = patch
-                        alias_map = self.detailed_patch_list[app].get('patch_aliases', {})
+                        alias = patch
+                        alias_map = self.detailed_package_list[app].get('patch_aliases', {})
                         if patch in alias_map:
-                            aliase = alias_map[patch]
+                            alias = alias_map[patch]
 
                         if isinstance(values, dict) and values.get('enabled'):
-                            enabled_patches_per_app.setdefault(app, {}).setdefault(aliase, {})[repo] = patch
-                            all_enabled_repos.add(repo)
+                            enabled_patches_per_app.setdefault(app, {}).setdefault(alias, {})[repo] = patch
+                            all_enabled_repos.setdefault(repo, set()).add(channel)
+
 
         return enabled_patches_per_app, all_enabled_repos
 
@@ -442,7 +580,6 @@ class Morphe:
                 with open(options_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
 
-                # get just the last block to avoid only time changes
                 if isinstance(data, list) and data:
                     patch_data = data[-1].get("patches", {})
                 elif isinstance(data, dict):
@@ -477,10 +614,11 @@ class Morphe:
         with open(self.options_checksum_json, "w", encoding="utf-8") as f:
             json.dump(existing_checksums, f, indent=2, sort_keys=True)
 
-    def merge_target_repos(self, package_name: str, repos: set[str], version_name: str) -> Path:
+    def merge_target_repos(self, package_name: str, repos: dict[str, str], version_name: str) -> Path:
         if len(repos) == 1:
             logger.debug(f" └── Only one repo ('{next(iter(repos))}') for '{version_name}', package: '{package_name}'")
-            options_to_use = self.options_dir / package_name / f"{self.repo_details[next(iter(repos))]['owner']}_options.json"
+            repo, channel = next(iter(repos.items()))
+            options_to_use = self.options_dir / package_name / f"{self.repo_details[repo]['owner']}_options_{channel}.json"
             return options_to_use
 
         app_options_dir = self.options_dir / package_name
@@ -489,10 +627,10 @@ class Morphe:
         seen_shas = set()
         logger.info(f"\n[*] Creating merged options.json for {package_name}...")
 
-        for repo in repos:
+        for repo, channel in repos.items():
             logger.info(f" ├── Merging {repo}...")
             owner = self.repo_details[repo]['owner']
-            options_file = app_options_dir / f"{owner}_options.json"
+            options_file = app_options_dir / f"{owner}_options_{channel}.json"
 
             with open(options_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -519,14 +657,15 @@ class Morphe:
             data = json.load(f)
 
         entries = [data] if isinstance(data, dict) else (data if isinstance(data, list) else [])
-
-        for aliase, details in enabled_patches_per_app_versions.items():
+        
+        for alias, details in enabled_patches_per_app_versions.items():
             if len(details) > 1:
-                logger.info(f" └── [!] Aliase found {aliase}")
+                logger.info(f" └── [!] Alias found {alias}")
                 for repo, patch_info in details.items():
-                    shas = self.get_sha(repo, package_name)
-                    patch_name = patch_info[0]
-                    patch_version_name = patch_info[2]
+                    channel = self.detailed_package_list[package_name]['repos'][repo]
+                    shas = self.get_sha(repo, package_name, channel)
+                    patch_name = patch_info['patch_name']
+                    supported_versions = patch_info.get('versions', {})
 
                     for entry in entries:
                         if not isinstance(entry, dict):
@@ -540,21 +679,21 @@ class Morphe:
                         if isinstance(patches, dict) and patch_name in patches:
                             is_enabled = patches[patch_name].get('enabled', False)
 
-                            if target_version != patch_version_name and is_enabled:
+                            if target_version not in supported_versions and is_enabled:
                                 logger.info(f"       └── [!] Disabling {patch_name} in {repo} as version does not match target.")
                                 patches[patch_name]['enabled'] = False
 
-                            elif target_version == patch_version_name and not is_enabled:
+                            elif target_version in supported_versions and not is_enabled:
                                 logger.info(f"       └── [!] Enabling {patch_name} in {repo} as version matches target.")
                                 patches[patch_name]['enabled'] = True
 
         with open(options_to_use, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
 
-    def get_sha(self, repo: str, package_name: str) -> set[str]:
+    def get_sha(self, repo: str, package_name: str, channel: str) -> set[str]:
         shas = set()
         owner = self.repo_details[repo]['owner']
-        options_file = self.options_dir / package_name / f"{owner}_options.json"
+        options_file = self.options_dir / package_name / f"{owner}_options_{channel}.json"
 
         with open(options_file, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -568,123 +707,176 @@ class Morphe:
         return shas
 
 #################################
-#      GET PATCH VERSOINS       #
+#      GET PATCH VERSIONS       #
 #################################
 
-    def get_patch_versions_main(self, enabled_patches_per_app: dict[str, dict[str, dict[str, str]]], enabled_repos: set[str]) -> tuple[dict[str, list[str]], dict[str, dict[str, dict[str, tuple[str, tuple[int, ...], str]]]]]:
+    def get_patch_versions_main(self, enabled_patches_per_app: dict[str, dict[str, dict[str, str]]], enabled_repos: dict[str, set[str]]) -> tuple[dict[str, dict[str, dict]], dict[str, dict[str, dict[str, dict]]]]:
         enabled_patches_per_app_versions = self.get_patch_versions(enabled_repos, enabled_patches_per_app)
+        logger.debug(f"enabled_patches_per_app_versions:\n{enabled_patches_per_app_versions}")
         package_req = self.find_package_req(enabled_patches_per_app_versions)
         return package_req, enabled_patches_per_app_versions
 
-    def get_patch_versions(self, enabled_repos: set[str], enabled_patches_per_app: dict[str, dict[str, dict[str, str]]]) -> dict[str, dict[str, dict[str, tuple[str, tuple[int, ...], str]]]]: 
+    def get_patch_versions(self, enabled_repos: dict[str, set[str]], enabled_patches_per_app: dict[str, dict[str, dict[str, str]]]) -> dict[str, dict[str, dict[str, dict]]]:
         logger.info(f"\n[*] Searching for patches in {len(enabled_repos)} repos:")
         enabled_patches_per_app_versions = {}
 
-        for repo in enabled_repos:
+        for repo, channels in enabled_repos.items():
             logger.info(f" ├── {repo}")
 
-            cached_repo = self.get_cached_repo(repo)
+            for repo_channel in channels:
 
-            if not cached_repo:
-                continue
+                cached_repo = self.get_cached_repo(repo, repo_channel)
 
-            result = subprocess.run(
-                [
-                    "java",
-                    "-jar",
-                    str(self.morphe_location),
-                    "list-patches",
-                    "--patches",
-                    cached_repo,
-                    "--with-packages",
-                    "--with-versions",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+                if not cached_repo:
+                    continue
 
-            if result.returncode in (130, 143, -2, -15, -9) or result.returncode < 0:
-                logger.critical("\n │     └── [!] Patch listing cancelled by user.")
-                raise KeyboardInterrupt("Cancelled by user")
+                result = subprocess.run(
+                    [
+                        "java",
+                        "-jar",
+                        str(self.morphe_location),
+                        "list-patches",
+                        "--patches",
+                        cached_repo,
+                        "--with-packages",
+                        "--with-versions",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
 
-            if result.returncode == 0:
-                logger.info(f" │     └── [✓] Success!")
-                for block in result.stdout.split('Index: ')[1:]:
-                    patch_search = re.search(r"Name:\s*(.+)", block)
-                    if not patch_search:
-                        continue
+                if result.returncode in (130, 143, -2, -15, -9) or result.returncode < 0:
+                    logger.critical("\n │     └── [!] Patch listing cancelled by user.")
+                    raise KeyboardInterrupt("Cancelled by user")
 
-                    patch_name = patch_search.group(1).strip()
-                    package_names = re.findall(r"Package name:\s*(\S+)", block)
-                    version_search = re.search(r"Compatible versions:\s*(.+)", block)
+                if result.returncode == 0:
+                    logger.info(f" │     └── [✓] Channel: {repo_channel} - Success!")
+                    for block in result.stdout.split('Index: ')[1:]:
+                        patch_search = re.search(r"Name:\s*(.+)", block)
+                        if not patch_search:
+                            continue
 
-                    # 1. Parse versions (take the first listed compatible version or default to (0, 0, 0))
-                    if version_search:
-                        first_ver_line = version_search.group(1).strip().splitlines()[0]
-                        version_digits = re.findall(r"\d+", first_ver_line)
-                        tup_ver = tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)
-                        ver_str = first_ver_line.strip() if version_digits else "0.0.0"
-                    else:
-                        tup_ver = (0, 0, 0)
-                        ver_str = "0.0.0"
+                        patch_name = patch_search.group(1).strip()
+                        package_sections = re.split(r"Package name:\s*", block)[1:]
 
-                    # 2. Package-specific patches
-                    if package_names:
-                        for pkg in package_names:
-                            if pkg in enabled_patches_per_app:
-                                for alias, details in enabled_patches_per_app[pkg].items():
+                        if package_sections:
+                            for section in package_sections:
+                                pkg = section.split()[0]
+
+                                if pkg in enabled_patches_per_app:
+                                    version_search = re.search(r"^([ \t]*)Compatible versions:[ \t]*\r?\n((?:\1[ \t]+[^\r\n]+\r?(?:\n|$))+)", section, re.MULTILINE)
+                                    versions = ([line.strip() for line in version_search.group(2).splitlines() if line.strip()] if version_search else [])
+                                    vc_search = re.search(r"^([ \t]*)Version codes:[ \t]*\r?\n((?:\1[ \t]+[^\r\n]+\r?(?:\n|$))+)", section, re.MULTILINE)
+                                    vc_block = vc_search.group(2) if vc_search else ""
+
+                                    for version in (versions or ["0.0.0"]):
+                                        version_digits = re.findall(r"\d+", version)
+                                        tup_ver = tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)
+                                        ver_str = version.strip()
+
+                                        abi_version_codes = {}
+                                        vcs = (re.search(rf"^[ \t]*{re.escape(ver_str)}:[ \t]*(.+)$", vc_block, re.MULTILINE) if vc_block else re.search(r"Version codes:[ \t]+([A-Z0-9_]+=\d+.*)", section))
+
+                                        if vcs:
+                                            version_codes = vcs.group(1).strip()
+                                            abi_codes = re.findall(r"([A-Z0-9_]+)=(\d+)", version_codes)
+                                            normalised_abis = {'ARM64_V8A': 'arm64-v8a', 'ARMEABI_V7A': 'armeabi-v7a', 'X86_64': 'x86_64', 'X86': 'x86'}
+                                            abi_version_codes = {normalised_abis.get(abi, abi.lower()): int(vc) for abi, vc in abi_codes}
+
+                                        repo_pkg_channel = self.detailed_package_list[pkg]['repos'].get(repo)
+
+                                        if repo_pkg_channel != repo_channel:
+                                            continue
+
+                                        for alias, details in enabled_patches_per_app[pkg].items():
+
+                                            if repo in details and details[repo] == patch_name:
+
+                                                repo_entry = (enabled_patches_per_app_versions.setdefault(pkg, {}).setdefault(alias, {}).setdefault(repo, {
+                                                        'patch_name': patch_name,
+                                                        'channel': repo_pkg_channel,
+                                                        'versions': {},
+                                                    })
+                                                )
+
+                                                repo_entry['versions'][ver_str] = {
+                                                    'version_name_tuple': tup_ver,
+                                                    'abi_version_codes': abi_version_codes,
+                                                    'universal': False
+                                                }
+
+                        else:
+                            for app_pkg, aliases in enabled_patches_per_app.items():
+                                for alias, details in aliases.items():
                                     if repo in details and details[repo] == patch_name:
-                                        enabled_patches_per_app_versions.setdefault(pkg, {}).setdefault(alias, {})[repo] = (patch_name, tup_ver, ver_str)
-                    
-                    # 3. Genuine universal patches (check if any configured app wants this patch)
-                    else:
-                        for app_pkg, aliases in enabled_patches_per_app.items():
-                            for alias, details in aliases.items():
-                                if repo in details and details[repo] == patch_name:
-                                    enabled_patches_per_app_versions.setdefault(app_pkg, {}).setdefault(alias, {})[repo] = (patch_name, (0, 0, 0), '0.0.0')
+                                        enabled_patches_per_app_versions.setdefault(app_pkg, {}).setdefault(alias, {})[repo] = {
+                                            'patch_name': patch_name,
+                                            'channel': repo_channel,
+                                            'versions': {
+                                                '0.0.0': {
+                                                    'version_name_tuple': (0, 0, 0),
+                                                    'abi_version_codes': {},
+                                                    'universal': True
+                                                }
+                                            }
+                                        }
 
-            else:
-                err_msg = result.stderr.strip().splitlines()[-1] if result.stderr else "Unknown error"
-                logger.error(f" │     └── [✗] Repo search failed (exit code {result.returncode}): {err_msg}")
+                else:
+                    err_msg = result.stderr.strip().splitlines()[-1] if result.stderr else "Unknown error"
+                    logger.error(f" │     └── [✗] Repo search failed (exit code {result.returncode}): {err_msg}")
 
         return enabled_patches_per_app_versions
-     
-    def find_package_req(self, enabled_patches_per_app_versions: dict[str, dict[str, dict[str, tuple[str, tuple[int, ...], str]]]]) -> dict[str, list[str]]:
-        package_req_tup = {}
+
+    def find_package_req(self, enabled_patches_per_app_versions: dict[str, dict[str, dict[str, dict]]]) -> dict[str, dict[str, dict]]:
+        output = {}
 
         for package_name, aliases  in enabled_patches_per_app_versions.items():
-            version = set()
+            package_req_tup = {}
             for aliase_details in aliases.values():
-                for repo_detials in aliase_details.values():
-                    tup_ver = repo_detials[1]
-                    str_ver = repo_detials[2]
-                    version.add((tup_ver, str_ver))
+                for repo_details in aliase_details.values():
+                    for str_ver, details in repo_details['versions'].items():
+                        abi_version_codes = details.get('abi_version_codes')
 
-            sorted_versions = sorted(version, key=lambda item: item[0], reverse=True)
+                        if str_ver not in package_req_tup:
+                            package_req_tup[str_ver] = {'tup_ver': details.get('version_name_tuple'), 
+                                                        'abi_version_codes': dict(abi_version_codes) if abi_version_codes else {},
+                                                        'universal': details.get('universal')}
 
-            package_req_tup[package_name] = [ver_str for _, ver_str in sorted_versions]
+                        else:
+                            if not details.get('universal', False):
+                                package_req_tup[str_ver]['universal'] = False
+                            if abi_version_codes:
+                                if not package_req_tup[str_ver].get('abi_version_codes'):
+                                    package_req_tup[str_ver]['abi_version_codes'] = dict(abi_version_codes)
+                                else:
+                                    for abi, code in abi_version_codes.items():
+                                        package_req_tup[str_ver]['abi_version_codes'].setdefault(abi, code)
 
-        return package_req_tup
+            sorted_versions = dict(sorted(package_req_tup.items(), key=lambda item: (item[0] == '0.0.0', item[1]['tup_ver']), reverse=True))
+            output[package_name] = sorted_versions
+        
+        return output
 
 #################################
 #            PATCH              #
 #################################
 
-    def check_options_to_use(self, package_name: str, target_version: str, latest: bool, enabled_patches_per_app_versions: dict, run: int) -> tuple[set[str], Path]:
+    def check_options_to_use(self, package_name: str, target_version: str, latest: bool, enabled_patches_per_app_versions: dict, run: int) -> tuple[dict[str, str], Path]:
         if run == 1:
             repos = self.check_repo_reqs(enabled_patches_per_app_versions[package_name], target_version)
             options_to_use = self.merge_target_repos(package_name, repos, target_version)
             self.check_aliase_clash(package_name, target_version, enabled_patches_per_app_versions[package_name], options_to_use)
             logger.debug("run == 1")
-        if run == 2:
-            target_tuple = tuple(int(x) for x in target_version.split("."))
+
+        else:
+            version_digits = re.findall(r"\d+", target_version)
+            target_tuple = tuple(int(d) for d in version_digits) if version_digits else (0, 0, 0)
             repo_per_version = self.check_repo_per_version(enabled_patches_per_app_versions[package_name])
             logger.debug(f"Check options to use, repo per version: {repo_per_version}")
-            if latest:
-                repos = repo_per_version[(0, 0, 0)] 
-            else:
-                repos = repo_per_version[target_tuple]
+            
+            repos = repo_per_version.get((0, 0, 0), {}) if latest else repo_per_version.get(target_tuple, {})
+
             options_to_use = self.merge_target_repos(package_name, repos, target_version)
             self.check_aliase_clash(package_name, target_version, enabled_patches_per_app_versions[package_name], options_to_use)
             logger.debug("run == 2")
@@ -697,32 +889,34 @@ class Morphe:
 
         return repos, options_to_use
 
-    def check_repo_reqs(self, aliase_details: dict[str, dict[str, tuple[str, tuple[int, ...], str]]], target_version: str) -> set[str]:
-        repos = set()
-        for aliase, repo_details in aliase_details.items():
-            for repo, (patch_name, version_tuple, version_string) in repo_details.items():
-                if version_string == target_version:
-                    repos.add(repo)
+    def check_repo_reqs(self, aliase_details: dict[str, dict[str, dict]], target_version: str) -> dict[str, str]:
+        repos = {}
+        for alias, repo_details in aliase_details.items():
+            for repo, details in repo_details.items():
+                if target_version in details.get('versions', {}):
+                    repos.setdefault(repo, details.get('channel', ""))
                     break
-                else:
-                    best_candidate = max(repo_details.items(), key=lambda item: item[1][1])
+            else:
+                if repo_details:
+                    best_candidate = max(repo_details.items(), key=lambda item: max((v['version_name_tuple'] for v in item[1].get('versions', {}).values()), default=(0, 0, 0)))
                     chosen_repo = best_candidate[0]
                     if chosen_repo:
-                        repos.add(chosen_repo)
-                    else:
-                        logger.error(f" └── [!] No repo found for aliase: {aliase}")
+                        repos.setdefault(chosen_repo, best_candidate[1].get('channel', ""))
+                else:
+                    logger.error(f" └── [!] No repo found for alias: {alias}")
         return repos
-
-    def check_repo_per_version(self, aliase_details: dict[str, dict[str, tuple[str, tuple[int, ...], str]]]) -> dict[tuple[int, ...], set[str]]:
+    
+    def check_repo_per_version(self, aliase_details: dict[str, dict[str, dict]]) -> dict[tuple[int, ...], dict[str, str]]:
         output = {}
 
         for repo_details in aliase_details.values():
             for repo, val in repo_details.items():
-                output.setdefault(val[1], set()).add(repo)
+                for ver_info in val.get('versions', {}).values():
+                    output.setdefault(ver_info.get('version_name_tuple', (0, 0, 0)), {})[repo] = val['channel']
 
         return output 
 
-    def patch(self, package_name: str, version_name: str, repos: set[str], options_to_use: Path, strat: int, attempt: int, striplibs: bool, package: dict) -> tuple[bool, Path | str | None, str | None]:
+    def patch(self, package_name: str, version_name: str, repos: dict[str, str], options_to_use: Path, striplibs: bool, strat: int, arch: str, output: Path) -> tuple[bool, Path | str | None, Path | str | None, dict | None]:
         dest = None
 
         cmd = ["java"]
@@ -736,178 +930,82 @@ class Morphe:
 
         if not repos:
             logger.error(" └── [!] Repo list is empty.")
-            return False, dest, "Repo list is empty."
+            return False, dest, "Repo list is empty.", None
 
         if len(repos) == 1:
             dest = "one_repo" 
 
-        for repo in repos:
+        for repo, channel in repos.items():
             owner = self.repo_details[repo]['owner']
             repo_name = self.repo_details[repo]['repo_name']
-
-            mpp_path = self.get_cached_repo_path(owner, repo_name, repo)
-
+            mpp_path = self.get_cached_repo(repo, channel)
             if not mpp_path:
-                raise FileNotFoundError(f"No cached .mpp bundle found for {owner}/{repo_name}")
+                raise FileNotFoundError(f"No cached .mpp bundle found for {owner}/{repo_name} on channel '{channel}'")
 
             cmd += ["--patches", str(mpp_path)]
 
-        if striplibs:
-            cmd += ["--striplibs", self.arch]
+        if striplibs and arch not in ("all", "universal"):
+            cmd += ["--striplibs", arch]
 
-        output_dest = self.patched_dir / package_name / version_name / f"{package_name}_{version_name}_patched.apk"
-        output_dest.parent.mkdir(parents=True, exist_ok=True)
-        result_dest = output_dest.parent / "result.json"
-        input_package = self.original_dir / package_name / version_name / f"{package_name}.xapk"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        result_dest = output.parent / "result.json"
+        version_dir = self.original_dir / package_name / version_name
+        candidate_names = (
+            f"{package_name}.xapk",
+            f"{package_name}.apk",
+            f"{package_name}-{version_name}.xapk",
+            f"{package_name}-{version_name}.apk",
+        )
+        input_package = next((version_dir / name for name in candidate_names if (version_dir / name).is_file()), None)
 
-        if not input_package.is_file():
-            input_package = self.original_dir / package_name / version_name / f"{package_name}.apk"
-
-        if not input_package.is_file():
+        if input_package is None:
             logger.error(f"No apk or xapk found for {package_name}, version: {version_name}")
-            return False, dest, f"No APK or XAPK found for {package_name} v{version_name}"
+            return False, dest, f"No APK or XAPK found for {package_name} v{version_name}", None
 
         cmd += ["--result-file", str(result_dest), "--options-file", str(options_to_use)]
 
         if strat == 1:
             cmd += ["--force"]
 
-        cmd += ["--out", str(output_dest), str(input_package)]
+        cmd += ["--out", str(output), str(input_package)]
 
         try:
             logger.info(f"[*] Attempting to patch package: {package_name}, version: {version_name}...")
             logger.debug(f"Patch command:\n{cmd}\n")
             subprocess.run(cmd, capture_output=True, text=True, check=True)
 
-            if output_dest.is_file():
+            if output.is_file():
+                now = datetime.now()
+                timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+                time_ms = int(now.timestamp() * 1000)
                 logger.info(f" └── [✓] Successfully patched {package_name} v{version_name}")
-                self.write_patched_json(package_name, version_name, repos, strat, attempt, options_to_use, output_dest, result_dest, package)
-                return True, output_dest, None
+                return True, output, result_dest, {'time': timestamp, 'time_ms': time_ms}
             else:
                 logger.error(" └── [!] Java exited with code 0, but output APK was not found.")
-                return False, dest, "Java exited with code 0, but output APK was not found."
+                return False, dest, "Java exited with code 0, but output APK was not found.", None
 
         except subprocess.CalledProcessError as e:
             if e.returncode in (130, 143, -2, -15, -9) or e.returncode < 0:
                 logger.critical("\n └── [!] Patch process cancelled by user.")
                 raise KeyboardInterrupt("Patching interrupted by user")
-            error_msg = next((line.strip() for line in e.stderr.splitlines() if line.strip()), "Unknown CLI error") if e.stderr else "Unknown CLI error"
+
+            stderr_raw = e.stderr.strip() if e.stderr else ""
+            stdout_raw = e.stdout.strip() if e.stdout else ""
+            error_msg = next((line.strip() for line in stderr_raw.splitlines() if line.strip()), "Unknown CLI error")
+
             logger.error(f" └── [!] Morphe CLI failed (exit code {e.returncode}): {error_msg}")
-            return False, dest, f"Morphe CLI failed (exit code {e.returncode}): {error_msg}"
+            if stderr_raw and stderr_raw != error_msg:
+                logger.debug(f"Morphe CLI stderr:\n{stderr_raw}")
+            if stdout_raw:
+                logger.debug(f"Morphe CLI stdout:\n{stdout_raw}")
+
+            full_reason = f"Morphe CLI failed (exit code {e.returncode}): {error_msg}\n{stderr_raw}" if (stderr_raw and stderr_raw != error_msg) else f"Morphe CLI failed (exit code {e.returncode}): {error_msg}"
+            return False, dest, full_reason, None
 
         except FileNotFoundError:
             logger.error(" └── [!] Java executable not found. Ensure Java is installed and on your PATH.")
-            return False, dest, "Java executable not found."
+            return False, dest, "Java executable not found.", None
 
         except KeyboardInterrupt:
             logger.critical("\n └── [!] Patch process cancelled by user.")
             raise
-
-#################################
-#      Write Patched Json       #
-#################################
-
-    def write_patched_json(self, package_name: str, version_name: str, repos: set[str], strat: int, attempt: int, options_to_use: Path, output: Path, result_dset: Path, package: dict) -> None:
-        attempt += 1
-        patched_json = self.state_dir / "patched.json"
-        now = datetime.now()
-        timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
-        time_ms = int(now.timestamp() * 1000)
-        patched_data = {}
-        applied_patches = {}
-        patch_aliases = {}
-
-        try:
-            with open(result_dset, "r", encoding="utf-8") as r:
-                results = json.load(r)
-        except json.JSONDecodeError:
-            logger.warning(f"Unable to open results file for {package_name} v{version_name}")
-            pass
-
-        if results:
-            applied_patches_res = results.get('appliedPatches')
-            
-            if applied_patches_res:  
-                bundles = []
-
-                if len(repos) > 1:
-                    with open(options_to_use, "r", encoding="utf-8") as f:
-                        try:
-                            bundles = json.load(f)
-                        except json.JSONDecodeError:
-                            logger.warning(f"Unable to open options file for {package_name}: {options_to_use}")
-
-                    target_shas = {}
-
-                    for r in repos:
-                        cached_repo = self.repo_details[r]['cached_repo']['cached_mpp_path']
-                        sha = self.repo_details[r].get("sha")
-                        if not sha:
-                            sha = self.make_sha(cached_repo)
-                            self.repo_details[r]["sha"] = sha
-                        target_shas[sha] = r
-
-                for patch_name in applied_patches_res:
-
-                    if len(repos) > 1:
-                        if bundles:
-                            repo = self.find_repo(patch_name, bundles, target_shas)
-                        else:
-                            repo = "Unable to find repo"
-                    else:
-                        repo = next(iter(repos))
-
-                    applied_patches[patch_name] = repo
-
-        if patched_json.is_file():
-                try:
-                    with open(patched_json, "r", encoding="utf-8") as p:
-                        patched_data = json.load(p)
-                except json.JSONDecodeError:
-                    pass
-
-        for p, aliase in self.detailed_patch_list[package_name].get("patch_aliases", {}).items():
-            if aliase:
-                patch_aliases.setdefault(aliase, []).append(p)
-
-        package_sha = self.make_sha(output)
-        package_size = self.get_size(output)
-        vc = package[package_name][version_name]['version_code']
-        version_code = int(vc) if vc is not None else 0
-        
-        relative_path = output.as_posix().split('/patched/', 1)[-1]
-        url = f"{self.base_url}/files/{relative_path}"
-
-        patched_data.setdefault(package_name, {})[version_name] = {'version_code': version_code, 'applied_patches': applied_patches, 'patch_aliases': patch_aliases, 'file_name': output.name, 'location': str(output), 'url': url, **package_size, 'sha256': package_sha, 'repos': list(repos), 'strat': strat, 'attempt': attempt, 'arch': self.arch, 'time': timestamp, 'time_ms': time_ms}
-
-        with open(patched_json, "w", encoding="utf-8") as f:
-            json.dump(patched_data, f, indent=2)
-
-    def find_repo(self, patch: str, bundles: list[dict], target_shas: dict[str, str]) -> str:
-        for bundle in bundles:
-            patch_data = bundle.get("patches", {}).get(patch)
-            if patch_data and patch_data.get("enabled"):
-                found_sha = bundle.get("meta", {}).get("sha256")
-                if found_sha in target_shas:
-                    return target_shas[found_sha]
-            
-        return "Unable to find repo"
-
-    def make_sha(self, item: Path) -> str:
-        sha = hashlib.sha256()
-
-        with open(item, "rb") as f:
-            while chunk := f.read(65536):
-                sha.update(chunk)
-
-        return sha.hexdigest()
-
-    def get_size(self, package: Path) -> dict[str, int | str]:
-        size_in_bytes = package.stat().st_size
-        size = {'size_bytes': size_in_bytes}
-
-        for unit in ["B", "KB", "MB", "GB", "TB"]:
-            if size_in_bytes < 1024:
-                size['file_size'] = f"{size_in_bytes:.2f} {unit}"
-                return size
-            size_in_bytes /= 1024

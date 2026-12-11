@@ -3,7 +3,6 @@ import apkpure_fetcher
 import json
 import shutil
 import requests
-import filecmp
 import re
 import os
 from pathlib import Path
@@ -14,39 +13,62 @@ import logging
 logger = logging.getLogger(__name__)
 
 class Downloader:
-    def __init__(self, org_path: Path, architecture: str, project_root: Path) -> None:
+    def __init__(self, org_path: Path, project_root: Path) -> None:
         self.org_path = org_path
-        self.architecture = architecture
         self.sources_file = (project_root / "tools" / "automorph-data" / "app_sources.yaml") if (project_root / "tools" / "automorph-data" / "app_sources.yaml").is_file() else (project_root / "tools" / "app_sources.yaml")
+        self.android = "{http://schemas.android.com/apk/res/android}"
 
 #################################
 #        DOWNLOAD LOGIC         #
 #################################
 
-    def download_package_main(self, package_name: str, target_version: str) -> tuple[dict | None, str | None]: 
-        logger.info(f"\n[*] {package_name} | v{target_version} ({self.architecture})")
+    def download_package_main(self, package_name: str, target_version: str, target_vc: int | str, arch: str) -> tuple[dict | None, str | int | None, dict]: 
+        logger.info(f"\n[*] {package_name} | v{target_version} | vc: {target_vc} | {arch}")
 
         package = {}
         outer_dir = self.make_dir(package_name, target_version)
         split_dir = outer_dir / f"{package_name}"
 
-        exists, version_code = self.check_exists(outer_dir, self.architecture, target_version, package_name, split_dir)
+        exists, version_code = self.check_exists(outer_dir, arch, target_version, target_vc, package_name, split_dir)
 
         if exists:
-            patch_details = {"package_name": package_name, "version_name": target_version, "arch": self.architecture, 'patch_attempt': 0}
-            logger.info(f" └── [✓] {package_name} v{target_version} already exists with correct arch.")
-            package = {package_name: {target_version: {'version_code': version_code, 'arch': self.architecture}}}
+            patch_details = {"package_name": package_name, "version_name": target_version, "arch": arch, 'patch_attempt': 0}
+            logger.info(f" └── [✓] {package_name} v{target_version} already exists. Compatible with arch: {arch}.")
+            package = {package_name: {target_version: {'version_code': version_code, 'arch': arch}}}
             return patch_details, f"{package_name} already exists", package
 
-        result = apkpure_fetcher.process_package(package_name, target_version, self.architecture, self.sources_file)
-        package = self.package_details(result)
-        patch_list, reason = self.download_package(result, outer_dir, split_dir)
+        is_valid_vc = isinstance(target_vc, int) or (isinstance(target_vc, str) and target_vc.isdigit())
+
+        if is_valid_vc:
+            success, reason = self.try_source("gplay", package_name, None, outer_dir, target_version, arch, split_dir, [str(target_vc)])
+            if success:
+                logger.info(" └── [✓] Ready to patch.")
+                patch_details = {"package_name": package_name, "version_name": target_version, "arch": arch, 'patch_attempt': 0}
+                package = {
+                    package_name: {
+                        target_version: {
+                            'version_code': int(target_vc),
+                            'arch': arch
+                        }
+                    }
+                }
+                return patch_details, reason, package
+            else:
+                logger.warning(f" └── [!] Could not download {package_name} {arch}, v{target_version}, vc: {target_vc} from google. Reason {reason}")
+                logger.info(" └── Will attempt to fetch correct package")
+
+        result = apkpure_fetcher.process_package(package_name, target_version, arch, self.sources_file)
+        package = self.package_details(result, target_version)
+        patch_list, reason = self.download_package(result, outer_dir, split_dir, int(target_vc) if is_valid_vc else None)
+        if patch_list and is_valid_vc:
+            if package_name in package and target_version in package[package_name]:
+                package[package_name][target_version]['version_code'] = int(target_vc)
         return patch_list, reason, package
 
-    def package_details(self, result: dict):
+    def package_details(self, result: dict, target_version: str):
         package = {
             result['package_name']: {
-                result['versionname']: {
+                target_version: {
                     'version_code': result['versioncode'],
                     'arch': result['arch']
                 }
@@ -55,10 +77,14 @@ class Downloader:
 
         return package
 
-    def download_package(self, result: dict, outer_dir: Path, split_dir: Path) -> tuple[dict | None, str | None]: 
+    def download_package(self, result: dict, outer_dir: Path, split_dir: Path, target_vc: int | None = None) -> tuple[dict | None, str | int | None]: 
         success, reason = False, None
         package_name, version_name, version_code, arch, sources, apkmirror_versioncode, apkmirror_url = result['package_name'], result['versionname'], result['versioncode'], result['arch'], result['sources'], result['apkmirror_versioncode'], result['apkmirror_url']
-        version_codes = [v for v in [version_code, apkmirror_versioncode] if v is not None]
+        target_list = [target_vc] if target_vc is not None else []
+        version_codes = target_list + [
+            v for v in [version_code, apkmirror_versioncode]
+            if v is not None and (target_vc is None or str(v) != str(target_vc))
+        ]
 
         for source, link in sources.items():
             if source != "gplay" and not link:
@@ -76,13 +102,15 @@ class Downloader:
         
         return None, reason
 
-    def try_source(self, dl_source: str, package_name: str, link: str | None, outer_dir: Path, version_name: str, arch: str, split_dir: Path, version_codes: list) -> tuple[bool, str | None]:
+    def try_source(self, dl_source: str, package_name: str, link: str | None, outer_dir: Path, version_name: str, arch: str, split_dir: Path, version_codes: list) -> tuple[bool, int | str | None]:
         if not dl_source:
             logger.error(f"Critical error: No dl_source {dl_source}. Exiting...")
             return False, "incorrect dl_source"
         
         elif dl_source != "gplay":
-            success, response = self.link_dl(package_name, link, dl_source, outer_dir, version_name)
+            if not link:
+                return False, f"No download URL provided for {dl_source}"
+            success, response = self.link_dl(package_name, link, dl_source, outer_dir)
         else:
             success, response = self.gplay_dl(package_name, arch, version_codes, version_name, outer_dir, split_dir)
 
@@ -91,32 +119,7 @@ class Downloader:
         if response == "already_exists":
             return True, "already_exists"
 
-        matched_xapk = next(outer_dir.glob("*.xapk"), None)
-        result, reason = False, "verification_failed"
-
-        if matched_xapk:
-            result, reason = self.check_xapk(matched_xapk, arch, version_name, package_name)
-            
-            if reason == "is_apk":
-                new_apk = matched_xapk.with_suffix(".apk")
-                matched_xapk.replace(new_apk)
-                logger.info(f" └── Mislabeled XAPK detected: Renamed to {new_apk.name}")
-
-        matched_apk = next(outer_dir.glob("*.apk"), None)
-        if not result and matched_apk:
-            result, reason = self.check_apk(matched_apk, arch, version_name, package_name)
-
-        if not matched_apk and not matched_xapk:
-            return False, "no_file_found"
-
-        if result:
-            return True, "success"
-        elif reason is not None and "incorrect_version" in reason:
-            i_version = reason.split("-")[1]
-            logger.warning(f" ├── [!] Incorrect version detected ({i_version}). Moving directory...")
-            self.move_dir(package_name, outer_dir, i_version)
-
-        return False, reason
+        return self.verify_dl(outer_dir, arch, package_name, version_name, version_codes)
 
 #################################
 #          DOWNLOADERS          #
@@ -136,7 +139,7 @@ class Downloader:
         else:
             found, vc, vn = self.goopdl_latest(package_name, arch)
         
-        if found and vn == version_name:
+        if found and vc is not None and vn == version_name:
             result, reason = self.goopdl(package_name, arch, vc, outer_dir, split_dir)
             
             if result:
@@ -156,7 +159,7 @@ class Downloader:
                 for versioncode in versioncodes:
                     if versioncode != None:
                         logger.info(f" │    ├── Inspecting version code {versioncode}...")
-                        cmd = ["goopdl", "inspect-delivery", package_name, "--arch", arch, "--version", versioncode, "--json"]
+                        cmd = ["goopdl", "inspect-delivery", package_name, "--arch", arch, "--version", str(versioncode), "--json"]
 
                     else:
                         logger.info(" │    ├── Inspecting latest version...")
@@ -183,9 +186,12 @@ class Downloader:
                         logger.error(f" │    └── [!] Could not parse goopdl output: {result.stdout!r}")
                         return False, "json error", None
 
-                    if found['package'] == package_name and found['architecture'] == arch:
-                            logger.info(" │    └── [✓] Found package matches name, version and arch...")
-                            return True, found['version']['code'], version_name
+                    if found.get('package') == package_name and not found.get('architecture_mismatch', False):
+                        logger.info(" │    └── [✓] Found package matches name, version and arch...")
+                        return True, found['version']['code'], version_name
+                    
+                    elif found.get('architecture_mismatch'):
+                        logger.warning(f" │    └── [!] Architecture mismatch detected by goopdl (delivered: {found.get('delivered_abis')})")
                 
                 logger.warning(f" └── [✗] Failed to locate matching package on Google Play for {package_name}")
                 
@@ -253,16 +259,14 @@ class Downloader:
             logger.critical(" └── [!] Download cancelled by user")
             raise
 
-    def link_dl(self, package_name: str, url: str | None, source: str, outer_dir: Path, version_name: str, chunk_size: int = 128 * 1024) -> tuple[bool, str]:
+    def link_dl(self, package_name: str, url: str, source: str, outer_dir: Path, chunk_size: int = 128 * 1024) -> tuple[bool, str]:
         logger.info(f" ├── Downloading from {source}...") 
 
         outer_dir.mkdir(parents=True, exist_ok=True)
 
         if source == "apkpure":
             is_xapk = "/XAPK/" in url
-            dest_file = (
-                outer_dir / f"{package_name}-{version_name}.{'xapk' if is_xapk else 'apk'}"
-            )
+            dest_file = outer_dir / f"{package_name}.{'xapk' if is_xapk else 'apk'}"
             headers = {
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:120.0) Gecko/20100101"
@@ -292,12 +296,47 @@ class Downloader:
             if token:
                 headers["Authorization"] = f"Bearer {token}"
 
-        elif source =="uptodown":
+        elif source == "uptodown":
             dest_file = outer_dir / f"{package_name}.xapk"
             headers = {
                 "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 16; Pixel 8 Pro Build/BP4A.260205.001)",
                 "Accept": "*/*",
             }
+
+        elif source == 'aptoide':
+            dest_file = outer_dir / f"{package_name}.apk"
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Mobile Safari/537.36"
+                ),
+                "Accept": "*/*",
+                "Connection": "keep-alive",
+            }
+
+        elif source == "html":
+            dest_file = outer_dir / f"{package_name}.apk"
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),   
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/octet-stream,*/*;q=0.8",  
+                "Accept-Language": "en-US,en;q=0.9",   
+                "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+                "Sec-Ch-Ua-Mobile": "?0",
+                "Sec-Ch-Ua-Platform": '"Windows"',
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-User": "?1",          
+                "Upgrade-Insecure-Requests": "1",
+                "Connection": "keep-alive",
+            }
+
+        else:
+            return False, f"Unsupported source: {source}"
 
         temp_file = dest_file.with_suffix(".tmp")
 
@@ -325,49 +364,13 @@ class Downloader:
 #            CHECKS             #
 #################################
 
-    def check_exists(self, outer_dir: Path, arch: str, version_name: str, package_name: str, split_dir: Path) -> tuple[bool, str]:
+    def check_exists(self, outer_dir: Path, arch: str, version_name: str, version_code: int | str | None, package_name: str, split_dir: Path) -> tuple[bool, int | str | None]:
         xapks = list(outer_dir.glob("*.xapk"))
 
         if split_dir.exists() and not xapks:
             self.make_xapk(split_dir, package_name)
-            xapks = list(outer_dir.glob("*.xapk"))
 
-        if xapks:
-            for xapk in xapks:
-                xapk_result, xapk_reason = self.check_xapk(xapk, arch, version_name, package_name)
-                if xapk_reason == "is_apk":
-                    new_apk = xapk.with_suffix(".apk")
-                    xapk.replace(new_apk)
-                    xapk = new_apk
-                if xapk_result:
-                    return True, xapk_reason           
-                logger.warning(f" └── [!] XAPK check failed: {xapk_reason}")
-        
-        apks = list(outer_dir.glob("*.apk"))
-
-        if apks:
-            for apk in apks:
-                apk_result, apk_reason = self.check_apk(apk, arch, version_name, package_name)
-                if apk_result:
-                    return True, apk_reason
-                logger.warning(f" └── [!] APK check failed: {apk_reason}")
-        
-        return False, None
-        
-    def check_xapk(self, xapk: Path, arch: str, version_name: str, package_name: str) -> tuple[bool, str]:
-        is_apk, reason = self.is_apk(xapk)
-
-        if is_apk:
-            return False, reason
-
-        arch_result, reason = self.check_xapk_arch(xapk, arch)
-        
-        if arch_result:
-            version_result, reason = self.check_xapk_version(xapk, version_name, package_name)
-            if version_result:
-                return True, reason
-
-        return False, reason 
+        return self.verify_dl(outer_dir, arch, package_name, version_name, [version_code] if version_code is not None else [])
 
     def is_apk(self, xapk: Path) -> tuple[bool, str]:
         try:
@@ -380,119 +383,210 @@ class Downloader:
                     return True, "is_apk"
                 return False, "is_xapk"
             
-        except BadZipFile:  #[cite: 1]
+        except BadZipFile:
             return False, "bad_zip"
 
-    def check_xapk_arch(self, xapk: Path, arch: str) -> tuple[bool, str | None]:
-        normalised_arch = arch.replace('-', '_')
-        inner_arch = arch.replace('_', '-') if "x86_64" not in arch else "x86_64"
+    def verify_dl(self, outer_dir: Path, arch: str, package_name: str, version_name: str, version_codes: list) -> tuple[bool, int | str | None]:
+        result, reason = False, "verification_failed"
+        matched = list(outer_dir.glob("*.xapk")) + list(outer_dir.glob("*.apk"))
+
+        if not matched:
+            return False, "no_file_found"
+
+        for candidate in matched:
+            result, reason = self.check_package(candidate, arch, package_name, version_name, version_codes[0] if version_codes else None)
+
+            if reason == "is_apk":
+                new_apk = candidate.with_suffix(".apk")
+                candidate.replace(new_apk)
+                logger.info(f" └── Mislabeled XAPK detected: Renamed to {new_apk.name}")
+                result, reason = self.check_package(new_apk, arch, package_name, version_name, version_codes[0] if version_codes else None)
+
+            if result:
+                return True, reason
+
+            elif isinstance(reason, str) and "incorrect_version" in reason:
+                i_version = reason.split("-", 1)[1]
+                logger.warning(f" ├── [!] Incorrect version detected ({i_version}). Moving directory...")
+                self.move_dir(package_name, outer_dir, i_version)
+
+        return False, str(reason) if isinstance(reason, int) else reason
+
+    def check_package(self, package: Path, arch: str, package_name: str, version_name: str, version_code: int | str | None) -> tuple[bool, str | int | None]:
+        is_apk, reason = self.is_apk(package)
+
+        if is_apk and package.suffix == ".xapk":
+            return False, reason
+
+        summary = {}
 
         try:
-            with ZipFile(xapk, "r") as outer_xapk:
-                inner_files = outer_xapk.namelist()
-                candidates = [
-                                name for name in inner_files
-                                if name.endswith(f"config.{normalised_arch}.apk")
-                                or name.endswith(f"{normalised_arch}.apk")
-                                or (name.endswith(".apk") and "config" not in name)
-                            ]
+            detected_version_code = None
 
+            if is_apk:
+                apk_obj = APK(package)
+                result, ver_reason = self.inspect_apk(apk_obj, summary, package.name, version_name, version_code)
 
-                for apk_name in candidates:
-                    apk_bytes = outer_xapk.read(apk_name)
-                    apk = APK(apk_bytes, raw=True)
-                    inner_names = apk.get_files()
+                if not result:
+                    return False, ver_reason
 
-                    has_so = any(f.startswith(f"lib/{inner_arch}/") and f.endswith(".so") for f in inner_names)
+                detected_version_code = ver_reason
 
-                    if has_so:
-                        logger.info(f" ├── Valid {inner_arch} libs verified in nested {apk_name}.")
-                        return True, None
-            return False, "incorrect_arch_libs"
+            else:
+                with ZipFile(package, "r") as outer_xapk:
+                    inner_files = outer_xapk.namelist()
+                    apk_files = [name for name in inner_files if name.endswith(".apk")]
 
+                    for file in apk_files:
+                        apk_obj = APK(outer_xapk.read(file), raw=True)
+                        result, ver_reason = self.inspect_apk(apk_obj, summary, file, version_name, version_code)
+
+                        if not result:
+                            return False, ver_reason
+                        
+                        if ver_reason is not None:
+                            detected_version_code = ver_reason
+
+            if not any(s.get('is_base_apk') for s in summary.values()):
+                return False, "No base apk"
+
+            if any(f.get('split_required') for f in summary.values()):
+                if not self.check_splits_exist(summary):
+                    return False, "missing splits"
+                
+            abi_result, abi_reason = self.check_abi_libs(summary, arch)
+
+            if abi_result:
+                logger.info(f" ├── Valid {abi_reason} libs verified in nested {package_name}.")
+                return True, detected_version_code
+            
+            elif abi_reason == "no arch libs":
+                logger.info(f" ├── No abi libs required for {package_name}.")
+                return True, detected_version_code
+            
+            else:
+                logger.info(f" ├── Incorrect abi libs found for {package_name}.")
+                return False, abi_reason
+                    
         except (BadZipFile, OSError):
                 return False, "no_xapk"
 
-    def check_xapk_version(self, xapk: Path, version_name: str, package_name: str) -> tuple[bool, str | None]:
-        try:
-            with ZipFile(xapk, "r") as outer_xapk:
-                inner_files = outer_xapk.namelist()
-                candidates = [name for name in inner_files
-                    if name == f"{package_name}.apk" 
-                    or name == f"{package_name}.base.apk"
-                    or (name.endswith(".apk") and "config" not in name)
-                ]
+    def inspect_apk(self, apk_obj: APK, summary: dict, file: str, version_name: str, version_code: int | str | None) -> tuple[bool, str | int | None]:
+        ver_reason = None
+        manifest = apk_obj.get_android_manifest_xml()
 
-                if not candidates:
-                    logger.warning(" └── [!] No base APK found in xapk")
-                    return False, "no apk found in xapk"
+        if manifest is None:
+            return False, "unparseable manifest"
 
-                detected_version = None
-                
-                for candidate in candidates:
-                    try:
-                        apk_bytes = outer_xapk.read(candidate)
-                        detected_version = APK(apk_bytes, raw=True).version_name
+        is_base_apk = manifest.attrib.get("split") is None
+        summary.setdefault(file, {})['is_base_apk'] = is_base_apk
+        summary[file]['abis'] = {
+            f.split("/")[1]
+            for f in apk_obj.get_files()
+            if f.startswith("lib/") and f.endswith(".so") and len(f.split("/")) >= 3
+        }
 
-                        normalised_detected_version = self.normalise_version_name(detected_version)
-                        
-                        if detected_version == version_name or normalised_detected_version == version_name:
-                            logger.info(f" ├── Base APK matches target version ({version_name})")
-                            version_code = APK(apk_bytes, raw=True).version_code
-                            return True, version_code
-                    except Exception:
-                        continue
+        if is_base_apk:
+            self.check_split_requirements(summary[file], manifest)
+            ver_result, ver_reason = self.check_version((apk_obj.version_name, apk_obj.version_code), version_name, version_code)
 
-                if detected_version is None:
-                    logger.error(f" ├── [✗] Failed to parse manifest from APK candidates in {xapk.name}")
-                    return False, "unparseable_version"
-                
-                logger.warning(f" ├── [✗] Base APK target version ({version_name}) does not match (found: {detected_version})")
-                return False, f"incorrect_version-{detected_version}"
-            
-        except (BadZipFile, OSError):
-            return False, "no_xapk"
+            if not ver_result:
+                return False, ver_reason
 
-    def check_apk(self, apk: Path, arch: str, version_name: str, package_name: str) -> tuple[bool, str | None]:
-        arch_result, reason = self.apk_arch(apk, arch)
-        if arch_result:
-            version_result, reason = self.apk_version(apk, version_name)
-            if version_result:
-                return True, reason
-        return False, reason
-
-    def apk_arch(self, apk: Path, arch: str) -> tuple[bool, str | None]:
-        normalised_arch = arch.replace('_', '-') if "x86_64" not in arch else "x86_64"
-
-        try:
-            with ZipFile(apk, "r") as apk_zip:
-                inner_names = apk_zip.namelist()
-
-                has_so = any(f.startswith(f"lib/{normalised_arch}/") and f.endswith(".so") for f in inner_names)
-
-                if has_so:
-                    logger.info(f" ├── [✓] Valid {normalised_arch} libs verified in {apk.name}.")
-                    return True, None
-                return False, "no_libs"
-
-        except (BadZipFile, OSError):
-                return False, "no_apk"
-
-    def apk_version(self, package: Path, target_version: str) -> tuple[bool, str | None]:
-        detected_version = APK(package).version_name
-
-        normalise_detected_version = self.normalise_version_name(detected_version)
-
-        if detected_version == target_version or normalise_detected_version == target_version:
-            logger.info(f" ├── [✓] Base APK matches target version ({target_version})")
-            version_code = APK(package).version_code
-            return True, version_code
-        if detected_version is None or normalise_detected_version is None:
-            logger.error(f" ├── [✗] Failed to parse manifest for {package.name}")
-            return False, "unparseable_version"
         else:
-            logger.warning(f" ├── [✗] Base APK target version ({target_version}) does not match (found: {detected_version} / {normalise_detected_version})")
-            return False, f"incorrect_version-{detected_version}"
+            self.check_split_type(summary[file], manifest)
+
+        return True, ver_reason
+
+    def check_version(self, detected_version: tuple, version_name: str, target_version_code: int | str| None) -> tuple[bool, str | int | None]:
+        normalised_detected_version_name = self.normalise_version_name(detected_version[0])
+        normalised_target_version_name = self.normalise_version_name(version_name)
+
+        if not detected_version[0]:
+            logger.error(" ├── [✗] Failed to parse version_name from manifest")
+            return False, "unparseable_version"
+
+        if not (
+            detected_version[0] == version_name 
+            or normalised_detected_version_name == version_name 
+            or (normalised_target_version_name and normalised_target_version_name == normalised_detected_version_name)
+            ):
+            logger.warning(f" ├── [✗] Base APK target version ({version_name}) does not match (found: {detected_version[0]})")
+            return False, f"incorrect_version-{detected_version[0]}"
+
+        logger.info(f" ├── Base APK matches target version ({version_name})")
+        detected_version_code = int(detected_version[1]) if isinstance(detected_version[1], int) or (isinstance(detected_version[1], str) and detected_version[1].isdigit()) else None
+        target_vc = int(target_version_code) if isinstance(target_version_code, int) or (isinstance(target_version_code, str) and target_version_code.isdigit()) else None
+
+        if detected_version_code and target_vc:
+            if detected_version_code != target_vc:
+                logger.info(f" ├── [!] Base APK version code does not match target: ({target_version_code})")
+                return False, "Version code does not match target version code"
+
+            logger.info(f" ├── Base APK version code matches target version ({target_version_code})")
+
+        else:
+            logger.info(f" ├── [!] Unable to compare version codes.")
+
+        return True, detected_version_code
+
+    def check_split_requirements(self, summary: dict, manifest):
+        r_s_t = manifest.attrib.get(f"{self.android}requiredSplitTypes")
+
+        if r_s_t:
+            summary['required_split_types'] = set(r_s_t.split(","))
+            summary['split_required'] = True
+
+        else:
+            is_split_req = (
+                manifest.get(f"{self.android}isSplitRequired") == "true"
+                or any(
+                    meta_data.attrib.get(f"{self.android}name") == "com.android.vending.splits.required"
+                    and meta_data.attrib.get(f"{self.android}value") == "true"
+                    for meta_data in manifest.iter("meta-data")
+                )
+            )
+
+            summary['split_required'] = is_split_req
+
+    def check_split_type(self, summary: dict, manifest):
+        s_t = manifest.attrib.get(f"{self.android}splitTypes")
+
+        if s_t:
+            summary['split_type'] = s_t.split(",")
+
+    def check_splits_exist(self, summary: dict) -> bool:
+        found_splits = set()
+
+        for data in summary.values():
+
+            if data.get('is_base_apk'):
+                required_splits = data.get('required_split_types', set())
+
+            else:
+                split_type = data.get('split_type', [])
+                found_splits.update(split_type)
+
+        if not required_splits:
+            logger.warning(" ├── No requiredSplitTypes in manifest; cannot confirm exact split types.")
+            return len(summary) > 1
+
+        return required_splits.issubset(found_splits)
+                
+    def check_abi_libs(self, summary: dict, arch: str) -> tuple[bool, str]:
+        inner_arch = arch.replace('_', '-') if "x86_64" not in arch else "x86_64"
+        found_abis = set()
+
+        for data in summary.values():
+            found_abis.update(data.get('abis', set()))
+
+        if inner_arch in found_abis:
+            return True, inner_arch
+        
+        if found_abis:
+            return False, "incorrect_arch_libs"
+        
+        return False, "no arch libs"
 
 #################################
 #            UTILITY            #
@@ -532,7 +626,7 @@ class Downloader:
         download_dir.mkdir(parents=True, exist_ok=True)
         return Path(download_dir)
 
-    def normalise_version_name(self, version: str) -> str:
+    def normalise_version_name(self, version: str | None) -> str:
         if not version:
             return ""
         version = re.sub(r"^[vV]", "", version.strip())

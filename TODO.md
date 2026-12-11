@@ -2,26 +2,18 @@
 
 ## Immediate Fixes
 
-- [ ] Dependencies give ugly error
-    - [x] Need to add a check for .env and .ini
-    - [x] Need to add protoc sudo apt install protobuf-compiler / json for obtanium
-    - [x] Look into using pyaxmlparser instead of aapt
-
-- [ ] only write options checksum on succesfull patch - or make a json of sucessfully patched apps and it can read from that instead
-    - [x] patched.json
-    - [ ] check patched.json
-
-- [ ] App search issues
-    - [x] Chess.com - has-googleplay
-    - [x] Accuweather - has -rc
-            - invalid app response form gplay 19300002
-    - [ ] Facebook had two versions on apkpure  475019281, 475019367 apkmirror and apkcombo found 367
-    - [ ] Instagram 3 variants  384510792 | 384510800 | 384510833 | chose 792
-
 - [ ] Needs to check if a patched verison actually exists before exiting with no patches applied
+
+- [ ] Add option to remove patch from version search
+    - [ ] Edit filter reops to read from config to see if a patch should be ignored
+    - [ ] get_patch_versions_main will read this flag to determine if it should be returned as a version or not 
 
 ## Enhancements
 - [ ] Add support for unreleased patches
+
+- [ ] Only check number of patched packages for packages that have been patched
+
+- [ ] Add signer block to index-v2.json for f-droid clients
 
 ## Past Fixes
 - [x] Check line 130 in main - version is 0.0.0 for package with no requirement
@@ -60,6 +52,23 @@
 - [x] Console doesn't stop on web
 
 - [x] Time is wrong on web and logs
+
+- [x] only write options checksum on succesfull patch - or make a json of sucessfully patched apps and it can read from that instead
+    - [x] patched.json
+    - [x] check patched.json
+
+- [x] Dependencies give ugly error
+    - [x] Need to add a check for .env and .ini
+    - [x] Need to add protoc sudo apt install protobuf-compiler / json for obtanium
+    - [x] Look into using pyaxmlparser instead of aapt
+
+- [x] App search issues
+    - [x] Chess.com - has-googleplay
+    - [x] Accuweather - has -rc
+            - invalid app response form gplay 19300002
+    - [x] Facebook had two versions on apkpure  475019281, 475019367 apkmirror and apkcombo found 367
+    - [x] Instagram 3 variants  384510792 | 384510800 | 384510833 | chose 792
+
 
 ## Past Enhancements
 - [x] Make a soure YAML for apps that are not on any of the app stores

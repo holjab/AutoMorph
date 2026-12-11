@@ -11,6 +11,7 @@ from datetime import datetime
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 import re
 import shutil
@@ -28,7 +29,9 @@ if (PROJECT_ROOT / ".env").is_file():
 
 CONFIG_PATH = PROJECT_ROOT / "tools" / "automorph-data" / "config.yaml"
 BACKUP_PATH = CONFIG_PATH.parent / "config.yaml.bak"
+ORIGINAL_DIR = PROJECT_ROOT / "apps" / "original"
 PATCHED_DIR = PROJECT_ROOT / "apps" / "patched"
+OPTIONS_DIR = CONFIG_PATH.parent / "options"
 STATE_DIR = PROJECT_ROOT / "tools" / "automorph-data" / "state"
 PATCHED_JSON_PATH = STATE_DIR / "patched.json"
 
@@ -184,8 +187,9 @@ def save_config_raw(yaml: YAML, data: CommentedMap) -> None:
     logger.info("Saved changes to config.yaml safely.")
 
 
-def save_raw_lines(lines: list[str]) -> None:
-    create_backup()
+def save_raw_lines(lines: list[str], backup: bool = True) -> None:
+    if backup:
+        create_backup()
     content = "".join(lines)
     # Direct in-place write preserves Linux Docker single-file inode bind mounts
     with CONFIG_PATH.open("w", encoding="utf-8") as f:
@@ -232,6 +236,23 @@ def _extract_patch_details(item: Any) -> tuple[str, str]:
                 name_str = "Failed Patch"
 
     return name_str, reason_str
+
+
+def _extract_applied_repos(raw_repos: Any) -> list[str]:
+    """Returns applied repository URLs from either a nested repo-channel dict or a legacy list."""
+    if not isinstance(raw_repos, dict):
+        return list(raw_repos)
+
+    applied: list[str] = []
+    for repo, channels in raw_repos.items():
+        if not isinstance(channels, dict):
+            applied.append(repo)
+            continue
+        for details in channels.values():
+            if not isinstance(details, dict) or details.get("applied", True):
+                applied.append(repo)
+                break
+    return applied
 
 
 def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -305,7 +326,8 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
         for ver_name, ver_info in pkg_entry.items():
             if not isinstance(ver_info, dict):
                 continue
-            loc_str = str(ver_info.get("location") or "")
+            file_meta = ver_info.get("file", {}) if isinstance(ver_info.get("file"), dict) else {}
+            loc_str = str(file_meta.get("location") or ver_info.get("location") or "")
             loc = Path(loc_str) if loc_str else None
             if not loc or not loc.is_file():
                 # Fallback to standard app location if path moved
@@ -313,7 +335,8 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
                 if candidate.is_file():
                     loc = candidate
             if loc and loc.is_file():
-                t_str = ver_info.get("time", "")
+                meta_dict = ver_info.get("metadata", {}) if isinstance(ver_info.get("metadata"), dict) else {}
+                t_str = meta_dict.get("time") or ver_info.get("time", "")
                 t_val = 0.0
                 if t_str:
                     try:
@@ -331,10 +354,12 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
 
         # If there is no more recent failure, return the fast-path result directly!
         if not has_newer_failure:
-            applied_dict = best_info.get("applied_patches") or {}
+            patch_data = best_info.get("patch", {}) if isinstance(best_info.get("patch"), dict) else {}
+            applied_dict = patch_data.get("applied_patches") or best_info.get("applied_patches") or {}
             patch_owners = {}
             norm_applied = []
-            for p_name, r_url in applied_dict.items():
+            for p_name, r_val in applied_dict.items():
+                r_url = r_val.get("repo") if isinstance(r_val, dict) else r_val
                 owner = _extract_repo_owner(r_url)
                 patch_owners[p_name] = owner
                 norm_applied.append({
@@ -343,12 +368,13 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
                     "options": None,
                 })
 
-            strat = best_info.get("strat", 1)
+            strat = patch_data.get("strat") or best_info.get("strat", 1)
             strat_num = int(strat) if str(strat).isdigit() else 1
             strat_name = "Strategy 1 (All Repos)" if strat_num == 1 else "Strategy 2 (Version-Compatible)"
-            attempt_num = best_info.get("attempt", 1)
+            attempt_num = patch_data.get("attempt") or best_info.get("attempt", 1)
             attempt_val = int(attempt_num) if str(attempt_num).isdigit() else 1
-            repos = [str(r).strip() for r in (best_info.get("repos") or []) if str(r).strip()]
+            raw_repos = patch_data.get("repos") or best_info.get("repos") or []
+            repos = [str(r).strip() for r in _extract_applied_repos(raw_repos) if str(r).strip()]
 
             detailed_attempts = []
             if report_attempts:
@@ -401,7 +427,7 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
                 "winning_strategy": strat_num,
                 "winning_strategy_name": strat_name,
                 "winning_attempt_number": attempt_val,
-                "download_url": f"/files/{package}/{best_ver}/{best_loc.name}",
+                "download_url": f"/repo/files/{package}/{best_ver}/{best_loc.name}",
                 "apk_name": best_loc.name,
                 "attempts": detailed_attempts,
                 "patch_owners": patch_owners,
@@ -409,7 +435,7 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
                 "failed_patches": [],
                 "applied_count": len(norm_applied),
                 "failed_count": 0,
-                "sha256": best_info.get("sha256"),
+                "sha256": (best_info.get("file", {}).get("sha256") if isinstance(best_info.get("file"), dict) else None) or best_info.get("sha256"),
                 "timestamp": int(effective_time),
                 "timestamp_formatted": dt.strftime("%b %d, %H:%M"),
             }
@@ -418,8 +444,10 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
     patch_owners: dict[str, str] = {}
     options_app_dir = PROJECT_ROOT / "tools" / "automorph-data" / "options" / package
     if options_app_dir.is_dir():
-        for opt_file in options_app_dir.glob("*_options.json"):
-            owner = opt_file.name.replace("_options.json", "")
+        for opt_file in options_app_dir.glob("*_options_*.json"):
+            if "_merge_options" in opt_file.name:
+                continue
+            owner = re.sub(r"_options_(latest|pre-release)\.json$", "", opt_file.name)
             try:
                 with opt_file.open("r", encoding="utf-8") as f:
                     opt_data = json.load(f)
@@ -658,13 +686,13 @@ def get_last_patch_result(package: str, patched_registry: dict[str, Any] | None 
     apk_name = None
     apk_file = PATCHED_DIR / package / card_version / f"{package}_{card_version}_patched.apk"
     if apk_file.is_file():
-        download_url = f"/files/{package}/{card_version}/{package}_{card_version}_patched.apk"
+        download_url = f"/repo/files/{package}/{card_version}/{package}_{card_version}_patched.apk"
         apk_name = f"{package}_{card_version}_patched.apk"
     elif candidate_results:
         for _, cver, _ in candidate_results:
             capk = PATCHED_DIR / package / cver / f"{package}_{cver}_patched.apk"
             if capk.is_file():
-                download_url = f"/files/{package}/{cver}/{package}_{cver}_patched.apk"
+                download_url = f"/repo/files/{package}/{cver}/{package}_{cver}_patched.apk"
                 apk_name = f"{package}_{cver}_patched.apk"
                 break
 
@@ -782,6 +810,7 @@ def get_apps_list() -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     seen_packages: set[str] = set()
     patched_registry = load_patched_registry()
+    global_arch = str(data.get("architecture") or "arm64-v8a").strip()
 
     with CONFIG_PATH.open("r", encoding="utf-8") as f:
         lines = f.readlines()
@@ -790,7 +819,7 @@ def get_apps_list() -> list[dict[str, Any]]:
     if apps_start_idx == -1:
         # Fallback to just active apps if no packages/apps section recognized
         for pkg, item in active_apps_map.items():
-            results.append(_format_app_entry(pkg, item, is_enabled=True, patched_registry=patched_registry))
+            results.append(_format_app_entry(pkg, item, is_enabled=True, patched_registry=patched_registry, global_arch=global_arch))
         return results
 
     for block in blocks:
@@ -802,7 +831,7 @@ def get_apps_list() -> list[dict[str, Any]]:
         is_enabled = not block["is_commented"]
         if is_enabled and pkg in active_apps_map:
             item = active_apps_map[pkg]
-            results.append(_format_app_entry(pkg, item, is_enabled=True, patched_registry=patched_registry))
+            results.append(_format_app_entry(pkg, item, is_enabled=True, patched_registry=patched_registry, global_arch=global_arch))
         else:
             # Parse block lines by stripping comment markers
             block_lines = lines[block["start"]:block["end"]]
@@ -820,7 +849,7 @@ def get_apps_list() -> list[dict[str, Any]]:
             except Exception:
                 item = {"package_name": pkg}
 
-            results.append(_format_app_entry(pkg, item, is_enabled=is_enabled, patched_registry=patched_registry))
+            results.append(_format_app_entry(pkg, item, is_enabled=is_enabled, patched_registry=patched_registry, global_arch=global_arch))
 
     return results
 
@@ -830,20 +859,31 @@ def _format_app_entry(
     item: dict[str, Any],
     is_enabled: bool,
     patched_registry: dict[str, Any] | None = None,
+    global_arch: str = "arm64-v8a",
 ) -> dict[str, Any]:
-    repos = item.get("repos") or []
-    if isinstance(repos, str):
-        repos = [repos]
-    repos = [r.strip() for r in repos if isinstance(r, str) and r.strip()]
+    raw_repos = item.get("repos") or []
+    repos: list[str] = []
+    repo_channels: dict[str, str] = {}
+    for r in raw_repos:
+        if isinstance(r, dict):
+            url = str(r.get("url") or "").strip()
+            if url:
+                repos.append(url)
+                repo_channels[url] = "pre-release" if r.get("pre-release") else "latest"
 
     aliases = item.get("patch_aliases") or []
+    raw_override = item.get("override_arch") or item.get("arch") or None
+    override_arch = str(raw_override).strip() if raw_override else None
 
     return {
         "package": pkg,
         "package_name": pkg,
-        "repos": list(repos),
+        "repos": repos,
+        "repo_channels": repo_channels,
         "patch_aliases": list(aliases) if isinstance(aliases, list) else [],
         "enabled": is_enabled,
+        "override_arch": override_arch,
+        "architecture": override_arch or global_arch,
         "last_result": get_last_patch_result(pkg, patched_registry=patched_registry),
     }
 
@@ -938,19 +978,40 @@ def add_or_update_app(app_data: dict[str, Any]) -> dict[str, Any]:
     if not package:
         raise ValueError("App package name is required.")
 
-    repos = app_data.get("repos") or []
-    if isinstance(repos, str):
-        repos = [repos]
-    repos = [r.strip() for r in repos if isinstance(r, str) and r.strip()]
+    raw_repos = app_data.get("repos") or []
+    repo_channels = app_data.get("repo_channels") or {}
+    repo_entries: list[tuple[str, bool]] = []
+    for r in raw_repos:
+        if isinstance(r, dict):
+            url = str(r.get("url") or "").strip()
+            if url:
+                repo_entries.append((url, bool(r.get("pre-release"))))
+        elif isinstance(r, str) and r.strip():
+            url = r.strip()
+            repo_entries.append((url, repo_channels.get(url) == "pre-release"))
 
     patch_aliases = app_data.get("patch_aliases") or []
 
+    # Determine architecture override
+    raw_arch = app_data.get("override_arch") or app_data.get("architecture")
+    selected_arch = str(raw_arch).strip() if raw_arch else None
+
+    # Load global architecture to know if selected_arch differs
+    try:
+        _, data = load_config_raw()
+        global_arch = str(data.get("architecture") or "arm64-v8a").strip()
+    except Exception:
+        global_arch = "arm64-v8a"
+
     # Format the new app YAML block
     new_block_lines = [f"  - package_name: {package}\n"]
-    if repos:
+    if selected_arch and selected_arch.lower() not in ("", "default", "none", "null") and selected_arch != global_arch:
+        new_block_lines.append(f"    override_arch: {selected_arch}\n")
+    if repo_entries:
         new_block_lines.append("    repos:\n")
-        for r in repos:
-            new_block_lines.append(f"      - {r}\n")
+        for url, is_pre in repo_entries:
+            new_block_lines.append(f"      - url: {url}\n")
+            new_block_lines.append(f"        pre-release: {is_pre}\n")
     if patch_aliases:
         new_block_lines.append("    patch_aliases:\n")
         for item in patch_aliases:
@@ -1049,6 +1110,314 @@ def delete_app(package: str) -> bool:
     return True
 
 
+def _resolve_app_storage_root(config_key: str, default_dir: Path) -> Path:
+    """Resolves a package storage directory from config.yaml, falling back to default_dir."""
+    target = default_dir
+    try:
+        _, data = load_config_raw()
+        raw_loc = data.get(config_key) if isinstance(data, dict) else None
+        if raw_loc and str(raw_loc).strip():
+            candidate = Path(str(raw_loc).strip())
+            target = candidate if candidate.is_absolute() else (PROJECT_ROOT / candidate)
+    except Exception:
+        pass
+    return target.resolve()
+
+
+def resolve_original_root() -> Path:
+    """Resolves the configured unpatched/original APK directory."""
+    return _resolve_app_storage_root("unpatched_app_location", ORIGINAL_DIR)
+
+
+def resolve_patched_root() -> Path:
+    """Resolves the configured patched APK directory."""
+    return _resolve_app_storage_root("patched_app_location", PATCHED_DIR)
+
+
+def _safe_package_subdir(root_dir: Path, package: str) -> Path:
+    """Resolves `<root_dir>/<package>` and guarantees it stays strictly inside `root_dir`."""
+    cleaned = package.strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise ValueError(f"Invalid package name: '{package}'")
+    root_resolved = root_dir.resolve()
+    candidate = (root_resolved / cleaned).resolve()
+    candidate.relative_to(root_resolved)
+    if candidate == root_resolved:
+        raise ValueError(f"Invalid package subdir for '{package}'")
+    return candidate
+
+
+def _dir_stats(directory: Path) -> tuple[int, int]:
+    """Returns `(file_count, total_bytes)` for all files under `directory`."""
+    if not directory.is_dir():
+        return 0, 0
+    file_count = 0
+    total_bytes = 0
+    for entry in directory.rglob("*"):
+        try:
+            if entry.is_file():
+                file_count += 1
+                total_bytes += entry.stat().st_size
+        except OSError:
+            pass
+    return file_count, total_bytes
+
+
+def is_app_configured(package: str) -> bool:
+    """Returns True if `package` has an active or commented block in config.yaml."""
+    package = package.strip()
+    if not CONFIG_PATH.is_file():
+        return False
+    with CONFIG_PATH.open("r", encoding="utf-8") as f:
+        lines = f.readlines()
+    _, _, blocks = _find_apps_blocks(lines)
+    return any(b["package"] == package for b in blocks)
+
+
+def get_package_artifact_stats(package: str) -> dict[str, Any]:
+    """Inspects on-disk artifacts and state entries belonging to a single package."""
+    orig_dir = _safe_package_subdir(resolve_original_root(), package)
+    patched_dir = _safe_package_subdir(resolve_patched_root(), package)
+    opts_dir = _safe_package_subdir(OPTIONS_DIR, package)
+
+    orig_count, orig_bytes = _dir_stats(orig_dir)
+    patched_count, patched_bytes = _dir_stats(patched_dir)
+    opts_count, opts_bytes = _dir_stats(opts_dir)
+
+    registry = load_patched_registry()
+    in_patched_registry = package in registry
+
+    pkg_run_file = STATE_DIR / "package_runs" / f"{package}.json"
+    has_run_state = pkg_run_file.is_file()
+
+    return {
+        "config": {
+            "exists": is_app_configured(package),
+            "has_run_state": has_run_state,
+        },
+        "original": {
+            "exists": orig_dir.is_dir(),
+            "file_count": orig_count,
+            "total_bytes": orig_bytes,
+        },
+        "patched": {
+            "exists": patched_dir.is_dir() or in_patched_registry,
+            "dir_exists": patched_dir.is_dir(),
+            "in_registry": in_patched_registry,
+            "file_count": patched_count,
+            "total_bytes": patched_bytes,
+        },
+        "options": {
+            "exists": opts_dir.is_dir(),
+            "file_count": opts_count,
+            "total_bytes": opts_bytes,
+        },
+        "has_run_state": has_run_state,
+    }
+
+
+def delete_package_dir(root_dir: Path, package: str) -> tuple[bool, int]:
+    """Deletes `<root_dir>/<package>` if present and returns `(existed, freed_bytes)`."""
+    target = _safe_package_subdir(root_dir, package)
+    if not target.exists():
+        return False, 0
+    _, freed_bytes = _dir_stats(target)
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        freed_bytes = target.stat().st_size
+        target.unlink(missing_ok=True)
+    return True, freed_bytes
+
+
+def remove_package_from_patched_json(package: str) -> bool:
+    """Removes `package` from patched.json if present. Returns True if modified."""
+    target = PATCHED_JSON_PATH
+    if not target.is_file():
+        alt = PROJECT_ROOT / "tools" / "state" / "patched.json"
+        if alt.is_file():
+            target = alt
+        else:
+            return False
+
+    try:
+        with target.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        logger.warning(f"Failed reading {target} for removal of {package}: {e}")
+        return False
+
+    if not isinstance(data, dict) or package not in data:
+        return False
+
+    data.pop(package, None)
+    with target.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    return True
+
+
+def _load_patched_json_target() -> tuple[Path | None, dict[str, Any]]:
+    """Returns `(path, parsed_dict)` for patched.json if present."""
+    target = PATCHED_JSON_PATH
+    if not target.is_file():
+        alt = PROJECT_ROOT / "tools" / "state" / "patched.json"
+        if alt.is_file():
+            target = alt
+        else:
+            return None, {}
+    try:
+        with target.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        return target, (data if isinstance(data, dict) else {})
+    except Exception as e:
+        logger.warning(f"Failed reading {target}: {e}")
+        return target, {}
+
+
+def get_patched_path_impact(rel_parts: tuple[str, ...], target_path: Path) -> list[dict[str, str]]:
+    """
+    Determines which `(package, version)` entries in `patched.json` are backed by
+    a relative path inside `apps/patched/` (e.g. `<pkg>`, `<pkg>/<ver>`, or `<pkg>/<ver>/<apk>`).
+    """
+    if not rel_parts:
+        return []
+    _, registry = _load_patched_json_target()
+    pkg = rel_parts[0]
+    versions = registry.get(pkg)
+    if not isinstance(versions, dict) or not versions:
+        return []
+
+    affected: list[dict[str, str]] = []
+    if len(rel_parts) == 1:
+        for ver in versions.keys():
+            affected.append({"package": pkg, "version": str(ver)})
+        return affected
+
+    ver_part = rel_parts[1]
+    if len(rel_parts) == 2:
+        if ver_part in versions:
+            affected.append({"package": pkg, "version": ver_part})
+        return affected
+
+    # File or nested path inside `<pkg>/<ver>/...`
+    if target_path.is_file():
+        resolved_target = target_path.resolve()
+        for ver_name, info in versions.items():
+            if not isinstance(info, dict):
+                continue
+            file_info = info.get("file", {}) if isinstance(info.get("file"), dict) else {}
+            loc_str = str(file_info.get("location") or info.get("location") or "")
+            file_name = str(file_info.get("file_name") or "")
+            matches_loc = False
+            if loc_str:
+                try:
+                    matches_loc = Path(loc_str).resolve() == resolved_target
+                except OSError:
+                    matches_loc = False
+            matches_rel = (str(ver_name) == ver_part and file_name == target_path.name)
+            if matches_loc or matches_rel:
+                affected.append({"package": pkg, "version": str(ver_name)})
+    return affected
+
+
+def remove_versions_from_patched_json(affected: list[dict[str, str]]) -> tuple[bool, list[str]]:
+    """
+    Removes specific `{package, version}` entries from `patched.json`, popping any
+    package whose versions dict becomes empty. Returns `(modified, emptied_packages)`.
+    """
+    if not affected:
+        return False, []
+    target, data = _load_patched_json_target()
+    if target is None or not data:
+        return False, []
+
+    modified = False
+    emptied_packages: list[str] = []
+    for item in affected:
+        pkg = item.get("package", "")
+        ver = item.get("version", "")
+        pkg_versions = data.get(pkg)
+        if isinstance(pkg_versions, dict) and ver in pkg_versions:
+            pkg_versions.pop(ver, None)
+            modified = True
+            if not pkg_versions:
+                data.pop(pkg, None)
+                if pkg not in emptied_packages:
+                    emptied_packages.append(pkg)
+
+    if modified:
+        with target.open("w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    return modified, emptied_packages
+
+
+def cleanup_package_run_state(package: str) -> dict[str, bool]:
+    """Removes per-package run report and prunes stale entries from last_run_report.json."""
+    pkg_run_removed = False
+    last_report_updated = False
+
+    pkg_run_file = STATE_DIR / "package_runs" / f"{package}.json"
+    if pkg_run_file.is_file():
+        try:
+            pkg_run_file.unlink()
+            pkg_run_removed = True
+        except OSError as e:
+            logger.warning(f"Failed removing {pkg_run_file}: {e}")
+
+    last_report_file = STATE_DIR / "logs" / "last_run_report.json"
+    if last_report_file.is_file():
+        try:
+            with last_report_file.open("r", encoding="utf-8") as f:
+                rep = json.load(f)
+            if isinstance(rep, dict):
+                changed = False
+                for section in ("success", "failures"):
+                    bucket = rep.get(section)
+                    if isinstance(bucket, dict) and package in bucket:
+                        bucket.pop(package, None)
+                        changed = True
+                if changed:
+                    with last_report_file.open("w", encoding="utf-8") as f:
+                        json.dump(rep, f, indent=2)
+                    last_report_updated = True
+        except Exception as e:
+            logger.warning(f"Failed pruning {package} from {last_report_file}: {e}")
+
+    return {
+        "package_run_removed": pkg_run_removed,
+        "last_report_updated": last_report_updated,
+    }
+
+
+def cleanup_package_options(package: str) -> dict[str, Any]:
+    """Deletes `options/<package>` and removes matching keys from options_checksum.json."""
+    dir_removed, freed_bytes = delete_package_dir(OPTIONS_DIR, package)
+    checksums_updated = False
+
+    checksum_file = STATE_DIR / "options_checksum.json"
+    if checksum_file.is_file():
+        try:
+            with checksum_file.open("r", encoding="utf-8") as f:
+                checksums = json.load(f)
+            if isinstance(checksums, dict):
+                prefix = f"{package}/"
+                to_delete = [k for k in checksums if isinstance(k, str) and k.startswith(prefix)]
+                if to_delete:
+                    for k in to_delete:
+                        checksums.pop(k, None)
+                    with checksum_file.open("w", encoding="utf-8") as f:
+                        json.dump(checksums, f, indent=2, sort_keys=True)
+                    checksums_updated = True
+        except Exception as e:
+            logger.warning(f"Failed pruning {package} from {checksum_file}: {e}")
+
+    return {
+        "dir_removed": dir_removed,
+        "freed_bytes": freed_bytes,
+        "checksums_updated": checksums_updated,
+    }
+
+
 def get_patch_repos() -> list[str]:
     _, data = load_config_raw()
     repos = data.get("patch_repos") or []
@@ -1072,19 +1441,145 @@ def add_patch_repo(repo_url: str) -> bool:
     return True
 
 
+def _normalize_repo_url(repo_url: str) -> str:
+    """Normalizes a repository URL by stripping whitespace, outer quotes, and trailing slashes."""
+    cleaned = repo_url.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.rstrip("/")
+
+
+def _remove_repo_from_package_block(
+    block_lines: list[str],
+    is_commented: bool,
+    target_url: str,
+) -> tuple[list[str], bool]:
+    """Removes matching `{url, pre-release}` entries from a single package block."""
+    new_lines: list[str] = []
+    in_repos = False
+    repos_header_idx: int | None = None
+    repos_indent: int | None = None
+    repos_has_remaining_items = False
+    repos_removed_here = False
+    skip_item_indent: int | None = None
+    block_changed = False
+
+    def _finalize_repos_header() -> None:
+        nonlocal in_repos, repos_header_idx, repos_indent, repos_has_remaining_items, repos_removed_here
+        if in_repos and repos_removed_here and not repos_has_remaining_items and repos_header_idx is not None:
+            del new_lines[repos_header_idx]
+        in_repos = False
+        repos_header_idx = None
+        repos_indent = None
+        repos_has_remaining_items = False
+        repos_removed_here = False
+
+    for line in block_lines:
+        if not line.strip():
+            new_lines.append(line)
+            continue
+
+        line_is_comment = line.lstrip().startswith("#")
+        if not is_commented and line_is_comment:
+            # Preserve comments inside active blocks; track commented `- url:` so we don't drop `repos:` above them.
+            if in_repos and re.match(r"^\s*#\s*-\s+url\s*:", line):
+                repos_has_remaining_items = True
+            new_lines.append(line)
+            continue
+        if is_commented and not line_is_comment:
+            new_lines.append(line)
+            continue
+
+        effective = re.sub(r"^(\s*)#\s?", r"\1", line) if is_commented else line
+        indent = len(effective) - len(effective.lstrip(" "))
+
+        if skip_item_indent is not None:
+            if indent > skip_item_indent:
+                block_changed = True
+                continue
+            skip_item_indent = None
+
+        if in_repos and repos_indent is not None:
+            if indent <= repos_indent:
+                _finalize_repos_header()
+            else:
+                url_match = re.match(r"^\s*-\s+url\s*:\s*(.+?)(?:\s+#.*)?\s*$", effective)
+                if url_match:
+                    candidate_url = _normalize_repo_url(url_match.group(1))
+                    if candidate_url == target_url:
+                        skip_item_indent = indent
+                        repos_removed_here = True
+                        block_changed = True
+                        continue
+                    repos_has_remaining_items = True
+                elif re.match(r"^\s*-\s+", effective):
+                    repos_has_remaining_items = True
+
+        if not in_repos and re.match(r"^\s*repos\s*:\s*(?:#.*)?$", effective):
+            in_repos = True
+            repos_header_idx = len(new_lines)
+            repos_indent = indent
+            repos_has_remaining_items = False
+            repos_removed_here = False
+
+        new_lines.append(line)
+
+    _finalize_repos_header()
+    return new_lines, block_changed
+
+
+def _remove_repo_from_package_blocks(lines: list[str], target_url: str) -> tuple[list[str], bool]:
+    """Removes matching `{url, pre-release}` repo entries from all package blocks in config.yaml."""
+    apps_start_idx, _, blocks = _find_apps_blocks(lines)
+    if apps_start_idx == -1 or not blocks:
+        return lines, False
+
+    any_changed = False
+    updated_lines: list[str] = list(lines[: blocks[0]["start"]])
+
+    for idx, block in enumerate(blocks):
+        start = block["start"]
+        end = block["end"]
+        migrated_block, block_changed = _remove_repo_from_package_block(
+            lines[start:end],
+            is_commented=block["is_commented"],
+            target_url=target_url,
+        )
+        if block_changed:
+            any_changed = True
+        updated_lines.extend(migrated_block)
+        next_start = blocks[idx + 1]["start"] if idx + 1 < len(blocks) else len(lines)
+        if end < next_start:
+            updated_lines.extend(lines[end:next_start])
+
+    return updated_lines, any_changed
+
+
 def delete_patch_repo(repo_url: str) -> bool:
-    repo_url = repo_url.strip()
-    yaml, data = load_config_raw()
-    repos = data.get("patch_repos")
-    if not repos:
+    """Removes a repository URL from top-level `patch_repos` and all `packages[].repos` entries."""
+    target_url = _normalize_repo_url(repo_url)
+    if not target_url:
         return False
 
-    initial_len = len(repos)
-    data["patch_repos"] = [r for r in repos if str(r).strip() != repo_url]
-    if len(data["patch_repos"]) < initial_len:
-        save_config_raw(yaml, data)
-        return True
-    return False
+    yaml, data = load_config_raw()
+    removed_from_global = False
+    repos = data.get("patch_repos")
+    if repos:
+        filtered = [r for r in repos if _normalize_repo_url(str(r)) != target_url]
+        if len(filtered) < len(repos):
+            data["patch_repos"] = filtered
+            save_config_raw(yaml, data)
+            removed_from_global = True
+
+    removed_from_packages = False
+    if CONFIG_PATH.is_file():
+        with CONFIG_PATH.open("r", encoding="utf-8") as f:
+            lines = f.readlines()
+        updated_lines, removed_from_packages = _remove_repo_from_package_blocks(lines, target_url)
+        if removed_from_packages:
+            save_raw_lines(updated_lines, backup=not removed_from_global)
+
+    return removed_from_global or removed_from_packages
 
 
 def get_full_config() -> dict[str, Any]:
@@ -1161,6 +1656,24 @@ def get_all_settings() -> dict[str, Any]:
     except (ValueError, TypeError):
         max_patched_packages = None
 
+    scripts_dir = str(PROJECT_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import dispatcher
+
+    available_endpoints = dispatcher.get_all_ingress_endpoints(data)
+    resolved_endpoints = dispatcher.resolve_tunnel_endpoints(data)
+    active_base_url = resolved_endpoints[0]["base_url"] if resolved_endpoints else "http://localhost:8080"
+    active_endpoint_id = resolved_endpoints[0]["id"] if resolved_endpoints else "local"
+
+    saved_preferred = str(data.get("preferred_endpoint") or "").strip().lower()
+    effective_preferred = saved_preferred if (saved_preferred and saved_preferred != "auto") else active_endpoint_id
+
+    raw_custom = data.get("custom_base_url") or data.get("base_url")
+    if raw_custom is None:
+        raw_custom = os.getenv("BASE_URL") or os.getenv("EXTERNAL_URL") or ""
+    custom_base_url = str(raw_custom).strip()
+
     return {
         "system": {
             "architecture": str(data.get("architecture") or "arm64-v8a"),
@@ -1172,6 +1685,12 @@ def get_all_settings() -> dict[str, Any]:
             "max_logs": max_logs,
             "max_original_packages": max_original_packages,
             "max_patched_packages": max_patched_packages,
+            "preferred_endpoint": effective_preferred,
+            "active_endpoint_id": active_endpoint_id,
+            "custom_base_url": custom_base_url,
+            "base_url": active_base_url,
+            "active_base_url": active_base_url,
+            "available_endpoints": available_endpoints,
         },
         "tunnels": {
             "tailscale": {
@@ -1234,7 +1753,44 @@ def update_system_settings(settings: dict[str, Any]) -> dict[str, Any]:
         except (ValueError, TypeError):
             data["max_patched_packages"] = None
 
+    if "preferred_endpoint" in settings:
+        pref = str(settings["preferred_endpoint"]).strip().lower() if settings["preferred_endpoint"] else "auto"
+        data["preferred_endpoint"] = pref
+
+    if "custom_base_url" in settings or "base_url" in settings:
+        raw_val = settings.get("custom_base_url") if "custom_base_url" in settings else settings.get("base_url")
+        val = str(raw_val).strip() if raw_val is not None else ""
+        data.pop("base_url", None)
+        if val:
+            data["custom_base_url"] = val
+            os.environ["BASE_URL"] = val
+        else:
+            data["custom_base_url"] = None
+            os.environ.pop("BASE_URL", None)
+
+        env_file = PROJECT_ROOT / ".env"
+        if env_file.is_file():
+            try:
+                from dotenv import set_key
+                set_key(str(env_file), "BASE_URL", val)
+            except Exception as e:
+                logger.warning(f"Could not write BASE_URL to .env: {e}")
+
     save_config_raw(yaml, data)
+
+    if PATCHED_JSON_PATH.is_file():
+        try:
+            scripts_dir = str(PROJECT_ROOT / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import dispatcher
+            import manager
+            endpoints = dispatcher.resolve_tunnel_endpoints(data)
+            active_base_url = endpoints[0]["base_url"] if endpoints else "http://localhost:8080"
+            manager.build_all_jsons(STATE_DIR, PATCHED_JSON_PATH, active_base_url)
+        except Exception as e:
+            logger.warning(f"Could not rebuild Obtainium/FDroid JSONs after settings update: {e}")
+
     return get_all_settings()["system"]
 
 

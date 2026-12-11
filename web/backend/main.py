@@ -12,18 +12,21 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
+import shutil
 import sys
 import time
 from typing import Any
 import urllib.parse
+import uuid
 
-from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi import Body, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 from pydantic import BaseModel
 
-from . import config_manager, mutex, options_manager, update_checker
+from . import config_manager, mutex, options_manager, repo_version_checker, update_checker
 from .runner import runner
 
 
@@ -32,8 +35,17 @@ logger = logging.getLogger("automorph.api")
 
 app = FastAPI(title="AutoMorph Management API", version="2.1.0")
 
-# Enable gzip compression for responses >= 1000 bytes (e.g. 3.6MB catalog -> ~250KB)
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+# Enable gzip compression for responses >= 1000 bytes (e.g. 3.6MB catalog -> ~250KB),
+# but exclude Android APKs and binary streams so they stream uncompressed with Content-Length intact.
+EXCLUDED_COMPRESSION_TYPES = DEFAULT_EXCLUDED_CONTENT_TYPES + (
+    "application/vnd.android.package-archive",
+    "application/octet-stream",
+)
+app.add_middleware(
+    GZipMiddleware,
+    minimum_size=1000,
+    exclude_content_types=EXCLUDED_COMPRESSION_TYPES,
+)
 
 # Allow CORS for development or external ingress
 app.add_middleware(
@@ -44,15 +56,40 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.middleware("http")
-async def add_no_cache_headers(request: Request, call_next):
-    response = await call_next(request)
-    path = request.url.path.lower()
-    if path.startswith("/api/") or path.endswith((".js", ".css", ".html")) or path in ("/", ""):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
-    return response
+class NoCacheHeadersMiddleware:
+    """Pure ASGI middleware to attach no-cache headers without BaseHTTPMiddleware disconnect errors."""
+
+    def __init__(self, asgi_app: Any) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "").lower()
+        needs_no_cache = (
+            path.startswith("/api/")
+            or path.endswith((".js", ".css", ".html"))
+            or path in ("/", "")
+        )
+        if not needs_no_cache:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_no_cache(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                from starlette.datastructures import MutableHeaders
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+                headers["Pragma"] = "no-cache"
+                headers["Expires"] = "0"
+            await send(message)
+
+        await self.app(scope, receive, send_with_no_cache)
+
+
+app.add_middleware(NoCacheHeadersMiddleware)
 
 from dotenv import load_dotenv
 
@@ -68,8 +105,11 @@ if (PROJECT_ROOT / ".env").is_file():
 class AppConfigRequest(BaseModel):
     package: str
     package_name: str | None = None
-    repos: list[str] = []
+    repos: list[str | dict[str, Any]] = []
+    repo_channels: dict[str, str] = {}
     patch_aliases: list[dict[str, Any]] = []
+    override_arch: str | None = None
+    architecture: str | None = None
 
 
 class AppToggleRequest(BaseModel):
@@ -86,13 +126,19 @@ class RepoRequest(BaseModel):
     repo_url: str
 
 
+class RepoDownloadRequest(BaseModel):
+    repo_url: str
+    channel: str = "latest"
+
+
 class OptionsSaveRequest(BaseModel):
     patches: dict[str, Any]
     meta: dict[str, Any] | None = None
 
 
 class DownloadOptionsRequest(BaseModel):
-    repos: list[str] = []
+    repos: list[str | dict[str, Any]] | None = None
+    repo_channels: dict[str, str] = {}
     force: bool = False
 
 
@@ -106,6 +152,9 @@ class SystemSettingsRequest(BaseModel):
     max_logs: int | None = None
     max_original_packages: int | None = None
     max_patched_packages: int | None = None
+    preferred_endpoint: str | None = None
+    custom_base_url: str | None = None
+    base_url: str | None = None
 
 
 class TunnelsSettingsRequest(BaseModel):
@@ -130,6 +179,13 @@ class EmailSettingsRequest(BaseModel):
 class TestEmailRequest(BaseModel):
     email_config: dict[str, Any] | None = None
     recipient: str | None = None
+
+
+class DeleteAppRequest(BaseModel):
+    delete_config: bool = True
+    delete_patched: bool = False
+    delete_original: bool = False
+    delete_options: bool = False
 
 
 def format_bytes(bytes_count: int) -> str:
@@ -231,7 +287,8 @@ def get_storage_stats() -> dict[str, Any]:
             if isinstance(versions, dict):
                 for ver, info in versions.items():
                     if isinstance(info, dict):
-                        loc_str = str(info.get("location") or "")
+                        file_info = info.get("file", {}) if isinstance(info.get("file"), dict) else {}
+                        loc_str = str(file_info.get("location") or info.get("location") or "")
                         loc = Path(loc_str) if loc_str else None
                         if not loc or not loc.is_file():
                             candidate = patched_dir / pkg / ver / f"{pkg}_{ver}_patched.apk"
@@ -329,6 +386,27 @@ async def startup_event() -> None:
     # Ensure default config.yaml and app_sources.yaml exist
     config_manager.ensure_config_exists()
 
+    # Check and migrate legacy patched.json and config.yaml schemas if present (pre-v1.0 migration)
+    try:
+        scripts_dir = str(PROJECT_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import migrate_patched_json
+        patched_json_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "patched.json"
+        if patched_json_file.is_file():
+            migrate_patched_json.migrate_patched_json(patched_json_file)
+    except Exception as e:
+        logger.warning(f"Could not check/migrate patched.json on startup: {e}")
+
+    try:
+        import migrate_config_yaml
+        config_yaml_file = PROJECT_ROOT / "tools" / "automorph-data" / "config.yaml"
+        options_dir = PROJECT_ROOT / "tools" / "automorph-data" / "options"
+        if config_yaml_file.is_file():
+            migrate_config_yaml.migrate_all(config_yaml_file, options_dir)
+    except Exception as e:
+        logger.warning(f"Could not check/migrate config.yaml on startup: {e}")
+
     # Apply configured system timezone
     config_manager.apply_timezone()
 
@@ -387,7 +465,7 @@ async def check_updates(force: bool = False) -> dict[str, Any]:
 
 
 @app.get("/api/status")
-async def get_status() -> dict[str, Any]:
+def get_status() -> dict[str, Any]:
     active_lock = mutex.get_active_lock()
     last_run = runner.get_last_run_info()
 
@@ -400,8 +478,9 @@ async def get_status() -> dict[str, Any]:
         for p in packages:
             if isinstance(p, dict):
                 for r in p.get("repos", []):
-                    if r and isinstance(r, str):
-                        all_repos.add(r.strip())
+                    url = r.get("url") if isinstance(r, dict) else None
+                    if url and isinstance(url, str):
+                        all_repos.add(url.strip())
         repos_count = len(all_repos)
     except Exception:
         configured_apps_count = 0
@@ -438,7 +517,7 @@ async def get_status() -> dict[str, Any]:
 
 
 @app.get("/api/catalog")
-async def get_catalog(refresh: bool = False) -> Response:
+def get_catalog(refresh: bool = False) -> Response:
     """
     Serves the Morphe bundles catalog (store, bundles, compatibilities) enriched
     with official Morphe default applications and the MorpheApp/morphe-patches bundle.
@@ -467,7 +546,7 @@ async def get_catalog(refresh: bool = False) -> Response:
 
 
 @app.get("/api/config")
-async def get_config() -> dict[str, Any]:
+def get_config() -> dict[str, Any]:
     try:
         return config_manager.get_full_config()
     except Exception as e:
@@ -475,7 +554,7 @@ async def get_config() -> dict[str, Any]:
 
 
 @app.get("/api/settings")
-async def get_settings() -> dict[str, Any]:
+def get_settings() -> dict[str, Any]:
     try:
         return config_manager.get_all_settings()
     except Exception as e:
@@ -551,17 +630,172 @@ async def toggle_app(req: AppToggleRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _rebuild_feeds_and_invalidate_cache(base_url: str) -> bool:
+    """Rebuilds index-v2.json and obtainium-export.json from patched.json and clears storage cache."""
+    global _last_storage_stats, _last_storage_stats_time
+    _last_storage_stats = {}
+    _last_storage_stats_time = 0.0
+
+    state_dir = config_manager.STATE_DIR
+    patched_json = config_manager.PATCHED_JSON_PATH
+    if not patched_json.is_file():
+        return False
+
+    try:
+        scripts_dir = PROJECT_ROOT / "scripts"
+        if not scripts_dir.is_dir():
+            scripts_dir = Path(__file__).resolve().parent.parent.parent / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import manager
+        manager.build_all_jsons(state_dir, patched_json, base_url)
+        return True
+    except Exception as e:
+        logger.error(f"Error rebuilding Obtainium/FDroid JSONs: {e}")
+        return False
+
+
+@app.get("/api/config/app/{package}/artifacts")
+async def get_app_artifacts(package: str) -> dict[str, Any]:
+    """Returns disk usage and counts for a package's original, patched, and options artifacts."""
+    pkg = _validate_package_name(package)
+    stats = config_manager.get_package_artifact_stats(pkg)
+    for key in ("original", "patched", "options"):
+        section = stats[key]
+        section["formatted_size"] = format_bytes(section["total_bytes"])
+    return {
+        "package": pkg,
+        "pipeline_running": runner.is_running or mutex.get_active_lock() is not None,
+        **stats,
+    }
+
+
 @app.delete("/api/config/app/{package}")
-async def delete_app(package: str) -> dict[str, Any]:
-    success = config_manager.delete_app(package)
-    if not success:
-        raise HTTPException(status_code=404, detail="App package not found in config.")
-    return {"status": "success", "package": package}
+async def delete_app(
+    package: str,
+    request: Request,
+    req: DeleteAppRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    pkg = _validate_package_name(package)
+    if runner.is_running or mutex.get_active_lock() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot remove an app while a patching pipeline run is active.",
+        )
+
+    opts = req or DeleteAppRequest()
+    if not (opts.delete_config or opts.delete_patched or opts.delete_original or opts.delete_options):
+        raise HTTPException(status_code=400, detail="No deletion targets selected.")
+
+    config_removed = False
+    if opts.delete_config:
+        config_removed = config_manager.delete_app(pkg)
+        if not config_removed:
+            raise HTTPException(status_code=404, detail="App package not found in config.")
+
+    run_state_res = {"package_run_removed": False, "last_report_updated": False}
+    if opts.delete_config or opts.delete_patched:
+        run_state_res = config_manager.cleanup_package_run_state(pkg)
+
+    freed_bytes = 0
+    removed: dict[str, bool] = {
+        "config": config_removed,
+        "run_state": run_state_res["package_run_removed"] or run_state_res["last_report_updated"],
+        "patched_files": False,
+        "patched_registry": False,
+        "feeds_rebuilt": False,
+        "original_files": False,
+        "options_files": False,
+    }
+
+    if opts.delete_patched:
+        patched_existed, patched_freed = config_manager.delete_package_dir(
+            config_manager.resolve_patched_root(), pkg
+        )
+        freed_bytes += patched_freed
+        removed["patched_files"] = patched_existed
+        removed["patched_registry"] = config_manager.remove_package_from_patched_json(pkg)
+        removed["feeds_rebuilt"] = _rebuild_feeds_and_invalidate_cache(_get_base_url(request))
+
+    if opts.delete_original:
+        orig_existed, orig_freed = config_manager.delete_package_dir(
+            config_manager.resolve_original_root(), pkg
+        )
+        freed_bytes += orig_freed
+        removed["original_files"] = orig_existed
+
+    if opts.delete_options:
+        opt_res = config_manager.cleanup_package_options(pkg)
+        freed_bytes += opt_res["freed_bytes"]
+        removed["options_files"] = opt_res["dir_removed"] or opt_res["checksums_updated"]
+
+    return {
+        "status": "success",
+        "package": pkg,
+        "removed": removed,
+        "freed_bytes": freed_bytes,
+        "formatted_freed": format_bytes(freed_bytes),
+    }
 
 
 @app.get("/api/config/repos")
 async def get_repos() -> list[str]:
     return config_manager.get_patch_repos()
+
+
+@app.get("/api/repos/versions")
+async def get_repo_versions(force: bool = False) -> dict[str, Any]:
+    """
+    Returns on-disk cached versions and upstream GitHub/GitLab versions
+    (stable and pre-release) for all configured patch repositories.
+    """
+    return await asyncio.to_thread(repo_version_checker.check_repo_versions, force=force)
+
+
+def _ensure_no_active_pipeline_for_repo_update() -> None:
+    if runner.is_running or mutex.get_active_lock() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot update patch repositories while a patching pipeline run is active.",
+        )
+
+
+@app.post("/api/repos/download")
+async def download_repo_update(req: RepoDownloadRequest) -> dict[str, Any]:
+    """
+    Downloads the latest release bundle (.mpp/.jar) for a specific repo and channel.
+    """
+    _ensure_no_active_pipeline_for_repo_update()
+    try:
+        download_res = await asyncio.to_thread(
+            repo_version_checker.download_repo_bundle,
+            req.repo_url,
+            req.channel,
+        )
+        versions = await asyncio.to_thread(repo_version_checker.check_repo_versions, force=False)
+        return {
+            "status": "success",
+            **download_res,
+            "versions": versions,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error downloading repo update for {req.repo_url} ({req.channel}): {e}", exc_info=True)
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@app.post("/api/repos/download-all")
+async def download_all_repo_updates() -> dict[str, Any]:
+    """
+    Downloads all pending cached repository updates detected by repo_version_checker.
+    """
+    _ensure_no_active_pipeline_for_repo_update()
+    try:
+        return await asyncio.to_thread(repo_version_checker.download_all_repo_updates)
+    except Exception as e:
+        logger.error(f"Error downloading all repo updates: {e}", exc_info=True)
+        raise HTTPException(status_code=502, detail=str(e))
 
 
 @app.post("/api/config/repos")
@@ -585,7 +819,7 @@ async def delete_repo(req: RepoRequest) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 @app.get("/api/options/{package}")
-async def get_app_options(package: str) -> dict[str, Any]:
+def get_app_options(package: str) -> dict[str, Any]:
     try:
         return options_manager.get_app_options(package)
     except ValueError as e:
@@ -595,9 +829,9 @@ async def get_app_options(package: str) -> dict[str, Any]:
 
 
 @app.get("/api/options/{package}/{owner}")
-async def get_owner_options(package: str, owner: str) -> dict[str, Any]:
+def get_owner_options(package: str, owner: str, channel: str | None = None) -> dict[str, Any]:
     try:
-        opt = options_manager.get_owner_options(package, owner)
+        opt = options_manager.get_owner_options(package, owner, channel=channel)
         if opt is None:
             raise HTTPException(status_code=404, detail=f"No options found for {package}/{owner}")
         return opt
@@ -615,9 +849,16 @@ async def get_owner_options(package: str, owner: str) -> dict[str, Any]:
 @app.post("/api/options/{package}/download-server")
 async def download_server_options(package: str, req: DownloadOptionsRequest | None = None) -> dict[str, Any]:
     try:
-        repos = req.repos if req else []
+        repos = req.repos if req is not None else None
+        repo_channels = req.repo_channels if req else {}
         force = req.force if req else False
-        res = await asyncio.to_thread(options_manager.ensure_app_options, package, repos=repos, force=force)
+        res = await asyncio.to_thread(
+            options_manager.ensure_app_options,
+            package,
+            repos=repos,
+            force=force,
+            repo_channels=repo_channels,
+        )
         return res
     except Exception as e:
         logger.error(f"Error ensuring options on server for {package}: {e}", exc_info=True)
@@ -632,12 +873,13 @@ async def download_server_options(package: str, req: DownloadOptionsRequest | No
 
 
 @app.post("/api/options/{package}/{owner}")
-async def save_owner_options(package: str, owner: str, req: dict[str, Any]) -> dict[str, Any]:
+async def save_owner_options(package: str, owner: str, req: dict[str, Any], channel: str | None = None) -> dict[str, Any]:
     try:
 
         patches = req.get("patches", {}) if isinstance(req, dict) else {}
         meta = req.get("meta") if isinstance(req, dict) else None
-        return options_manager.save_owner_options(package, owner, patches, meta)
+        req_channel = channel or (req.get("channel") if isinstance(req, dict) else None)
+        return options_manager.save_owner_options(package, owner, patches, meta, channel=req_channel)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -728,7 +970,7 @@ async def stream_logs() -> StreamingResponse:
 
 
 # ---------------------------------------------------------------------------
-# Patched APK Directory Browser & File API (/api/files, /files)
+# Patched APK Directory Browser & File API (/api/files, /repo/files)
 # ---------------------------------------------------------------------------
 
 @app.get("/api/files")
@@ -773,7 +1015,7 @@ async def api_list_patched_files(path: str = "") -> dict[str, Any]:
                     dirs.append({
                         "name": entry.name,
                         "path": rel,
-                        "url": f"/files/{rel}",
+                        "url": f"/repo/files/{rel}",
                         "item_count": child_count,
                         "mtime": datetime.fromtimestamp(st.st_mtime, tz=tz).strftime("%Y-%m-%d %H:%M"),
                     })
@@ -788,7 +1030,7 @@ async def api_list_patched_files(path: str = "") -> dict[str, Any]:
                         "path": rel,
                         "size": format_bytes(st.st_size),
                         "raw_size": st.st_size,
-                        "url": f"/files/{rel}",
+                        "url": f"/repo/files/{rel}",
                         "mtime": datetime.fromtimestamp(st.st_mtime, tz=tz).strftime("%Y-%m-%d %H:%M"),
                         "is_apk": is_apk,
                         "is_result_json": is_result_json,
@@ -828,8 +1070,136 @@ async def api_list_patched_files(path: str = "") -> dict[str, Any]:
     }
 
 
-@app.get("/files")
-@app.get("/files/{subpath:path}")
+def _resolve_patched_target(path: str) -> tuple[Path, Path, tuple[str, ...]]:
+    """Validates and resolves a non-root relative path inside `apps/patched/`."""
+    patched_root = config_manager.resolve_patched_root()
+    cleaned = path.strip().strip("/")
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Target path cannot be empty or root.")
+    target_path = (patched_root / cleaned).resolve()
+    try:
+        rel = target_path.relative_to(patched_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if target_path == patched_root:
+        raise HTTPException(status_code=400, detail="Cannot delete root patched directory.")
+    if not target_path.exists():
+        raise HTTPException(status_code=404, detail="File or directory not found.")
+    return patched_root, target_path, rel.parts
+
+
+def _summarize_patched_target(target_path: Path, rel_parts: tuple[str, ...]) -> dict[str, Any]:
+    """Computes recursive file/dir counts, size, file entries, and patched.json feed impact."""
+    is_dir = target_path.is_dir()
+    file_count = 0
+    dir_count = 0
+    total_bytes = 0
+    files_list: list[dict[str, Any]] = []
+
+    if is_dir:
+        for entry in target_path.rglob("*"):
+            try:
+                if entry.is_dir():
+                    dir_count += 1
+                elif entry.is_file():
+                    sz = entry.stat().st_size
+                    file_count += 1
+                    total_bytes += sz
+                    files_list.append({
+                        "path": entry.relative_to(target_path).as_posix(),
+                        "name": entry.name,
+                        "size": sz,
+                        "formatted_size": format_bytes(sz),
+                    })
+            except OSError:
+                pass
+        files_list.sort(key=lambda item: item["path"].lower())
+    else:
+        file_count = 1
+        try:
+            total_bytes = target_path.stat().st_size
+        except OSError:
+            total_bytes = 0
+        files_list.append({
+            "path": target_path.name,
+            "name": target_path.name,
+            "size": total_bytes,
+            "formatted_size": format_bytes(total_bytes),
+        })
+
+    max_entries = 200
+    files_truncated = len(files_list) > max_entries
+    if files_truncated:
+        files_list = files_list[:max_entries]
+
+    affected_versions = config_manager.get_patched_path_impact(rel_parts, target_path)
+    return {
+        "path": "/".join(rel_parts),
+        "name": target_path.name,
+        "is_dir": is_dir,
+        "file_count": file_count,
+        "dir_count": dir_count,
+        "total_bytes": total_bytes,
+        "formatted_size": format_bytes(total_bytes),
+        "files": files_list,
+        "files_truncated": files_truncated,
+        "affected_versions": affected_versions,
+    }
+
+
+@app.get("/api/files/info")
+async def api_get_patched_item_info(path: str) -> dict[str, Any]:
+    """Returns recursive file counts, total size, and feed impact for a file/dir in apps/patched/."""
+    _, target_path, rel_parts = _resolve_patched_target(path)
+    info = _summarize_patched_target(target_path, rel_parts)
+    info["pipeline_running"] = runner.is_running or mutex.get_active_lock() is not None
+    return info
+
+
+@app.delete("/api/files")
+async def api_delete_patched_item(request: Request, path: str) -> dict[str, Any]:
+    """Deletes a file or directory inside apps/patched/ and syncs patched.json & repo feeds."""
+    if runner.is_running or mutex.get_active_lock() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete patched files while a patching pipeline run is active.",
+        )
+
+    _, target_path, rel_parts = _resolve_patched_target(path)
+    info = _summarize_patched_target(target_path, rel_parts)
+
+    if info["is_dir"]:
+        shutil.rmtree(target_path)
+    else:
+        target_path.unlink()
+
+    affected = info["affected_versions"]
+    registry_updated, emptied_pkgs = config_manager.remove_versions_from_patched_json(affected)
+    for pkg in emptied_pkgs:
+        config_manager.cleanup_package_run_state(pkg)
+
+    feeds_rebuilt = False
+    if registry_updated:
+        feeds_rebuilt = _rebuild_feeds_and_invalidate_cache(_get_base_url(request))
+    else:
+        global _last_storage_stats, _last_storage_stats_time
+        _last_storage_stats = {}
+        _last_storage_stats_time = 0.0
+
+    return {
+        "status": "deleted",
+        "path": info["path"],
+        "name": info["name"],
+        "is_dir": info["is_dir"],
+        "freed_bytes": info["total_bytes"],
+        "formatted_freed": info["formatted_size"],
+        "registry_updated": registry_updated,
+        "feeds_rebuilt": feeds_rebuilt,
+    }
+
+
+@app.api_route("/repo/files", methods=["GET", "HEAD"])
+@app.api_route("/repo/files/{subpath:path}", methods=["GET", "HEAD"])
 async def serve_patched_files(request: Request, subpath: str = "") -> Response:
     """
     Serves files from apps/patched/.
@@ -889,7 +1259,19 @@ async def serve_patched_files(request: Request, subpath: str = "") -> Response:
 # ---------------------------------------------------------------------------
 
 def _get_base_url(request: Request) -> str:
-    """Detects external public base URL from headers or fallback."""
+    """Detects external public base URL from settings, headers, tunnels, or fallback."""
+    try:
+        cfg_settings = config_manager.get_all_settings()
+        custom_base = cfg_settings.get("system", {}).get("base_url")
+        if custom_base:
+            scripts_dir = str(PROJECT_ROOT / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import dispatcher
+            return dispatcher.normalize_base_url(custom_base)
+    except Exception:
+        pass
+
     proto = request.headers.get("x-forwarded-proto", request.url.scheme)
     host = request.headers.get("x-forwarded-host", request.headers.get("host", request.url.netloc))
     if host and "localhost" not in host and "127.0.0.1" not in host:
@@ -908,28 +1290,39 @@ def _get_base_url(request: Request) -> str:
 
 
 def _ensure_obtainium_files(base_url: str) -> tuple[Path, Path]:
-    """Ensures index-v2.json and obtainium-export.json are present and up to date."""
+    """Ensures index-v2.json and obtainium-export.json are present and match current base_url."""
     state_dir = PROJECT_ROOT / "tools" / "automorph-data" / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     export_file = state_dir / "obtainium-export.json"
     index_file = state_dir / "index-v2.json"
     patched_json = state_dir / "patched.json"
 
+    needs_rebuild = False
     if not export_file.is_file() or not index_file.is_file():
-        if patched_json.is_file():
-            try:
-                scripts_dir = str(PROJECT_ROOT / "scripts")
-                if scripts_dir not in sys.path:
-                    sys.path.insert(0, scripts_dir)
-                import manager
-                manager.build_all_jsons(state_dir, patched_json, base_url)
-            except Exception as e:
-                logger.error(f"Error auto-generating Obtainium/FDroid JSONs: {e}")
+        needs_rebuild = True
+    else:
+        try:
+            with open(index_file, "r", encoding="utf-8") as f:
+                idx = json.load(f)
+                if idx.get("repo", {}).get("address") != base_url:
+                    needs_rebuild = True
+        except Exception:
+            needs_rebuild = True
+
+    if needs_rebuild and patched_json.is_file():
+        try:
+            scripts_dir = str(PROJECT_ROOT / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import manager
+            manager.build_all_jsons(state_dir, patched_json, base_url)
+        except Exception as e:
+            logger.error(f"Error auto-generating Obtainium/FDroid JSONs: {e}")
 
     return export_file, index_file
 
 
-@app.get("/index-v2.json")
+@app.api_route("/repo/index-v2.json", methods=["GET", "HEAD"])
 async def serve_fdroid_index(request: Request):
     """
     Serves the F-Droid v2 repository index for Obtainium and F-Droid clients.
@@ -941,8 +1334,8 @@ async def serve_fdroid_index(request: Request):
     raise HTTPException(status_code=404, detail="F-Droid repository index not found. No apps patched yet.")
 
 
-@app.get("/automorph-obtainium.json")
-@app.get("/api/obtainium/download")
+@app.api_route("/repo/automorph-obtainium.json", methods=["GET", "HEAD"])
+@app.api_route("/api/obtainium/download", methods=["GET", "HEAD"])
 async def download_obtainium_export(request: Request):
     """
     Directly downloads the Obtainium import configuration file (automorph-obtainium.json).
@@ -1053,7 +1446,7 @@ async def open_obtainium_redirect(request: Request):
     </p>
     <a href="{deep_link}" class="btn">Tap Here to Open Obtainium</a>
     <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,0.08);">
-      <a href="/automorph-obtainium.json" style="color: #9ca3af; font-size: 0.85rem; text-decoration: underline;">
+      <a href="/repo/automorph-obtainium.json" style="color: #9ca3af; font-size: 0.85rem; text-decoration: underline;">
         Or download JSON file directly
       </a>
     </div>
@@ -1061,6 +1454,399 @@ async def open_obtainium_redirect(request: Request):
 </body>
 </html>"""
     return HTMLResponse(content=html)
+
+
+# ---------------------------------------------------------------------------
+# Manual Original Package Upload API (/api/original/...)
+# ---------------------------------------------------------------------------
+
+_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9_.]+$")
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_catalog_compat_cache: dict[str, Any] = {"mtime": 0.0, "versions": {}}
+
+
+def _resolve_original_root() -> Path:
+    """Resolves the unpatched original APK root directory from config.yaml or default."""
+    resolved = config_manager.resolve_original_root()
+    resolved.mkdir(parents=True, exist_ok=True)
+    return resolved
+
+
+def _validate_package_name(package_name: str) -> str:
+    cleaned = package_name.strip()
+    if (
+        not cleaned
+        or not _PKG_NAME_RE.match(cleaned)
+        or ".." in cleaned
+        or cleaned.startswith(".")
+        or cleaned.endswith(".")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid package name.")
+    return cleaned
+
+
+def _validate_version_name(version_name: str) -> str:
+    cleaned = version_name.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 128
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or cleaned in (".", "..")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid version name.")
+    return cleaned
+
+
+def _validate_package_ext(ext: str) -> str:
+    cleaned = ext.strip().lower().lstrip(".")
+    if cleaned not in ("apk", "xapk"):
+        raise HTTPException(status_code=400, detail="Only .apk and .xapk files are supported.")
+    return cleaned
+
+
+def _validate_upload_id(upload_id: str) -> str:
+    cleaned = upload_id.strip()
+    if not _UPLOAD_ID_RE.match(cleaned):
+        raise HTTPException(status_code=400, detail="Invalid upload_id.")
+    return cleaned
+
+
+def _safe_original_path(original_root: Path, *parts: str) -> Path:
+    target = original_root
+    for part in parts:
+        target = target / part
+    resolved = target.resolve()
+    try:
+        resolved.relative_to(original_root.resolve())
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Forbidden path.")
+    if resolved == original_root.resolve():
+        raise HTTPException(status_code=400, detail="Invalid target path.")
+    return resolved
+
+
+def _cleanup_stale_upload_parts(version_dir: Path, max_age_seconds: int = 3600) -> None:
+    if not version_dir.is_dir():
+        return
+    cutoff = time.time() - max_age_seconds
+    for pattern in ("*.part", "*.chunk"):
+        for tmp_file in version_dir.glob(pattern):
+            try:
+                if tmp_file.stat().st_mtime < cutoff:
+                    tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _get_catalog_compatible_versions(package_name: str) -> list[str]:
+    """Reads compatible version strings for a package from morphe_catalog.json (mtime-cached)."""
+    catalog_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "morphe_catalog.json"
+    if not catalog_file.is_file():
+        return []
+
+    try:
+        mtime = catalog_file.stat().st_mtime
+        if mtime != _catalog_compat_cache["mtime"]:
+            with catalog_file.open("r", encoding="utf-8") as f:
+                raw = json.load(f) or {}
+            versions_by_pkg: dict[str, list[str]] = {}
+            for group in raw.get("compatibilities") or []:
+                if not isinstance(group, list):
+                    continue
+                for entry in group:
+                    if not isinstance(entry, dict):
+                        continue
+                    pkg = str(entry.get("packageName") or entry.get("package") or "").strip()
+                    if not pkg or pkg == "__universal__":
+                        continue
+                    bucket = versions_by_pkg.setdefault(pkg, [])
+                    for target in entry.get("targets") or []:
+                        if isinstance(target, dict) and target.get("version"):
+                            ver = str(target["version"]).strip()
+                            if ver and ver not in bucket:
+                                bucket.append(ver)
+            _catalog_compat_cache["mtime"] = mtime
+            _catalog_compat_cache["versions"] = versions_by_pkg
+        return list(_catalog_compat_cache["versions"].get(package_name, []))
+    except Exception:
+        return []
+
+
+def _collect_suggested_versions(package_name: str) -> list[dict[str, str]]:
+    """Collects likely target versions from recent runs, pinned config, built registry, and catalog."""
+    suggestions: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add_suggestion(ver: Any, label: str) -> None:
+        v = str(ver or "").strip()
+        if not v or v.lower() in ("latest", "any", "none", "null") or v in seen:
+            return
+        seen.add(v)
+        suggestions.append({"version": v, "label": label})
+
+    # 1. Recent run attempts / failures (highest relevance if a download failed)
+    pkg_run_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "package_runs" / f"{package_name}.json"
+    if pkg_run_file.is_file():
+        try:
+            with pkg_run_file.open("r", encoding="utf-8") as f:
+                run_data = json.load(f) or {}
+            for tv in run_data.get("target_versions") or []:
+                add_suggestion(tv, "Target version")
+            for att in run_data.get("attempts") or []:
+                if isinstance(att, dict):
+                    stage = str(att.get("stage") or "")
+                    lbl = "Failed download" if "download" in stage.lower() else "Recent attempt"
+                    add_suggestion(att.get("version") or att.get("target_version"), lbl)
+        except Exception:
+            pass
+
+    last_report_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "logs" / "last_run_report.json"
+    if last_report_file.is_file():
+        try:
+            with last_report_file.open("r", encoding="utf-8") as f:
+                rep = json.load(f) or {}
+            fail_entry = (rep.get("failures") or {}).get(package_name)
+            if isinstance(fail_entry, dict):
+                for tv in fail_entry.get("target_versions") or []:
+                    add_suggestion(tv, "Failed target")
+                for att in fail_entry.get("attempts") or []:
+                    if isinstance(att, dict):
+                        stage = str(att.get("stage") or "")
+                        lbl = "Failed download" if "download" in stage.lower() else "Failed attempt"
+                        add_suggestion(att.get("version") or att.get("target_version"), lbl)
+        except Exception:
+            pass
+
+    # 2. Pinned version in config.yaml if present
+    try:
+        _, raw_cfg = config_manager.load_config_raw()
+        for item in (raw_cfg.get("packages") or raw_cfg.get("apps") or []):
+            if isinstance(item, dict):
+                pkg = str(item.get("package_name") or item.get("package") or "").strip()
+                if pkg == package_name and item.get("version"):
+                    add_suggestion(item.get("version"), "Configured version")
+    except Exception:
+        pass
+
+    # 3. Catalog compatible versions (most recent first, capped for UI clarity)
+    catalog_vers = _get_catalog_compatible_versions(package_name)
+    for ver in reversed(catalog_vers[-5:]):
+        add_suggestion(ver, "Compatible")
+
+    # 4. Latest patched version on record
+    try:
+        registry = config_manager.load_patched_registry()
+        pkg_entry = registry.get(package_name)
+        if isinstance(pkg_entry, dict):
+            for ver_name in list(pkg_entry.keys())[-3:]:
+                add_suggestion(ver_name, "Last built")
+    except Exception:
+        pass
+
+    return suggestions[:8]
+
+
+@app.get("/api/original/{package_name}")
+def get_original_package_info(package_name: str) -> dict[str, Any]:
+    """Lists uploaded/cached original packages for a package and suggests target versions."""
+    pkg = _validate_package_name(package_name)
+    original_root = _resolve_original_root()
+    pkg_dir = _safe_original_path(original_root, pkg)
+
+    tz = config_manager.get_current_timezone()
+    versions_on_disk: list[dict[str, Any]] = []
+
+    if pkg_dir.is_dir():
+        for entry in pkg_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            pkg_files = [
+                f for f in entry.iterdir()
+                if f.is_file() and f.suffix.lower() in (".apk", ".xapk")
+            ]
+            if not pkg_files:
+                continue
+            # Prefer exact auto-named file first
+            pkg_files.sort(key=lambda f: (f.stem != pkg, f.name.lower()))
+            primary = pkg_files[0]
+            try:
+                st = primary.stat()
+                versions_on_disk.append({
+                    "version": entry.name,
+                    "filename": primary.name,
+                    "ext": primary.suffix.lower().lstrip("."),
+                    "size_bytes": st.st_size,
+                    "size": format_bytes(st.st_size),
+                    "mtime": datetime.fromtimestamp(st.st_mtime, tz=tz).strftime("%Y-%m-%d %H:%M"),
+                    "mtime_ts": st.st_mtime,
+                })
+            except OSError:
+                pass
+
+    versions_on_disk.sort(key=lambda x: x.get("mtime_ts", 0), reverse=True)
+    for item in versions_on_disk:
+        item.pop("mtime_ts", None)
+
+    try:
+        display_root = str(original_root.relative_to(PROJECT_ROOT))
+    except ValueError:
+        display_root = str(original_root)
+
+    return {
+        "package_name": pkg,
+        "original_root": display_root,
+        "versions_on_disk": versions_on_disk,
+        "suggested_versions": _collect_suggested_versions(pkg),
+    }
+
+
+@app.post("/api/original/upload")
+async def upload_original_package(
+    request: Request,
+    package_name: str,
+    version_name: str,
+    ext: str,
+    upload_id: str = "",
+    chunk_index: int = 0,
+    total_chunks: int = 1,
+) -> dict[str, Any]:
+    """
+    Streams a raw (or chunked) .apk/.xapk upload directly into
+    <original_root>/<package_name>/<version_name>/<package_name>.<ext>.
+    """
+    pkg = _validate_package_name(package_name)
+    ver = _validate_version_name(version_name)
+    clean_ext = _validate_package_ext(ext)
+    uid = _validate_upload_id(upload_id) if upload_id else uuid.uuid4().hex[:16]
+
+    if total_chunks < 1 or chunk_index < 0 or chunk_index >= total_chunks:
+        raise HTTPException(status_code=400, detail="Invalid chunk_index or total_chunks.")
+
+    original_root = _resolve_original_root()
+    version_dir = _safe_original_path(original_root, pkg, ver)
+    version_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_upload_parts(version_dir)
+
+    part_path = version_dir / f"{pkg}.{uid}.part"
+    chunk_path = version_dir / f"{pkg}.{uid}.chunk"
+
+    if chunk_index > 0 and not part_path.is_file():
+        raise HTTPException(
+            status_code=409,
+            detail="Upload session not found or expired. Please restart the upload.",
+        )
+
+    chunk_bytes = 0
+    try:
+        with chunk_path.open("wb") as cf:
+            async for data in request.stream():
+                if data:
+                    cf.write(data)
+                    chunk_bytes += len(data)
+    except Exception as e:
+        chunk_path.unlink(missing_ok=True)
+        logger.warning(f"Upload stream interrupted for {pkg} v{ver} (chunk {chunk_index}): {e}")
+        raise HTTPException(status_code=499, detail="Upload stream interrupted.")
+
+    if chunk_bytes == 0:
+        chunk_path.unlink(missing_ok=True)
+        if chunk_index == 0:
+            part_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Empty upload chunk received.")
+
+    try:
+        if chunk_index == 0:
+            chunk_path.replace(part_path)
+        else:
+            with part_path.open("ab") as pf, chunk_path.open("rb") as cf:
+                shutil.copyfileobj(cf, pf, length=1024 * 1024)
+            chunk_path.unlink(missing_ok=True)
+    except Exception as e:
+        chunk_path.unlink(missing_ok=True)
+        logger.error(f"Failed assembling upload for {pkg} v{ver}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed writing uploaded package to disk.")
+
+    if chunk_index < total_chunks - 1:
+        return {
+            "status": "chunk_received",
+            "upload_id": uid,
+            "chunk_index": chunk_index,
+            "total_chunks": total_chunks,
+            "bytes_written": part_path.stat().st_size,
+        }
+
+    # Final chunk received: remove conflicting candidate package files and finalize atomically
+    dest_path = version_dir / f"{pkg}.{clean_ext}"
+    for old_name in (
+        f"{pkg}.apk",
+        f"{pkg}.xapk",
+        f"{pkg}-{ver}.apk",
+        f"{pkg}-{ver}.xapk",
+    ):
+        old_file = version_dir / old_name
+        if old_file.is_file() and old_file != dest_path:
+            old_file.unlink(missing_ok=True)
+
+    part_path.replace(dest_path)
+    final_size = dest_path.stat().st_size
+
+    try:
+        rel_dest = str(dest_path.relative_to(PROJECT_ROOT))
+    except ValueError:
+        rel_dest = str(dest_path)
+
+    logger.info(f"[+] Uploaded base package for {pkg} v{ver}: {dest_path} ({format_bytes(final_size)})")
+    return {
+        "status": "completed",
+        "package_name": pkg,
+        "version_name": ver,
+        "filename": dest_path.name,
+        "relative_path": rel_dest,
+        "size_bytes": final_size,
+        "size": format_bytes(final_size),
+    }
+
+
+@app.delete("/api/original/upload")
+def cancel_original_upload(package_name: str, version_name: str, upload_id: str) -> dict[str, Any]:
+    """Cleans up temporary .part/.chunk files for a cancelled upload."""
+    pkg = _validate_package_name(package_name)
+    ver = _validate_version_name(version_name)
+    uid = _validate_upload_id(upload_id)
+
+    original_root = _resolve_original_root()
+    version_dir = _safe_original_path(original_root, pkg, ver)
+    for suffix in ("part", "chunk"):
+        tmp = version_dir / f"{pkg}.{uid}.{suffix}"
+        if tmp.is_file():
+            tmp.unlink(missing_ok=True)
+
+    if version_dir.is_dir() and not any(version_dir.iterdir()):
+        version_dir.rmdir()
+
+    return {"status": "cleaned", "upload_id": uid}
+
+
+@app.delete("/api/original/{package_name}/{version_name}")
+def delete_original_package_version(package_name: str, version_name: str) -> dict[str, Any]:
+    """Deletes an uploaded/cached original version directory for a package."""
+    pkg = _validate_package_name(package_name)
+    ver = _validate_version_name(version_name)
+    original_root = _resolve_original_root()
+    version_dir = _safe_original_path(original_root, pkg, ver)
+
+    if not version_dir.exists():
+        raise HTTPException(status_code=404, detail="Original version folder not found.")
+
+    shutil.rmtree(version_dir)
+    pkg_dir = original_root / pkg
+    if pkg_dir.is_dir() and not any(pkg_dir.iterdir()):
+        pkg_dir.rmdir()
+
+    return {"status": "deleted", "package_name": pkg, "version_name": ver}
 
 
 # ---------------------------------------------------------------------------
