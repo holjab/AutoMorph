@@ -2,12 +2,13 @@
 """
 Migration script for AutoMorph patched.json schema.
 
-Migrates pre-restructure (pre-v0.44) flat patched.json entries into the modern
-nested four-domain schema:
-  - metadata: {"time": str, "time_ms": int}
+Migrates pre-restructure (pre-v0.44) flat patched.json entries and legacy
+patch-domain formats (e.g. list-typed patch.repos / applied_patches, missing
+repo owner metadata) into the modern nested four-domain schema:
+  - metadata: {"time": str, "time_ms": int, ...}
   - package:  {"clean_name": str, "source_package_name": str, "patched_package_name": str, ...}
   - file:     {"file_name": str, "location": str, "url": str, "size_bytes": int, ...}
-  - patch:    {"applied_patches": dict, "patch_aliases": dict, "repos": list, ...}
+  - patch:    {"applied_patches": dict, "patch_aliases": dict, "repos": dict, ...}
 
 This script is temporary prior to AutoMorph v1.0 and can be safely deleted once
 all existing instances have upgraded past v1.0.
@@ -24,21 +25,148 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
 
+def _parse_repo_url(repo_url: str | None) -> tuple[str, str, str]:
+    """Extracts (owner, repo_name, repo_type) from a GitHub/GitLab repo URL."""
+    if not repo_url or not isinstance(repo_url, str) or not repo_url.startswith(("http://", "https://")):
+        return ("Unknown Owner", "Unknown Repo Name", "Unknown Repo Type")
+
+    parsed = urlparse(repo_url.rstrip("/"))
+    host = (parsed.hostname or "").lower()
+    repo_type = host.split(".")[0] if host else "Unknown Repo Type"
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    owner = parts[0] if len(parts) >= 1 else "Unknown Owner"
+    repo_name = parts[1].removesuffix(".git") if len(parts) >= 2 else "Unknown Repo Name"
+    return (owner, repo_name, repo_type)
+
+
+def _normalize_repos(raw_repos: Any) -> dict[str, dict[str, Any]]:
+    """Normalizes legacy list or malformed patch.repos values into a nested dict."""
+    if isinstance(raw_repos, dict):
+        normalized: dict[str, dict[str, Any]] = {}
+        for repo, details in raw_repos.items():
+            if isinstance(details, dict):
+                normalized[repo] = details
+            elif isinstance(details, str):
+                normalized[repo] = {
+                    details: {"path": None, "version": None, "sha": None, "applied": True}
+                }
+        return normalized
+
+    if isinstance(raw_repos, list):
+        normalized = {}
+        for item in raw_repos:
+            if isinstance(item, str) and item:
+                normalized.setdefault(item, {})["latest"] = {
+                    "path": None,
+                    "version": None,
+                    "sha": None,
+                    "applied": True,
+                }
+            elif isinstance(item, dict):
+                repo_url = item.get("url") or item.get("repo")
+                if repo_url:
+                    channel = item.get("channel") or "latest"
+                    normalized.setdefault(repo_url, {})[channel] = {
+                        "path": item.get("path"),
+                        "version": item.get("version"),
+                        "sha": item.get("sha"),
+                        "applied": item.get("applied", True),
+                    }
+        return normalized
+
+    return {}
+
+
+def _normalize_applied_patches(raw_applied: Any) -> dict[str, dict[str, Any]]:
+    """Normalizes legacy applied_patches entries and backfills owner/repo metadata."""
+    normalized: dict[str, dict[str, Any]] = {}
+
+    if isinstance(raw_applied, dict):
+        for patch_name, val in raw_applied.items():
+            if isinstance(val, dict):
+                repo = val.get("repo")
+                parsed_owner, parsed_repo_name, parsed_repo_type = _parse_repo_url(repo)
+                entry = dict(val)
+                entry["repo"] = repo
+                entry["owner"] = val.get("owner") or parsed_owner
+                entry["repo_name"] = val.get("repo_name") or parsed_repo_name
+                entry["repo_type"] = val.get("repo_type") or parsed_repo_type
+                entry.setdefault("options", "Unable to determine patch options")
+                entry.setdefault("alias", "Unable to detemine alias")
+                normalized[patch_name] = entry
+            elif isinstance(val, str):
+                repo = val if val.startswith(("http://", "https://")) else None
+                owner, repo_name, repo_type = _parse_repo_url(repo)
+                normalized[patch_name] = {
+                    "repo": repo,
+                    "owner": owner,
+                    "repo_name": repo_name,
+                    "repo_type": repo_type,
+                    "options": "Unable to determine patch options",
+                    "alias": "Unable to detemine alias",
+                }
+        return normalized
+
+    if isinstance(raw_applied, list):
+        for item in raw_applied:
+            if isinstance(item, str) and item:
+                normalized[item] = {
+                    "repo": None,
+                    "owner": "Unknown Owner",
+                    "repo_name": "Unknown Repo Name",
+                    "repo_type": "Unknown Repo Type",
+                    "options": "Unable to determine patch options",
+                    "alias": "Unable to detemine alias",
+                }
+            elif isinstance(item, dict):
+                patch_name = item.get("name") or item.get("patch")
+                if not patch_name:
+                    continue
+                repo = item.get("repo")
+                parsed_owner, parsed_repo_name, parsed_repo_type = _parse_repo_url(repo)
+                normalized[patch_name] = {
+                    "repo": repo,
+                    "owner": item.get("owner") or parsed_owner,
+                    "repo_name": item.get("repo_name") or parsed_repo_name,
+                    "repo_type": item.get("repo_type") or parsed_repo_type,
+                    "options": item.get("options", "Unable to determine patch options"),
+                    "alias": item.get("alias", "Unable to detemine alias"),
+                }
+        return normalized
+
+    return {}
+
+
 def is_legacy_entry(entry: Any) -> bool:
-    """Checks whether a version entry in patched.json conforms to the legacy flat schema."""
+    """Checks whether a version entry in patched.json requires schema migration."""
     if not isinstance(entry, dict):
         return False
-    # A restructured modern entry must have dictionary blocks for metadata, package, and file
+    # A modern entry must have dictionary blocks for metadata, package, file, and patch
     if not isinstance(entry.get("metadata"), dict):
         return True
     if not isinstance(entry.get("package"), dict):
         return True
     if not isinstance(entry.get("file"), dict):
         return True
+    patch = entry.get("patch")
+    if not isinstance(patch, dict):
+        return True
+    repos = patch.get("repos")
+    if not isinstance(repos, dict) or any(not isinstance(v, dict) for v in repos.values()):
+        return True
+    applied_patches = patch.get("applied_patches")
+    if not isinstance(applied_patches, dict):
+        return True
+    for val in applied_patches.values():
+        if not isinstance(val, dict):
+            return True
+        if any(k not in val for k in ("owner", "repo_name", "repo_type")):
+            return True
     return False
 
 
@@ -52,7 +180,7 @@ def migrate_version_entry(pkg_name: str, ver_name: str, old: dict[str, Any]) -> 
     old_file = old.get("file") if isinstance(old.get("file"), dict) else {}
     old_patch = old.get("patch") if isinstance(old.get("patch"), dict) else {}
 
-    # 1. Metadata domain
+    # 1. Metadata domain (preserve existing keys such as icon_url and summary)
     time_str = old_meta.get("time") or old.get("time") or ""
     time_ms = old_meta.get("time_ms") if old_meta.get("time_ms") is not None else old.get("time_ms")
     if time_ms is None and time_str:
@@ -63,9 +191,17 @@ def migrate_version_entry(pkg_name: str, ver_name: str, old: dict[str, Any]) -> 
     elif time_ms is None:
         time_ms = 0
 
+    metadata_block = dict(old_meta)
+    metadata_block["time"] = time_str
+    metadata_block["time_ms"] = time_ms
+
     # 2. Package domain
-    p_code = old_pkg.get("patched_version_code") or old.get("patched_version_code") or old.get("version_code", 0)
-    s_code = old_pkg.get("source_version_code") or old.get("source_version_code") or old.get("version_code", 0)
+    p_code = old_pkg.get("patched_version_code") if old_pkg.get("patched_version_code") is not None else (
+        old.get("patched_version_code") if old.get("patched_version_code") is not None else old.get("version_code", 0)
+    )
+    s_code = old_pkg.get("source_version_code") if old_pkg.get("source_version_code") is not None else (
+        old.get("source_version_code") if old.get("source_version_code") is not None else old.get("version_code", 0)
+    )
 
     # 3. File domain
     location = old_file.get("location") or old.get("location") or ""
@@ -82,18 +218,17 @@ def migrate_version_entry(pkg_name: str, ver_name: str, old: dict[str, Any]) -> 
     file_size_str = old_file.get("file_size") or old.get("file_size") or "0 B"
 
     # 4. Patch domain
-    repos = old_patch.get("repos") or old.get("repos") or []
-    if not isinstance(repos, (dict, list)):
-        repos = list(repos)
+    raw_repos = old_patch.get("repos") if "repos" in old_patch else old.get("repos")
+    repos = _normalize_repos(raw_repos)
+
+    raw_applied = old_patch.get("applied_patches") if "applied_patches" in old_patch else old.get("applied_patches")
+    applied_patches = _normalize_applied_patches(raw_applied)
 
     strat = old_patch.get("strat") or old.get("strat") or 1
     attempt = old_patch.get("attempt") or old.get("attempt") or 1
 
     return {
-        "metadata": {
-            "time": time_str,
-            "time_ms": time_ms
-        },
+        "metadata": metadata_block,
         "package": {
             "clean_name": old_pkg.get("clean_name") or old.get("clean_name") or pkg_name,
             "source_package_name": old_pkg.get("source_package_name") or old.get("source_package_name") or pkg_name,
@@ -115,7 +250,7 @@ def migrate_version_entry(pkg_name: str, ver_name: str, old: dict[str, Any]) -> 
             "sha256": old_file.get("sha256") or old.get("sha256") or ""
         },
         "patch": {
-            "applied_patches": old_patch.get("applied_patches") or old.get("applied_patches") or {},
+            "applied_patches": applied_patches,
             "patch_aliases": old_patch.get("patch_aliases") or old.get("patch_aliases") or {},
             "repos": repos,
             "strat": strat,

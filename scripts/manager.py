@@ -80,7 +80,7 @@ class Patched:
                     
                     repo_info = self.repo_details.get(repo, {})
                     aliases = self.enabled_patches_per_app.get(package_name)
-                    
+
                     if repo and aliases:
                         for al, rs in aliases.items():
                             if rs.get(repo) == patch_name:
@@ -507,7 +507,6 @@ def main(patched: dict, repo_details: dict, detailed_package_list, base_url: str
     write_json(p.patched_data, patched_json)
 
 def remake_patched(project_root: Path, base_url: str, patched_json: Path, patched_dir: Path):
-
     morphe_log = project_root / "tools" / "morphe-data" / "patched-apps.json"
 
     if not patched_dir.is_dir():
