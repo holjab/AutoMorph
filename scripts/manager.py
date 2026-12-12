@@ -77,15 +77,20 @@ class Patched:
 
                     if isinstance(bundles, list):
                         repo, patch_options = self.find_repo(patch_name, bundles, target_shas)
-
+                    
+                    repo_info = self.repo_details.get(repo, {})
                     aliases = self.enabled_patches_per_app.get(package_name)
+
                     if repo and aliases:
                         for al, rs in aliases.items():
                             if rs.get(repo) == patch_name:
                                 alias = al
-
+                                
                     applied_patches[patch_name] = {
                         'repo': repo,
+                        'owner': repo_info.get('owner') or 'Unknown Owner',
+                        'repo_name': repo_info.get('repo_name') or 'Unknown Repo Name',
+                        'repo_type': repo_info.get('repo_type') or 'Unknown Repo Type',
                         'options': patch_options,
                         'alias': alias
                     }
@@ -385,6 +390,7 @@ class FDroid:
                 patched_package_name = v_details['package'].get('patched_package_name', package_name)
                 time = v_details['metadata'].get('time_ms')
                 icon_url = v_details['metadata'].get('icon_url')
+                changelog = self.generate_changelog(v_details)
           
                 if patched_package_name not in index['packages']:
                     added = self.existing_index.get('packages', {}).get(patched_package_name, {}).get('metadata', {}).get('added')
@@ -400,7 +406,7 @@ class FDroid:
                                 'en-US': v_details['metadata'].get('summary') or "Patched with AutoMorph"
                             },
                             'authorName': 'AutoMorph',
-                            'changelog': 'Patches automatically applied',
+                            'changelog': changelog,
                         },
                         'versions': {}
                     }
@@ -438,11 +444,39 @@ class FDroid:
                         'stable'
                     ],
                     'whatsNew': {
-                        'en-US': 'new patches'
+                        'en-US': changelog
                     }
                 }        
 
         return index
+
+    def generate_changelog(self, package_details: dict) -> str:
+        lines = []
+        applied_patches =  package_details['patch'].get('applied_patches') or {}
+        patched_time = package_details['metadata'].get('time') or 'Unable to read patching time'
+        morphe_version = package_details['patch'].get('morphe_desktop_version') or 'Unable to read morphe desktop version'
+        repos = package_details['patch'].get('repos') or {}
+
+        lines.append(f"Patched: {patched_time}")
+        lines.append(f"Morphe Desktop Version: {morphe_version}")
+
+        applied_repos = [
+            (repo, info.get('version') or 'Unable to read repo version', channel) 
+            for repo, details in repos.items() 
+            for channel, info in details.items()
+            if info.get('applied', False)
+        ]
+
+        lines.append(f"\nPatch Sources ({len(applied_repos)}):")
+        for i in applied_repos:
+            lines.append(f"• {i[0]} v{i[1]} ({i[2]})")
+
+        lines.append(f"\nApplied Patches ({len(applied_patches)}):")
+        for patch, d in applied_patches.items():
+            owner = d.get('owner') or 'Unable to find owner'
+            lines.append(f"• {patch} - {owner}")
+
+        return "\n".join(lines) or "Error creating changelog."
 
 def main(patched: dict, repo_details: dict, detailed_package_list, base_url: str, morphe_location: Path, state_dir: Path, enabled_patches_per_app: dict):
     patched_data = {}
@@ -473,7 +507,6 @@ def main(patched: dict, repo_details: dict, detailed_package_list, base_url: str
     write_json(p.patched_data, patched_json)
 
 def remake_patched(project_root: Path, base_url: str, patched_json: Path, patched_dir: Path):
-
     morphe_log = project_root / "tools" / "morphe-data" / "patched-apps.json"
 
     if not patched_dir.is_dir():
