@@ -365,9 +365,9 @@ class Downloader:
 #################################
 
     def check_exists(self, outer_dir: Path, arch: str, version_name: str, version_code: int | str | None, package_name: str, split_dir: Path) -> tuple[bool, int | str | None]:
-        xapks = list(outer_dir.glob("*.xapk"))
+        bundles = [pkg for extension in ("*.xapk", "*.apkm", "*.apks") for pkg in outer_dir.glob(extension)]
 
-        if split_dir.exists() and not xapks:
+        if split_dir.exists() and not bundles:
             self.make_xapk(split_dir, package_name)
 
         return self.verify_dl(outer_dir, arch, package_name, version_name, [version_code] if version_code is not None else [])
@@ -388,7 +388,10 @@ class Downloader:
 
     def verify_dl(self, outer_dir: Path, arch: str, package_name: str, version_name: str, version_codes: list) -> tuple[bool, int | str | None]:
         result, reason = False, "verification_failed"
-        matched = list(outer_dir.glob("*.xapk")) + list(outer_dir.glob("*.apk"))
+        matched = [
+            pkg for extension in ("*.xapk", "*.apkm", "*.apks", "*.apk")
+            for pkg in outer_dir.glob(extension)
+        ]
 
         if not matched:
             return False, "no_file_found"
@@ -415,7 +418,7 @@ class Downloader:
     def check_package(self, package: Path, arch: str, package_name: str, version_name: str, version_code: int | str | None) -> tuple[bool, str | int | None]:
         is_apk, reason = self.is_apk(package)
 
-        if is_apk and package.suffix == ".xapk":
+        if is_apk and package.suffix.lower() in (".xapk", ".apkm", ".apks"):
             return False, reason
 
         summary = {}

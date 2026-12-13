@@ -1703,7 +1703,7 @@ function renderConfiguredApps() {
               <div id="more-menu-${pkg}" class="card-more-menu" role="menu" onclick="event.stopPropagation()">
                 <button type="button" class="card-more-item" role="menuitem" onclick="closeAllCardMoreMenus(); openUploadPackageModal('${pkg}')">
                   <span class="material-symbols-rounded">upload</span>
-                  <span>Upload Base APK / XAPK</span>
+                  <span>Upload Base Package</span>
                 </button>
                 <button type="button" class="card-more-item" role="menuitem" onclick="closeAllCardMoreMenus(); navigateToPackageFiles('${pkg}')">
                   <span class="material-symbols-rounded">folder_open</span>
@@ -7334,6 +7334,13 @@ const uploadPackageState = {
   ext: '',
   versionsOnDisk: [],
   suggestedVersions: [],
+  inspected: null,
+  inspectSeq: 0,
+  inspecting: false,
+  versionTouchedByUser: false,
+  packageMismatch: false,
+  splitOnlyError: false,
+  allowServerAutoVersion: false,
   isUploading: false,
   abortRequested: false,
   activeXhr: null,
@@ -7377,6 +7384,8 @@ function initUploadPackageModalListeners() {
   });
 
   versionInput?.addEventListener('input', () => {
+    uploadPackageState.versionTouchedByUser = Boolean((versionInput.value || '').trim());
+    renderUploadInspectionState();
     updateUploadDestinationPreview();
   });
 
@@ -7429,18 +7438,208 @@ function showUploadError(msg) {
   }
 }
 
+function getConfiguredArchForPackage(pkg) {
+  const sysArch = state.systemArch || 'arm64-v8a';
+  const app = (state.configuredApps || []).find(a => (a.package || a.package_name) === pkg);
+  return (app && (app.override_arch || app.architecture)) || sysArch;
+}
+
+function applyDetectedUploadVersion(ver) {
+  const versionInput = document.getElementById('upload-version-input');
+  if (versionInput && ver) {
+    versionInput.value = ver;
+    uploadPackageState.versionTouchedByUser = false;
+    renderUploadInspectionState();
+    updateUploadDestinationPreview();
+  }
+}
+
+function resetUploadInspectionUI() {
+  uploadPackageState.inspected = null;
+  uploadPackageState.inspecting = false;
+  uploadPackageState.packageMismatch = false;
+  uploadPackageState.splitOnlyError = false;
+  uploadPackageState.allowServerAutoVersion = false;
+  const box = document.getElementById('upload-inspect-box');
+  const chips = document.getElementById('upload-inspect-chips');
+  const note = document.getElementById('upload-inspect-note');
+  if (box) box.classList.add('hidden');
+  if (chips) chips.innerHTML = '';
+  if (note) {
+    note.classList.add('hidden');
+    note.innerHTML = '';
+  }
+}
+
+function renderUploadInspectionState() {
+  const box = document.getElementById('upload-inspect-box');
+  const statusEl = document.getElementById('upload-inspect-status');
+  const chipsEl = document.getElementById('upload-inspect-chips');
+  const noteEl = document.getElementById('upload-inspect-note');
+  if (!box) return;
+
+  if (!uploadPackageState.file) {
+    box.classList.add('hidden');
+    return;
+  }
+
+  box.classList.remove('hidden');
+
+  if (uploadPackageState.inspecting) {
+    if (statusEl) {
+      statusEl.textContent = 'Inspecting...';
+      statusEl.style.color = 'var(--primary-cyan)';
+    }
+    if (chipsEl) chipsEl.innerHTML = '';
+    if (noteEl) noteEl.classList.add('hidden');
+    return;
+  }
+
+  const info = uploadPackageState.inspected;
+  if (!info) {
+    box.classList.add('hidden');
+    return;
+  }
+
+  const targetPkg = uploadPackageState.pkg;
+  const targetArch = getConfiguredArchForPackage(targetPkg);
+  const currentVer = (document.getElementById('upload-version-input')?.value || '').trim();
+  const chips = [];
+  const notes = [];
+
+  if (!info.ok) {
+    if (statusEl) {
+      statusEl.textContent = 'Server check pending';
+      statusEl.style.color = 'var(--text-dim)';
+    }
+    if (info.abis && info.abis.length > 0) {
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono);">ABI: ${escapeHtml(info.abis.join(', '))}</span>`);
+    }
+    notes.push(`<span style="color: var(--text-muted);">Could not inspect archive locally (${escapeHtml(info.error || 'unsupported structure')}). You can still upload (leave Target Version blank to auto-detect on the server).</span>`);
+  } else {
+    const pkgMatches = !info.packageName || info.packageName === targetPkg;
+    const pkgIcon = pkgMatches ? '✓' : '✗';
+    const pkgColor = pkgMatches ? 'var(--color-success, #10b981)' : 'var(--color-danger)';
+    if (info.packageName) {
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono); border-color: ${pkgColor}; color: ${pkgColor};">${pkgIcon} ${escapeHtml(info.packageName)}</span>`);
+    }
+
+    if (info.versionName) {
+      const vcSuffix = info.versionCode !== null && info.versionCode !== undefined ? ` (vc ${info.versionCode})` : '';
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono);">v${escapeHtml(info.versionName)}${escapeHtml(vcSuffix)}</span>`);
+    }
+
+    if (info.abis && info.abis.length > 0) {
+      const archMatch = targetArch === 'universal' || targetArch === 'all' || info.abis.includes(targetArch);
+      const archColor = archMatch ? 'var(--color-success, #10b981)' : 'var(--color-warning)';
+      const archIcon = archMatch ? '✓' : '⚠';
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono); border-color: ${archColor}; color: ${archColor};">${archIcon} ${escapeHtml(info.abis.join(', '))}</span>`);
+      if (!archMatch) {
+        notes.push(`<span style="color: var(--color-warning);">ABI mismatch: package has ${escapeHtml(info.abis.join(', '))}, but ${escapeHtml(targetPkg)} targets ${escapeHtml(targetArch)}.</span>`);
+      }
+    } else {
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono);">No native libs</span>`);
+    }
+
+    if (info.isSplitBundle && info.format === 'apk') {
+      notes.push(`<span style="color: var(--color-danger);">This is a split APK, not a standalone base APK. Upload a full .xapk/.apkm/.apks bundle or standalone .apk instead.</span>`);
+    } else if (!pkgMatches) {
+      notes.push(`<span style="color: var(--color-danger);">Package mismatch: file is <code>${escapeHtml(info.packageName)}</code>, expected <code>${escapeHtml(targetPkg)}</code>.</span>`);
+    } else if (info.versionName && currentVer && currentVer !== info.versionName) {
+      const safeVer = escapeHtml(info.versionName).replace(/'/g, "\\'");
+      notes.push(`<span style="color: var(--color-warning);">Target Version differs from manifest (<code>${escapeHtml(info.versionName)}</code>). <button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono); margin-left: 4px;" onclick="applyDetectedUploadVersion('${safeVer}')">Use detected</button></span>`);
+    }
+
+    if (Array.isArray(info.warnings)) {
+      for (const w of info.warnings) {
+        if (!info.isSplitBundle || info.format !== 'apk') {
+          notes.push(`<span style="color: var(--color-warning);">${escapeHtml(w)}</span>`);
+        }
+      }
+    }
+
+    if (statusEl) {
+      if (uploadPackageState.packageMismatch || uploadPackageState.splitOnlyError) {
+        statusEl.textContent = 'Blocked';
+        statusEl.style.color = 'var(--color-danger)';
+      } else if (notes.length > 0) {
+        statusEl.textContent = 'Warning';
+        statusEl.style.color = 'var(--color-warning)';
+      } else {
+        statusEl.textContent = 'Verified';
+        statusEl.style.color = 'var(--color-success, #10b981)';
+      }
+    }
+  }
+
+  if (chipsEl) chipsEl.innerHTML = chips.join('');
+  if (noteEl) {
+    if (notes.length > 0) {
+      noteEl.innerHTML = notes.join('<br>');
+      noteEl.classList.remove('hidden');
+    } else {
+      noteEl.innerHTML = '';
+      noteEl.classList.add('hidden');
+    }
+  }
+}
+
+async function inspectSelectedUploadFile(file) {
+  const seq = ++uploadPackageState.inspectSeq;
+  uploadPackageState.inspecting = true;
+  uploadPackageState.inspected = null;
+  uploadPackageState.packageMismatch = false;
+  uploadPackageState.splitOnlyError = false;
+  uploadPackageState.allowServerAutoVersion = false;
+  renderUploadInspectionState();
+  updateUploadDestinationPreview();
+
+  let res;
+  if (typeof window.inspectPackageFile === 'function') {
+    res = await window.inspectPackageFile(file);
+  } else {
+    res = { ok: false, format: 'unknown', packageName: null, versionName: null, versionCode: null, abis: [], isSplitBundle: false, warnings: [], error: 'Inspector unavailable.' };
+  }
+
+  if (seq !== uploadPackageState.inspectSeq || uploadPackageState.file !== file) {
+    return;
+  }
+
+  uploadPackageState.inspecting = false;
+  uploadPackageState.inspected = res;
+  uploadPackageState.packageMismatch = Boolean(res.ok && res.packageName && res.packageName !== uploadPackageState.pkg);
+  uploadPackageState.splitOnlyError = Boolean(res.ok && res.format === 'apk' && res.isSplitBundle);
+  uploadPackageState.allowServerAutoVersion = Boolean(!res.ok || !res.versionName);
+
+  const versionInput = document.getElementById('upload-version-input');
+  if (res.ok && res.versionName && versionInput && !uploadPackageState.versionTouchedByUser) {
+    versionInput.value = res.versionName;
+  }
+
+  if (uploadPackageState.packageMismatch) {
+    showUploadError(`Selected file belongs to "${res.packageName}", not "${uploadPackageState.pkg}".`);
+  } else if (uploadPackageState.splitOnlyError) {
+    showUploadError('Selected file is a split APK, not a standalone base APK. Upload a standalone .apk or full .xapk/.apkm/.apks bundle.');
+  }
+
+  renderUploadInspectionState();
+  updateUploadDestinationPreview();
+}
+
 function handleSelectedUploadFile(file) {
   showUploadError('');
   const name = file.name || '';
-  const match = name.match(/\.(apk|xapk)$/i);
+  const match = name.match(/\.(apk|xapk|apkm|apks)$/i);
   if (!match) {
+    uploadPackageState.inspectSeq++;
     uploadPackageState.file = null;
     uploadPackageState.ext = '';
+    resetUploadInspectionUI();
     const titleEl = document.getElementById('upload-dropzone-title');
     const subEl = document.getElementById('upload-dropzone-sub');
     if (titleEl) titleEl.textContent = 'Click to choose or drag & drop a file';
-    if (subEl) subEl.textContent = 'Supports .apk and .xapk • Uploaded in 5 MB chunks';
-    showUploadError('Unsupported file type. Please choose a .apk or .xapk file.');
+    if (subEl) subEl.textContent = 'Supports .apk, .xapk, .apkm, and .apks • Uploaded in 5 MB chunks';
+    showUploadError('Unsupported file type. Please choose a .apk, .xapk, .apkm, or .apks file.');
     updateUploadDestinationPreview();
     return;
   }
@@ -7452,7 +7651,7 @@ function handleSelectedUploadFile(file) {
   const subEl = document.getElementById('upload-dropzone-sub');
   if (titleEl) titleEl.textContent = name;
   if (subEl) subEl.textContent = `${formatUploadBytes(file.size)} • .${uploadPackageState.ext.toUpperCase()} ready to upload`;
-  updateUploadDestinationPreview();
+  inspectSelectedUploadFile(file);
 }
 
 function updateUploadDestinationPreview() {
@@ -7467,7 +7666,7 @@ function updateUploadDestinationPreview() {
   const root = uploadPackageState.originalRoot || 'apps/original';
 
   if (previewEl) {
-    const verDisplay = ver || '<version>';
+    const verDisplay = ver || (uploadPackageState.allowServerAutoVersion ? '<auto-detect>' : '<version>');
     previewEl.textContent = `${root}/${pkg}/${verDisplay}/${pkg}.${ext}`;
   }
 
@@ -7477,9 +7676,18 @@ function updateUploadDestinationPreview() {
     else warningEl.classList.add('hidden');
   }
 
-  const hasInvalidVer = /[\/\\]|\.\./.test(ver);
+  const hasInvalidVer = Boolean(ver && /[\/\\]|\.\./.test(ver));
+  const missingRequiredVer = !ver && !uploadPackageState.allowServerAutoVersion;
   if (submitBtn) {
-    submitBtn.disabled = uploadPackageState.isUploading || !ver || hasInvalidVer || !uploadPackageState.file;
+    submitBtn.disabled = (
+      uploadPackageState.isUploading ||
+      uploadPackageState.inspecting ||
+      uploadPackageState.packageMismatch ||
+      uploadPackageState.splitOnlyError ||
+      !uploadPackageState.file ||
+      missingRequiredVer ||
+      hasInvalidVer
+    );
   }
 }
 
@@ -7506,6 +7714,8 @@ function selectSuggestedUploadVersion(ver) {
   const versionInput = document.getElementById('upload-version-input');
   if (versionInput) {
     versionInput.value = ver;
+    uploadPackageState.versionTouchedByUser = true;
+    renderUploadInspectionState();
     updateUploadDestinationPreview();
   }
 }
@@ -7544,7 +7754,14 @@ async function fetchOriginalPackageInfo(pkg, autoFillVersion = false) {
     uploadPackageState.suggestedVersions = data.suggested_versions || [];
 
     const versionInput = document.getElementById('upload-version-input');
-    if (autoFillVersion && versionInput && !versionInput.value.trim() && uploadPackageState.suggestedVersions.length > 0) {
+    if (
+      autoFillVersion &&
+      versionInput &&
+      !uploadPackageState.versionTouchedByUser &&
+      !uploadPackageState.inspected?.versionName &&
+      !versionInput.value.trim() &&
+      uploadPackageState.suggestedVersions.length > 0
+    ) {
       versionInput.value = uploadPackageState.suggestedVersions[0].version;
     }
 
@@ -7585,6 +7802,9 @@ async function openUploadPackageModal(pkg) {
   uploadPackageState.ext = '';
   uploadPackageState.versionsOnDisk = [];
   uploadPackageState.suggestedVersions = [];
+  uploadPackageState.inspectSeq++;
+  uploadPackageState.versionTouchedByUser = false;
+  resetUploadInspectionUI();
   uploadPackageState.isUploading = false;
   uploadPackageState.abortRequested = false;
   uploadPackageState.activeXhr = null;
@@ -7605,7 +7825,7 @@ async function openUploadPackageModal(pkg) {
   if (versionInput) versionInput.value = '';
   if (fileInput) fileInput.value = '';
   if (dzTitle) dzTitle.textContent = 'Click to choose or drag & drop a file';
-  if (dzSub) dzSub.textContent = 'Supports .apk and .xapk • Uploaded in 5 MB chunks';
+  if (dzSub) dzSub.textContent = 'Supports .apk, .xapk, .apkm, and .apks • Uploaded in 5 MB chunks';
   if (progressBox) progressBox.classList.add('hidden');
   if (patchNowCb) patchNowCb.checked = false;
 
@@ -7634,7 +7854,18 @@ function setUploadControlsLocked(locked) {
   if (fileInput) fileInput.disabled = locked;
   if (closeX) closeX.disabled = locked;
   if (cancelBtn) cancelBtn.textContent = locked ? 'Abort Upload' : 'Cancel';
-  if (submitBtn) submitBtn.disabled = locked || !uploadPackageState.file || !(versionInput?.value || '').trim();
+  if (submitBtn) {
+    const ver = (versionInput?.value || '').trim();
+    const missingRequiredVer = !ver && !uploadPackageState.allowServerAutoVersion;
+    submitBtn.disabled = (
+      locked ||
+      uploadPackageState.inspecting ||
+      uploadPackageState.packageMismatch ||
+      uploadPackageState.splitOnlyError ||
+      !uploadPackageState.file ||
+      missingRequiredVer
+    );
+  }
 }
 
 function updateUploadProgressUI(pct, label, detail) {
@@ -7696,9 +7927,9 @@ function sendSingleUploadChunk(url, blob, onProgress) {
 }
 
 async function cleanupPartialUpload(pkg, ver, uploadId) {
-  if (!pkg || !ver || !uploadId) return;
+  if (!pkg || !uploadId) return;
   try {
-    const qs = new URLSearchParams({ package_name: pkg, version_name: ver, upload_id: uploadId });
+    const qs = new URLSearchParams({ package_name: pkg, version_name: ver || '', upload_id: uploadId });
     await fetch(`/api/original/upload?${qs.toString()}`, { method: 'DELETE' });
   } catch (_) {}
 }
@@ -7725,8 +7956,13 @@ async function startChunkedPackageUpload() {
   const file = uploadPackageState.file;
   const ext = uploadPackageState.ext;
 
-  if (!pkg || !ver || !file || !ext) return;
-  if (/[\/\\]|\.\./.test(ver)) {
+  if (!pkg || !file || !ext) return;
+  if (uploadPackageState.packageMismatch || uploadPackageState.splitOnlyError) return;
+  if (!ver && !uploadPackageState.allowServerAutoVersion) {
+    showUploadError('Please enter a Target Version.');
+    return;
+  }
+  if (ver && /[\/\\]|\.\./.test(ver)) {
     showUploadError('Version name cannot contain slashes or "..".');
     return;
   }
@@ -7810,8 +8046,15 @@ async function startChunkedPackageUpload() {
       }
     }
 
+    const resolvedVer = finalResult?.version_name || ver;
     updateUploadProgressUI(100, 'Upload complete!', `${finalResult?.filename || `${pkg}.${ext}`} (${formatUploadBytes(file.size)})`);
-    showToast(`Uploaded ${finalResult?.filename || `${pkg}.${ext}`} for v${ver}`, 'success');
+    showToast(`Uploaded ${finalResult?.filename || `${pkg}.${ext}`} for v${resolvedVer}`, 'success');
+    const serverWarnings = finalResult?.inspection?.warnings;
+    if (Array.isArray(serverWarnings)) {
+      for (const w of serverWarnings) {
+        showToast(w, 'warning');
+      }
+    }
 
     const patchNow = Boolean(document.getElementById('upload-patch-now-checkbox')?.checked);
     setUploadControlsLocked(false);

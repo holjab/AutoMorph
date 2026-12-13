@@ -1904,7 +1904,7 @@
 
       <div class="modal-scroll-body" style="padding: 20px 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 16px;">
         <p style="font-size: 0.8125rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
-          Upload your own <code style="color: var(--primary-cyan);">.apk</code> or <code style="color: var(--primary-cyan);">.xapk</code> if automatic download sources fail. It will be auto-named and placed in the expected original package directory.
+          Upload your own <code style="color: var(--primary-cyan);">.apk</code>, <code style="color: var(--primary-cyan);">.xapk</code>, <code style="color: var(--primary-cyan);">.apkm</code>, or <code style="color: var(--primary-cyan);">.apks</code> if automatic download sources fail. It will be auto-named and placed in the expected original package directory.
         </p>
 
         <!-- Version Name Input + Quick Suggestions -->
@@ -1917,13 +1917,23 @@
 
         <!-- Drag & Drop / File Picker -->
         <div class="form-group" style="margin-bottom: 0;">
-          <label class="form-label">Package File (.apk or .xapk)</label>
-          <div id="upload-dropzone" tabindex="0" role="button" aria-label="Select APK or XAPK file" style="border: 2px dashed var(--border-subtle); border-radius: var(--radius-md); padding: 22px 16px; text-align: center; background: var(--bg-surface-elevated); cursor: pointer; transition: border-color 0.15s, background 0.15s;">
-            <input type="file" id="upload-file-input" accept=".apk,.xapk" class="hidden">
+          <label class="form-label">Package File (.apk, .xapk, .apkm, or .apks)</label>
+          <div id="upload-dropzone" tabindex="0" role="button" aria-label="Select APK, XAPK, APKM, or APKS file" style="border: 2px dashed var(--border-subtle); border-radius: var(--radius-md); padding: 22px 16px; text-align: center; background: var(--bg-surface-elevated); cursor: pointer; transition: border-color 0.15s, background 0.15s;">
+            <input type="file" id="upload-file-input" accept=".apk,.xapk,.apkm,.apks" class="hidden">
             <span class="material-symbols-rounded" style="font-size: 32px; color: var(--primary-cyan); display: block; margin-bottom: 6px;">cloud_upload</span>
             <div id="upload-dropzone-title" style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">Click to choose or drag &amp; drop a file</div>
-            <div id="upload-dropzone-sub" style="font-size: 0.75rem; color: var(--text-dim); margin-top: 4px;">Supports .apk and .xapk • Uploaded in 5 MB chunks</div>
+            <div id="upload-dropzone-sub" style="font-size: 0.75rem; color: var(--text-dim); margin-top: 4px;">Supports .apk, .xapk, .apkm, and .apks • Uploaded in 5 MB chunks</div>
           </div>
+        </div>
+
+        <!-- Package Inspection Summary (populated client-side on file select) -->
+        <div id="upload-inspect-box" class="hidden" style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 0.75rem;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px;">
+            <span id="upload-inspect-title" style="color: var(--text-dim); font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px;">Package Inspection</span>
+            <span id="upload-inspect-status" style="font-size: 0.72rem; font-weight: 600;"></span>
+          </div>
+          <div id="upload-inspect-chips" style="display: flex; flex-wrap: wrap; gap: 6px;"></div>
+          <div id="upload-inspect-note" class="hidden" style="margin-top: 8px; line-height: 1.4;"></div>
         </div>
 
         <!-- Destination Preview & Overwrite Warning -->
@@ -2164,6 +2174,7 @@
 
   <!-- Script logic -->
   <script src="js/qrcode.min.js"></script>
-  <script src="js/app.js?v=4.13"></script>
+  <script src="js/apk-inspector.js?v=1.0"></script>
+  <script src="js/app.js?v=4.14"></script>
 </body>
 </html>

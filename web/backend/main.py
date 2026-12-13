@@ -19,10 +19,12 @@ import time
 from typing import Any
 import urllib.parse
 import uuid
+from zipfile import BadZipFile, ZipFile
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from pyaxmlparser import APK
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 from pydantic import BaseModel
 
@@ -1494,7 +1496,7 @@ def _validate_version_name(version_name: str) -> str:
         or "/" in cleaned
         or "\\" in cleaned
         or ".." in cleaned
-        or cleaned in (".", "..")
+        or cleaned in (".", "..", ".staging")
     ):
         raise HTTPException(status_code=400, detail="Invalid version name.")
     return cleaned
@@ -1502,8 +1504,8 @@ def _validate_version_name(version_name: str) -> str:
 
 def _validate_package_ext(ext: str) -> str:
     cleaned = ext.strip().lower().lstrip(".")
-    if cleaned not in ("apk", "xapk"):
-        raise HTTPException(status_code=400, detail="Only .apk and .xapk files are supported.")
+    if cleaned not in ("apk", "xapk", "apkm", "apks"):
+        raise HTTPException(status_code=400, detail="Only .apk, .xapk, .apkm, and .apks files are supported.")
     return cleaned
 
 
@@ -1649,6 +1651,151 @@ def _collect_suggested_versions(package_name: str) -> list[dict[str, str]]:
     return suggestions[:8]
 
 
+_ANDROID_XML_NS = "{http://schemas.android.com/apk/res/android}"
+
+
+def _get_configured_target_arch(package_name: str) -> str | None:
+    try:
+        _, raw_cfg = config_manager.load_config_raw()
+        global_arch = raw_cfg.get("architecture")
+        for item in (raw_cfg.get("packages") or raw_cfg.get("apps") or []):
+            if isinstance(item, dict):
+                pkg = str(item.get("package_name") or item.get("package") or "").strip()
+                if pkg == package_name:
+                    return item.get("override_arch") or global_arch
+        return global_arch
+    except Exception:
+        return None
+
+
+def _extract_apk_metadata(apk_obj: APK) -> dict[str, Any]:
+    manifest = apk_obj.get_android_manifest_xml()
+    if manifest is None:
+        raise ValueError("Uploaded APK has an unparseable AndroidManifest.xml.")
+
+    split_name = manifest.attrib.get("split")
+    is_base = split_name is None
+    abis = {
+        f.split("/")[1]
+        for f in apk_obj.get_files()
+        if f.startswith("lib/") and f.endswith(".so") and len(f.split("/")) >= 3
+    }
+
+    required_splits: set[str] = set()
+    split_required = False
+    split_types: set[str] = set()
+
+    if is_base:
+        r_s_t = manifest.attrib.get(f"{_ANDROID_XML_NS}requiredSplitTypes")
+        if r_s_t:
+            required_splits = {s.strip() for s in r_s_t.split(",") if s.strip()}
+            split_required = True
+        else:
+            split_required = (
+                manifest.attrib.get(f"{_ANDROID_XML_NS}isSplitRequired") == "true"
+                or any(
+                    md.attrib.get(f"{_ANDROID_XML_NS}name") == "com.android.vending.splits.required"
+                    and md.attrib.get(f"{_ANDROID_XML_NS}value") == "true"
+                    for md in manifest.iter("meta-data")
+                )
+            )
+    else:
+        s_t = manifest.attrib.get(f"{_ANDROID_XML_NS}splitTypes")
+        if s_t:
+            split_types = {s.strip() for s in s_t.split(",") if s.strip()}
+
+    vc_raw = apk_obj.version_code
+    ver_code = int(vc_raw) if isinstance(vc_raw, int) or (isinstance(vc_raw, str) and vc_raw.isdigit()) else None
+
+    return {
+        "is_base": is_base,
+        "split_name": split_name,
+        "package": apk_obj.package,
+        "version_name": str(apk_obj.version_name).strip() if apk_obj.version_name else None,
+        "version_code": ver_code,
+        "abis": abis,
+        "split_required": split_required,
+        "required_splits": required_splits,
+        "split_types": split_types,
+    }
+
+
+def _inspect_uploaded_package(file_path: Path, expected_pkg: str, expected_ext: str = "xapk") -> dict[str, Any]:
+    """Validates an uploaded .apk/.xapk/.apkm/.apks using pyaxmlparser and extracts manifest metadata."""
+    try:
+        with ZipFile(file_path, "r") as zf:
+            names = zf.namelist()
+            has_root_manifest = "AndroidManifest.xml" in names
+            apk_members = [n for n in names if n.lower().endswith(".apk")]
+
+            warnings: list[str] = []
+            abis: set[str] = set()
+            base_info: dict[str, Any] | None = None
+
+            if has_root_manifest:
+                actual_ext = "apk"
+            elif apk_members:
+                actual_ext = expected_ext if expected_ext in ("xapk", "apkm", "apks") else "xapk"
+                found_split_types: set[str] = set()
+                for member in apk_members:
+                    inner_meta = _extract_apk_metadata(APK(zf.read(member), raw=True))
+                    abis.update(inner_meta["abis"])
+                    if inner_meta["is_base"]:
+                        base_info = inner_meta
+                    else:
+                        found_split_types.update(inner_meta["split_types"])
+                        if inner_meta["package"] and inner_meta["package"] != expected_pkg:
+                            raise ValueError(
+                                f"Split APK '{member}' belongs to '{inner_meta['package']}', expected '{expected_pkg}'."
+                            )
+
+                if base_info is None:
+                    raise ValueError(f"Uploaded .{actual_ext} bundle does not contain a base APK.")
+
+                if base_info["split_required"]:
+                    req = base_info["required_splits"]
+                    if req and not req.issubset(found_split_types):
+                        missing = ", ".join(sorted(req - found_split_types))
+                        raise ValueError(f"Uploaded .{actual_ext} bundle is missing required split APKs ({missing}).")
+                    if not req and len(apk_members) <= 1:
+                        raise ValueError(f"Uploaded .{actual_ext} bundle is missing required split APKs.")
+            else:
+                raise ValueError("Uploaded archive contains neither AndroidManifest.xml nor inner .apk files.")
+    except (BadZipFile, OSError):
+        raise ValueError("Uploaded file is not a valid ZIP/APK/bundle archive.")
+
+    if actual_ext == "apk":
+        base_info = _extract_apk_metadata(APK(str(file_path)))
+        abis.update(base_info["abis"])
+        if not base_info["is_base"]:
+            raise ValueError(
+                f"Uploaded file is a split APK ('{base_info['split_name']}'), not a standalone base APK. "
+                "Please upload a standalone .apk or full .xapk/.apkm/.apks bundle."
+            )
+        if base_info["split_required"]:
+            warnings.append("Base APK manifest marks splits as required; patching may fail without the full split bundle.")
+
+    assert base_info is not None
+    actual_pkg = base_info["package"]
+    if actual_pkg != expected_pkg:
+        raise ValueError(f"Uploaded package is '{actual_pkg or 'unknown'}', expected '{expected_pkg}'.")
+
+    target_arch = _get_configured_target_arch(expected_pkg)
+    if abis and target_arch and target_arch not in ("universal", "all") and target_arch not in abis:
+        warnings.append(
+            f"ABI mismatch: uploaded package has {', '.join(sorted(abis))}, while {expected_pkg} targets {target_arch}."
+        )
+
+    return {
+        "actual_ext": actual_ext,
+        "package_name": actual_pkg,
+        "version_name": base_info["version_name"],
+        "version_code": base_info["version_code"],
+        "abis": sorted(abis),
+        "warnings": warnings,
+    }
+
+
 @app.get("/api/original/{package_name}")
 def get_original_package_info(package_name: str) -> dict[str, Any]:
     """Lists uploaded/cached original packages for a package and suggests target versions."""
@@ -1661,11 +1808,11 @@ def get_original_package_info(package_name: str) -> dict[str, Any]:
 
     if pkg_dir.is_dir():
         for entry in pkg_dir.iterdir():
-            if not entry.is_dir():
+            if not entry.is_dir() or entry.name.startswith("."):
                 continue
             pkg_files = [
                 f for f in entry.iterdir()
-                if f.is_file() and f.suffix.lower() in (".apk", ".xapk")
+                if f.is_file() and f.suffix.lower() in (".apk", ".xapk", ".apkm", ".apks")
             ]
             if not pkg_files:
                 continue
@@ -1686,7 +1833,13 @@ def get_original_package_info(package_name: str) -> dict[str, Any]:
             except OSError:
                 pass
 
-    versions_on_disk.sort(key=lambda x: x.get("mtime_ts", 0), reverse=True)
+    def _version_sort_key(item: dict[str, Any]) -> tuple[tuple[int, ...], str, float]:
+        ver_str = str(item.get("version") or "")
+        m = re.match(r"^[vV]?(\d+(?:[.-]\d+)*)", ver_str.strip())
+        nums = tuple(int(d) for d in re.findall(r"\d+", m.group(1))) if m else ()
+        return (nums, ver_str.lower(), float(item.get("mtime_ts", 0)))
+
+    versions_on_disk.sort(key=_version_sort_key, reverse=True)
     for item in versions_on_disk:
         item.pop("mtime_ts", None)
 
@@ -1707,18 +1860,19 @@ def get_original_package_info(package_name: str) -> dict[str, Any]:
 async def upload_original_package(
     request: Request,
     package_name: str,
-    version_name: str,
     ext: str,
+    version_name: str = "",
     upload_id: str = "",
     chunk_index: int = 0,
     total_chunks: int = 1,
 ) -> dict[str, Any]:
     """
-    Streams a raw (or chunked) .apk/.xapk upload directly into
+    Streams a raw (or chunked) .apk/.xapk upload into staging, inspects it with
+    pyaxmlparser on completion, and atomically places it into
     <original_root>/<package_name>/<version_name>/<package_name>.<ext>.
     """
     pkg = _validate_package_name(package_name)
-    ver = _validate_version_name(version_name)
+    ver = _validate_version_name(version_name) if version_name.strip() else ""
     clean_ext = _validate_package_ext(ext)
     uid = _validate_upload_id(upload_id) if upload_id else uuid.uuid4().hex[:16]
 
@@ -1726,12 +1880,12 @@ async def upload_original_package(
         raise HTTPException(status_code=400, detail="Invalid chunk_index or total_chunks.")
 
     original_root = _resolve_original_root()
-    version_dir = _safe_original_path(original_root, pkg, ver)
-    version_dir.mkdir(parents=True, exist_ok=True)
-    _cleanup_stale_upload_parts(version_dir)
+    staging_dir = _safe_original_path(original_root, pkg, ".staging")
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_upload_parts(staging_dir)
 
-    part_path = version_dir / f"{pkg}.{uid}.part"
-    chunk_path = version_dir / f"{pkg}.{uid}.chunk"
+    part_path = staging_dir / f"{pkg}.{uid}.part"
+    chunk_path = staging_dir / f"{pkg}.{uid}.chunk"
 
     if chunk_index > 0 and not part_path.is_file():
         raise HTTPException(
@@ -1748,7 +1902,7 @@ async def upload_original_package(
                     chunk_bytes += len(data)
     except Exception as e:
         chunk_path.unlink(missing_ok=True)
-        logger.warning(f"Upload stream interrupted for {pkg} v{ver} (chunk {chunk_index}): {e}")
+        logger.warning(f"Upload stream interrupted for {pkg} (chunk {chunk_index}): {e}")
         raise HTTPException(status_code=499, detail="Upload stream interrupted.")
 
     if chunk_bytes == 0:
@@ -1766,7 +1920,7 @@ async def upload_original_package(
             chunk_path.unlink(missing_ok=True)
     except Exception as e:
         chunk_path.unlink(missing_ok=True)
-        logger.error(f"Failed assembling upload for {pkg} v{ver}: {e}", exc_info=True)
+        logger.error(f"Failed assembling upload for {pkg}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed writing uploaded package to disk.")
 
     if chunk_index < total_chunks - 1:
@@ -1778,19 +1932,65 @@ async def upload_original_package(
             "bytes_written": part_path.stat().st_size,
         }
 
-    # Final chunk received: remove conflicting candidate package files and finalize atomically
-    dest_path = version_dir / f"{pkg}.{clean_ext}"
-    for old_name in (
-        f"{pkg}.apk",
-        f"{pkg}.xapk",
-        f"{pkg}-{ver}.apk",
-        f"{pkg}-{ver}.xapk",
-    ):
-        old_file = version_dir / old_name
-        if old_file.is_file() and old_file != dest_path:
-            old_file.unlink(missing_ok=True)
+    # Final chunk received: inspect with pyaxmlparser before finalizing
+    try:
+        inspection = await asyncio.to_thread(_inspect_uploaded_package, part_path, pkg, clean_ext)
+    except ValueError as ve:
+        part_path.unlink(missing_ok=True)
+        if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+            staging_dir.rmdir()
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        part_path.unlink(missing_ok=True)
+        if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+            staging_dir.rmdir()
+        logger.error(f"Unexpected error inspecting uploaded package for {pkg}: {e}", exc_info=True)
+        raise HTTPException(status_code=400, detail="Failed to inspect uploaded package.")
+
+    detected_ver = inspection.get("version_name") or ""
+    if ver:
+        final_ver = ver
+        if detected_ver and detected_ver != ver:
+            inspection["warnings"].append(
+                f"Uploaded file reports version '{detected_ver}', saved under target '{ver}'."
+            )
+    else:
+        if not detected_ver:
+            part_path.unlink(missing_ok=True)
+            if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+                staging_dir.rmdir()
+            raise HTTPException(
+                status_code=400,
+                detail="Could not detect versionName from uploaded file; please enter Target Version manually.",
+            )
+        try:
+            final_ver = _validate_version_name(detected_ver)
+        except HTTPException:
+            part_path.unlink(missing_ok=True)
+            if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+                staging_dir.rmdir()
+            raise
+
+    actual_ext = inspection.get("actual_ext") or clean_ext
+    if actual_ext != clean_ext:
+        inspection["warnings"].append(
+            f"Detected .{actual_ext} contents inside .{clean_ext} upload; saved as {pkg}.{actual_ext}."
+        )
+
+    version_dir = _safe_original_path(original_root, pkg, final_ver)
+    version_dir.mkdir(parents=True, exist_ok=True)
+
+    dest_path = version_dir / f"{pkg}.{actual_ext}"
+    for cand_ext in ("apk", "xapk", "apkm", "apks"):
+        for old_name in (f"{pkg}.{cand_ext}", f"{pkg}-{final_ver}.{cand_ext}"):
+            old_file = version_dir / old_name
+            if old_file.is_file() and old_file != dest_path:
+                old_file.unlink(missing_ok=True)
 
     part_path.replace(dest_path)
+    if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+        staging_dir.rmdir()
+
     final_size = dest_path.stat().st_size
 
     try:
@@ -1798,34 +1998,44 @@ async def upload_original_package(
     except ValueError:
         rel_dest = str(dest_path)
 
-    logger.info(f"[+] Uploaded base package for {pkg} v{ver}: {dest_path} ({format_bytes(final_size)})")
+    logger.info(f"[+] Uploaded base package for {pkg} v{final_ver}: {dest_path} ({format_bytes(final_size)})")
     return {
         "status": "completed",
         "package_name": pkg,
-        "version_name": ver,
+        "version_name": final_ver,
         "filename": dest_path.name,
         "relative_path": rel_dest,
         "size_bytes": final_size,
         "size": format_bytes(final_size),
+        "inspection": {
+            "package_name": inspection["package_name"],
+            "detected_version": detected_ver or None,
+            "version_code": inspection["version_code"],
+            "abis": inspection["abis"],
+            "warnings": inspection["warnings"],
+        },
     }
 
 
 @app.delete("/api/original/upload")
-def cancel_original_upload(package_name: str, version_name: str, upload_id: str) -> dict[str, Any]:
+def cancel_original_upload(package_name: str, upload_id: str, version_name: str = "") -> dict[str, Any]:
     """Cleans up temporary .part/.chunk files for a cancelled upload."""
     pkg = _validate_package_name(package_name)
-    ver = _validate_version_name(version_name)
     uid = _validate_upload_id(upload_id)
 
     original_root = _resolve_original_root()
-    version_dir = _safe_original_path(original_root, pkg, ver)
-    for suffix in ("part", "chunk"):
-        tmp = version_dir / f"{pkg}.{uid}.{suffix}"
-        if tmp.is_file():
-            tmp.unlink(missing_ok=True)
+    candidate_dirs = [_safe_original_path(original_root, pkg, ".staging")]
+    if version_name.strip():
+        ver = _validate_version_name(version_name)
+        candidate_dirs.append(_safe_original_path(original_root, pkg, ver))
 
-    if version_dir.is_dir() and not any(version_dir.iterdir()):
-        version_dir.rmdir()
+    for target_dir in candidate_dirs:
+        for suffix in ("part", "chunk"):
+            tmp = target_dir / f"{pkg}.{uid}.{suffix}"
+            if tmp.is_file():
+                tmp.unlink(missing_ok=True)
+        if target_dir.is_dir() and not any(target_dir.iterdir()):
+            target_dir.rmdir()
 
     return {"status": "cleaned", "upload_id": uid}
 

@@ -250,11 +250,11 @@ class Cleaner:
                 if not directory.is_dir():
                     continue
 
-                version_folders = [d for d in directory.iterdir() if d.is_dir()]
+                version_folders = [d for d in directory.iterdir() if d.is_dir() and not d.name.startswith(".")]
 
                 used_folders = [
                 folder for folder in version_folders 
-                if any(itertools.chain(folder.glob("*.xapk"), folder.rglob("*.apk")))
+                if any(itertools.chain(folder.glob("*.xapk"), folder.glob("*.apkm"), folder.glob("*.apks"), folder.rglob("*.apk")))
                 ]
 
                 if key == 'patched':

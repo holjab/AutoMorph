@@ -952,8 +952,12 @@ class Morphe:
         version_dir = self.original_dir / package_name / version_name
         candidate_names = (
             f"{package_name}.xapk",
+            f"{package_name}.apkm",
+            f"{package_name}.apks",
             f"{package_name}.apk",
             f"{package_name}-{version_name}.xapk",
+            f"{package_name}-{version_name}.apkm",
+            f"{package_name}-{version_name}.apks",
             f"{package_name}-{version_name}.apk",
         )
         input_package = next((version_dir / name for name in candidate_names if (version_dir / name).is_file()), None)
