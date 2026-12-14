@@ -26,17 +26,17 @@ class Downloader:
         logger.info(f"\n[*] {package_name} | v{target_version} | vc: {target_vc} | {arch}")
 
         package = {}
-        outer_dir = self.make_dir(package_name, target_version)
+        outer_dir = self.org_path / package_name / target_version
         split_dir = outer_dir / f"{package_name}"
 
-        exists, version_code = self.check_exists(outer_dir, arch, target_version, target_vc, package_name, split_dir)
-
+        exists, version_code, found_dir = self.check_exists(outer_dir, arch, target_version, target_vc, package_name)
         if exists:
-            patch_details = {"package_name": package_name, "version_name": target_version, "arch": arch, 'patch_attempt': 0}
+            patch_details = {"package_name": package_name, "version_name": target_version, "arch": arch, 'patch_attempt': 0, 'original_dir': found_dir}
             logger.info(f" └── [✓] {package_name} v{target_version} already exists. Compatible with arch: {arch}.")
             package = {package_name: {target_version: {'version_code': version_code, 'arch': arch}}}
             return patch_details, f"{package_name} already exists", package
 
+        outer_dir.mkdir(parents=True, exist_ok=True)
         is_valid_vc = isinstance(target_vc, int) or (isinstance(target_vc, str) and target_vc.isdigit())
 
         if is_valid_vc:
@@ -364,13 +364,34 @@ class Downloader:
 #            CHECKS             #
 #################################
 
-    def check_exists(self, outer_dir: Path, arch: str, version_name: str, version_code: int | str | None, package_name: str, split_dir: Path) -> tuple[bool, int | str | None]:
-        bundles = [pkg for extension in ("*.xapk", "*.apkm", "*.apks") for pkg in outer_dir.glob(extension)]
+    def check_exists(self, outer_dir: Path, arch: str, version_name: str, version_code: int | str | None, package_name: str) -> tuple[bool, int | str | None, Path | None]:
+        pkg_dir = self.org_path / package_name
+        candidates = [outer_dir] if outer_dir.is_dir() else []
+        
+        normalised_version_name = self.normalise_version_name(version_name) 
 
-        if split_dir.exists() and not bundles:
-            self.make_xapk(split_dir, package_name)
+        if pkg_dir.is_dir() and normalised_version_name:       
+            potentials = [dir for dir in pkg_dir.iterdir() if dir.is_dir()
+                        and not dir.name.startswith(".")
+                        and dir != outer_dir
+                        and self.normalise_version_name(dir.name) == normalised_version_name]
 
-        return self.verify_dl(outer_dir, arch, package_name, version_name, [version_code] if version_code is not None else [])
+            potentials.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+            candidates.extend(potentials)
+
+        for candidate in candidates:       
+            bundles = [pkg for extension in ("*.xapk", "*.apkm", "*.apks") for pkg in candidate.glob(extension)]
+            candidate_split = candidate / package_name
+
+            if candidate_split.exists() and not bundles:
+                self.make_xapk(candidate_split, package_name)
+
+            result, reason = self.verify_dl(candidate, arch, package_name, version_name, [version_code] if version_code is not None else [])
+            
+            if result:
+                return result, reason, candidate
+
+        return False, None, None
 
     def is_apk(self, xapk: Path) -> tuple[bool, str]:
         try:
@@ -619,15 +640,11 @@ class Downloader:
             logger.info(f" └── [!] Target {target_dir} already exists. Cleaning up...")
             shutil.rmtree(target_dir, ignore_errors=True)
 
-        destination_dir = self.make_dir(package_name, actual_version)
+        destination_dir = self.org_path / package_name / actual_version
+        destination_dir.mkdir(parents=True, exist_ok=True)
 
         logger.info(f" └── Moving {source_dir} -> {destination_dir}...")
         shutil.move(source_dir, destination_dir)
-            
-    def make_dir(self, package_name: str, version: str) -> Path:
-        download_dir = self.org_path / package_name / version
-        download_dir.mkdir(parents=True, exist_ok=True)
-        return Path(download_dir)
 
     def normalise_version_name(self, version: str | None) -> str:
         if not version:

@@ -388,7 +388,8 @@ def patch_piepline(package_name: str, details: dict, downloader: Downloader, mor
             patch_attempt += 1
             continue
 
-        result, dest, patch_reason, time = morphe.patch(package_name, target_version, repos, options_to_use, striplibs, run, arch, patched_package)
+        original_dir = patch_list.get('original_dir')
+        result, dest, patch_reason, time = morphe.patch(package_name, target_version, repos, options_to_use, striplibs, run, arch, patched_package, original_dir)
         
         if result:
             winning_attempt = (patch_attempt + 1) if run == 1 else (patch_attempt - len(targets) + 1)
