@@ -1477,7 +1477,12 @@ async def open_obtainium_redirect(request: Request):
 
 _PKG_NAME_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 _UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
-_catalog_compat_cache: dict[str, Any] = {"mtime": 0.0, "versions": {}}
+_catalog_compat_cache: dict[str, Any] = {
+    "mtime": 0.0,
+    "known_repos": set(),
+    "by_repo_pkg": {},
+    "by_pkg_unfiltered": {},
+}
 
 
 def _resolve_original_root() -> Path:
@@ -1556,8 +1561,50 @@ def _cleanup_stale_upload_parts(version_dir: Path, max_age_seconds: int = 3600) 
                 pass
 
 
-def _get_catalog_compatible_versions(package_name: str) -> list[str]:
-    """Reads compatible version strings for a package from morphe_catalog.json (mtime-cached)."""
+def _version_number_sort_key(version_str: str) -> tuple[tuple[int, ...], str]:
+    cleaned = str(version_str or "").strip()
+    m = re.match(r"^[vV]?(\d+(?:[.-]\d+)*)", cleaned)
+    nums = tuple(int(d) for d in re.findall(r"\d+", m.group(1))) if m else ()
+    return (nums, cleaned.lower())
+
+
+def _extract_repo_slug(repo_url: str) -> str:
+    cleaned = str(repo_url or "").strip().rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    m = re.match(r"^https?://(?:www\.)?(?:github|gitlab)\.com/([^/]+/[^/]+)$", cleaned, re.IGNORECASE)
+    return m.group(1).lower() if m else ""
+
+
+def _collect_compat_entries(entry_val: Any, target_map: dict[str, list[str]]) -> None:
+    """Extracts package -> [versions] mappings from either dict or list compatibility entries."""
+    if isinstance(entry_val, dict):
+        for pkg_key, vers in entry_val.items():
+            pkg = str(pkg_key or "").strip()
+            if not pkg or pkg == "__universal__" or not isinstance(vers, list):
+                continue
+            bucket = target_map.setdefault(pkg, [])
+            for raw_ver in vers:
+                ver = str(raw_ver or "").strip()
+                if ver and ver not in bucket:
+                    bucket.append(ver)
+    elif isinstance(entry_val, list):
+        for entry in entry_val:
+            if not isinstance(entry, dict):
+                continue
+            pkg = str(entry.get("packageName") or entry.get("package") or "").strip()
+            if not pkg or pkg == "__universal__":
+                continue
+            bucket = target_map.setdefault(pkg, [])
+            for target in entry.get("targets") or []:
+                if isinstance(target, dict) and target.get("version"):
+                    ver = str(target["version"]).strip()
+                    if ver and ver not in bucket:
+                        bucket.append(ver)
+
+
+def _get_catalog_compatible_versions(package_name: str, configured_repos: list[str] | None = None) -> list[str]:
+    """Reads compatible version strings for a package from morphe_catalog.json, filtered by repo."""
     catalog_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "morphe_catalog.json"
     if not catalog_file.is_file():
         return []
@@ -1567,31 +1614,59 @@ def _get_catalog_compatible_versions(package_name: str) -> list[str]:
         if mtime != _catalog_compat_cache["mtime"]:
             with catalog_file.open("r", encoding="utf-8") as f:
                 raw = json.load(f) or {}
-            versions_by_pkg: dict[str, list[str]] = {}
-            for group in raw.get("compatibilities") or []:
-                if not isinstance(group, list):
+
+            compat_list = raw.get("compatibilities") or []
+            known_repos: set[str] = set()
+            by_repo_pkg: dict[tuple[str, str], list[str]] = {}
+            by_pkg_unfiltered: dict[str, list[str]] = {}
+
+            for entry_val in compat_list:
+                _collect_compat_entries(entry_val, by_pkg_unfiltered)
+
+            for bundle in raw.get("bundles") or []:
+                if not isinstance(bundle, dict):
                     continue
-                for entry in group:
-                    if not isinstance(entry, dict):
+                repo_slug = str(bundle.get("repo") or "").strip().lower()
+                if not repo_slug:
+                    continue
+                known_repos.add(repo_slug)
+
+                repo_pkg_map: dict[str, list[str]] = {}
+                for patch in bundle.get("patches") or []:
+                    if not isinstance(patch, dict):
                         continue
-                    pkg = str(entry.get("packageName") or entry.get("package") or "").strip()
-                    if not pkg or pkg == "__universal__":
-                        continue
-                    bucket = versions_by_pkg.setdefault(pkg, [])
-                    for target in entry.get("targets") or []:
-                        if isinstance(target, dict) and target.get("version"):
-                            ver = str(target["version"]).strip()
-                            if ver and ver not in bucket:
-                                bucket.append(ver)
+                    key_idx = patch.get("compatiblePackagesKey")
+                    if isinstance(key_idx, int) and 0 <= key_idx < len(compat_list):
+                        _collect_compat_entries(compat_list[key_idx], repo_pkg_map)
+
+                for pkg, vers in repo_pkg_map.items():
+                    by_repo_pkg[(repo_slug, pkg)] = vers
+
             _catalog_compat_cache["mtime"] = mtime
-            _catalog_compat_cache["versions"] = versions_by_pkg
-        return list(_catalog_compat_cache["versions"].get(package_name, []))
+            _catalog_compat_cache["known_repos"] = known_repos
+            _catalog_compat_cache["by_repo_pkg"] = by_repo_pkg
+            _catalog_compat_cache["by_pkg_unfiltered"] = by_pkg_unfiltered
+
+        repo_slugs = [r.strip().lower() for r in (configured_repos or []) if r and r.strip()]
+        cached_known = _catalog_compat_cache["known_repos"]
+        if repo_slugs and any(r in cached_known for r in repo_slugs):
+            matched: list[str] = []
+            for r in repo_slugs:
+                for ver in _catalog_compat_cache["by_repo_pkg"].get((r, package_name), []):
+                    if ver not in matched:
+                        matched.append(ver)
+            results = matched
+        else:
+            results = list(_catalog_compat_cache["by_pkg_unfiltered"].get(package_name, []))
+
+        results.sort(key=_version_number_sort_key, reverse=True)
+        return results
     except Exception:
         return []
 
 
 def _collect_suggested_versions(package_name: str) -> list[dict[str, str]]:
-    """Collects likely target versions from recent runs, pinned config, built registry, and catalog."""
+    """Collects likely target versions from config, repo-filtered catalog, built registry, and non-download attempts."""
     suggestions: list[dict[str, str]] = []
     seen: set[str] = set()
 
@@ -1602,19 +1677,61 @@ def _collect_suggested_versions(package_name: str) -> list[dict[str, str]]:
         seen.add(v)
         suggestions.append({"version": v, "label": label})
 
-    # 1. Recent run attempts / failures (highest relevance if a download failed)
+    # 1. Configured version and repo slugs in config.yaml
+    configured_repos: list[str] = []
+    try:
+        _, raw_cfg = config_manager.load_config_raw()
+        for item in (raw_cfg.get("packages") or raw_cfg.get("apps") or []):
+            if not isinstance(item, dict):
+                continue
+            pkg = str(item.get("package_name") or item.get("package") or "").strip()
+            if pkg != package_name:
+                continue
+            if item.get("version"):
+                add_suggestion(item.get("version"), "Configured version")
+            for repo_entry in item.get("repos") or []:
+                url = repo_entry.get("url") if isinstance(repo_entry, dict) else repo_entry
+                slug = _extract_repo_slug(str(url or ""))
+                if slug and slug not in configured_repos:
+                    configured_repos.append(slug)
+    except Exception:
+        pass
+
+    # 2. Repo-filtered catalog compatible versions (newest first, capped for UI clarity)
+    for ver in _get_catalog_compatible_versions(package_name, configured_repos)[:5]:
+        add_suggestion(ver, "Compatible")
+
+    # 3. Latest patched versions on record
+    try:
+        registry = config_manager.load_patched_registry()
+        pkg_entry = registry.get(package_name)
+        if isinstance(pkg_entry, dict):
+            built_vers = sorted(pkg_entry.keys(), key=_version_number_sort_key, reverse=True)
+            for ver_name in built_vers[:3]:
+                add_suggestion(ver_name, "Last built")
+    except Exception:
+        pass
+
+    # 4. Non-download-failure run records (skip bogus download targets like 899.9999.999)
+    def add_non_download_run_versions(entry: dict[str, Any], target_label: str, attempt_label: str) -> None:
+        attempts = [a for a in (entry.get("attempts") or []) if isinstance(a, dict)]
+        has_download_failure = any("download" in str(a.get("stage") or "").lower() for a in attempts)
+        if not has_download_failure:
+            for tv in entry.get("target_versions") or []:
+                add_suggestion(tv, target_label)
+        for att in attempts:
+            stage = str(att.get("stage") or "")
+            if "download" in stage.lower():
+                continue
+            add_suggestion(att.get("version") or att.get("target_version"), attempt_label)
+
     pkg_run_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "package_runs" / f"{package_name}.json"
     if pkg_run_file.is_file():
         try:
             with pkg_run_file.open("r", encoding="utf-8") as f:
                 run_data = json.load(f) or {}
-            for tv in run_data.get("target_versions") or []:
-                add_suggestion(tv, "Target version")
-            for att in run_data.get("attempts") or []:
-                if isinstance(att, dict):
-                    stage = str(att.get("stage") or "")
-                    lbl = "Failed download" if "download" in stage.lower() else "Recent attempt"
-                    add_suggestion(att.get("version") or att.get("target_version"), lbl)
+            if isinstance(run_data, dict):
+                add_non_download_run_versions(run_data, "Target version", "Recent attempt")
         except Exception:
             pass
 
@@ -1625,41 +1742,9 @@ def _collect_suggested_versions(package_name: str) -> list[dict[str, str]]:
                 rep = json.load(f) or {}
             fail_entry = (rep.get("failures") or {}).get(package_name)
             if isinstance(fail_entry, dict):
-                for tv in fail_entry.get("target_versions") or []:
-                    add_suggestion(tv, "Failed target")
-                for att in fail_entry.get("attempts") or []:
-                    if isinstance(att, dict):
-                        stage = str(att.get("stage") or "")
-                        lbl = "Failed download" if "download" in stage.lower() else "Failed attempt"
-                        add_suggestion(att.get("version") or att.get("target_version"), lbl)
+                add_non_download_run_versions(fail_entry, "Failed target", "Failed attempt")
         except Exception:
             pass
-
-    # 2. Pinned version in config.yaml if present
-    try:
-        _, raw_cfg = config_manager.load_config_raw()
-        for item in (raw_cfg.get("packages") or raw_cfg.get("apps") or []):
-            if isinstance(item, dict):
-                pkg = str(item.get("package_name") or item.get("package") or "").strip()
-                if pkg == package_name and item.get("version"):
-                    add_suggestion(item.get("version"), "Configured version")
-    except Exception:
-        pass
-
-    # 3. Catalog compatible versions (most recent first, capped for UI clarity)
-    catalog_vers = _get_catalog_compatible_versions(package_name)
-    for ver in reversed(catalog_vers[-5:]):
-        add_suggestion(ver, "Compatible")
-
-    # 4. Latest patched version on record
-    try:
-        registry = config_manager.load_patched_registry()
-        pkg_entry = registry.get(package_name)
-        if isinstance(pkg_entry, dict):
-            for ver_name in list(pkg_entry.keys())[-3:]:
-                add_suggestion(ver_name, "Last built")
-    except Exception:
-        pass
 
     return suggestions[:8]
 
@@ -1847,10 +1932,8 @@ def get_original_package_info(package_name: str) -> dict[str, Any]:
                 pass
 
     def _version_sort_key(item: dict[str, Any]) -> tuple[tuple[int, ...], str, float]:
-        ver_str = str(item.get("version") or "")
-        m = re.match(r"^[vV]?(\d+(?:[.-]\d+)*)", ver_str.strip())
-        nums = tuple(int(d) for d in re.findall(r"\d+", m.group(1))) if m else ()
-        return (nums, ver_str.lower(), float(item.get("mtime_ts", 0)))
+        nums, ver_lower = _version_number_sort_key(str(item.get("version") or ""))
+        return (nums, ver_lower, float(item.get("mtime_ts", 0)))
 
     versions_on_disk.sort(key=_version_sort_key, reverse=True)
     for item in versions_on_disk:
