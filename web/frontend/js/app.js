@@ -1750,9 +1750,11 @@ async function toggleAppActive(pkg, isChecked) {
   }
 }
 
-async function runSingleAppPatch(pkg) {
+async function runSingleAppPatch(pkg, targetVersion = null) {
   try {
-    const res = await fetch(`/api/run/${encodeURIComponent(pkg)}`, { method: 'POST' });
+    const cleanVer = targetVersion ? String(targetVersion).trim() : '';
+    const qs = cleanVer ? `?target_version=${encodeURIComponent(cleanVer)}` : '';
+    const res = await fetch(`/api/run/${encodeURIComponent(pkg)}${qs}`, { method: 'POST' });
     if (res.status === 409) {
       showToast('A pipeline run is already in progress! Enabled app for future runs.', 'warning');
       openTerminalAndConnect();
@@ -1763,10 +1765,11 @@ async function runSingleAppPatch(pkg) {
 
     const data = await res.json().catch(() => ({}));
     const appName = getAppDisplayName(pkg);
+    const verLabel = cleanVer ? ` (v${cleanVer})` : '';
     if (data && data.uncommented) {
-      showToast(`Enabled ${appName || pkg} in config & initiated patching pipeline!`, 'success');
+      showToast(`Enabled ${appName || pkg} in config & initiated patching pipeline${verLabel}!`, 'success');
     } else {
-      showToast(`Patching pipeline initiated for ${appName || pkg}!`, 'success');
+      showToast(`Patching pipeline initiated for ${appName || pkg}${verLabel}!`, 'success');
     }
     state.status = {
       ...state.status,
@@ -7735,11 +7738,22 @@ function renderExistingOriginalVersions() {
         <div style="font-family: var(--font-mono); font-weight: 600; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">v${escapeHtml(item.version)} &bull; ${escapeHtml(item.filename)}</div>
         <div style="font-size: 0.72rem; color: var(--text-dim);">${escapeHtml(item.size)} &bull; ${escapeHtml(item.mtime)}</div>
       </div>
-      <button type="button" class="btn btn-danger btn-sm btn-icon-only" title="Delete cached original v${escapeHtml(item.version)}" onclick="deleteOriginalPackageVersion('${escapeHtml(uploadPackageState.pkg).replace(/'/g, "\\'")}', '${escapeHtml(item.version).replace(/'/g, "\\'")}')">
-        <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
-      </button>
+      <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+        <button type="button" class="btn btn-primary btn-sm btn-icon-only" title="Patch cached original v${escapeHtml(item.version)}" onclick="patchExistingOriginalVersion('${escapeHtml(uploadPackageState.pkg).replace(/'/g, "\\'")}', '${escapeHtml(item.version).replace(/'/g, "\\'")}')">
+          <span class="material-symbols-rounded" style="font-size: 16px;">play_arrow</span>
+        </button>
+        <button type="button" class="btn btn-danger btn-sm btn-icon-only" title="Delete cached original v${escapeHtml(item.version)}" onclick="deleteOriginalPackageVersion('${escapeHtml(uploadPackageState.pkg).replace(/'/g, "\\'")}', '${escapeHtml(item.version).replace(/'/g, "\\'")}')">
+          <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+        </button>
+      </div>
     </div>
   `).join('');
+}
+
+async function patchExistingOriginalVersion(pkg, ver) {
+  if (uploadPackageState.isUploading || !pkg || !ver) return;
+  closeUploadPackageModal();
+  await runSingleAppPatch(pkg, ver);
 }
 
 async function fetchOriginalPackageInfo(pkg, autoFillVersion = false) {
@@ -8061,7 +8075,7 @@ async function startChunkedPackageUpload() {
     closeUploadPackageModal();
 
     if (patchNow) {
-      await runSingleAppPatch(pkg);
+      await runSingleAppPatch(pkg, resolvedVer);
     }
   } catch (err) {
     if (err.message === 'UPLOAD_ABORTED' || uploadPackageState.abortRequested) {

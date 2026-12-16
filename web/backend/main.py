@@ -122,6 +122,7 @@ class AppToggleRequest(BaseModel):
 class RunRequest(BaseModel):
     package: str | None = None
     source: str = "manual"
+    target_version: str | None = None
 
 
 class RepoRequest(BaseModel):
@@ -889,15 +890,26 @@ async def save_owner_options(package: str, owner: str, req: dict[str, Any], chan
 
 
 
-async def _trigger_pipeline(package: str | None = None, source: str = "manual") -> dict[str, Any]:
+async def _trigger_pipeline(
+    package: str | None = None,
+    source: str = "manual",
+    target_version: str | None = None,
+) -> dict[str, Any]:
+    clean_pkg = _validate_package_name(package) if package else None
+    clean_ver: str | None = None
+    if target_version and target_version.strip():
+        if not clean_pkg:
+            raise HTTPException(status_code=400, detail="target_version requires a target package.")
+        clean_ver = _validate_version_name(target_version)
+
     uncommented = False
-    if package:
+    if clean_pkg:
         try:
-            uncommented = config_manager.ensure_app_enabled(package)
+            uncommented = config_manager.ensure_app_enabled(clean_pkg)
         except Exception as e:
-            logger.warning(f"Failed to ensure app '{package}' is enabled in config: {e}")
+            logger.warning(f"Failed to ensure app '{clean_pkg}' is enabled in config: {e}")
     try:
-        res = await runner.trigger_run(source=source, package=package)
+        res = await runner.trigger_run(source=source, package=clean_pkg, target_version=clean_ver)
         if isinstance(res, dict):
             res["uncommented"] = uncommented
         return res
@@ -923,7 +935,8 @@ async def _trigger_pipeline(package: str | None = None, source: str = "manual") 
 async def trigger_run(req: RunRequest | None = None) -> dict[str, Any]:
     target_pkg = req.package if req else None
     src = req.source if req else "manual"
-    return await _trigger_pipeline(package=target_pkg, source=src)
+    target_ver = req.target_version if req else None
+    return await _trigger_pipeline(package=target_pkg, source=src, target_version=target_ver)
 
 
 @app.post("/api/run/stop")
@@ -940,8 +953,8 @@ async def stop_run() -> dict[str, Any]:
 
 
 @app.post("/api/run/{package}")
-async def trigger_single_package_run(package: str) -> dict[str, Any]:
-    return await _trigger_pipeline(package=package, source="manual")
+async def trigger_single_package_run(package: str, target_version: str | None = None) -> dict[str, Any]:
+    return await _trigger_pipeline(package=package, source="manual", target_version=target_version)
 
 
 @app.get("/api/run/logs")

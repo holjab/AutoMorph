@@ -73,7 +73,12 @@ class PipelineRunner:
         except Exception as e:
             logger.warning(f"Error in heartbeat loop: {e}")
 
-    async def trigger_run(self, source: str = "manual", package: str | None = None) -> dict[str, Any]:
+    async def trigger_run(
+        self,
+        source: str = "manual",
+        package: str | None = None,
+        target_version: str | None = None,
+    ) -> dict[str, Any]:
         """
         Attempts to acquire the execution lock and spawn scripts/main.py.
         Returns run metadata or raises ValueError/RuntimeError if locked.
@@ -103,22 +108,33 @@ class PipelineRunner:
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
         # Spawn background execution
-        self.current_task = asyncio.create_task(self._execute_process(run_id, effective_source, package=package))
+        self.current_task = asyncio.create_task(
+            self._execute_process(run_id, effective_source, package=package, target_version=target_version)
+        )
 
         return {
             "status": "started",
             "run_id": run_id,
             "source": effective_source,
             "package": package,
+            "target_version": target_version,
             "started_at": self.start_time,
         }
 
-    async def _execute_process(self, run_id: str, source: str, package: str | None = None) -> None:
+    async def _execute_process(
+        self,
+        run_id: str,
+        source: str,
+        package: str | None = None,
+        target_version: str | None = None,
+    ) -> None:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["AUTOMORPH_ROOT"] = str(PROJECT_ROOT)
         if package:
             env["TARGET_PACKAGE"] = package
+            if target_version:
+                env["TARGET_VERSION"] = target_version
 
         # Ensure configured timezone is set in env and applied
         tz_obj = None
@@ -134,7 +150,12 @@ class PipelineRunner:
         captured_lines: list[str] = []
 
         # Broadcast initial line
-        pkg_suffix = f" for package '{package}'" if package else ""
+        if package and target_version:
+            pkg_suffix = f" for package '{package}' (v{target_version})"
+        elif package:
+            pkg_suffix = f" for package '{package}'"
+        else:
+            pkg_suffix = ""
         now_dt = datetime.now(tz=tz_obj) if tz_obj else datetime.now()
         initial_msg_line = f"[*] AutoMorph pipeline triggered ({source}){pkg_suffix} at {now_dt.strftime('%Y-%m-%d %H:%M:%S')}"
         initial_msg = {
