@@ -22,7 +22,7 @@ class Downloader:
 #        DOWNLOAD LOGIC         #
 #################################
 
-    def download_package_main(self, package_name: str, target_version: str, target_vc: int | str, arch: str) -> tuple[dict | None, str | int | None, dict]: 
+    def download_package_main(self, package_name: str, target_version: str, target_vc: int | str, arch: str, local_only: bool) -> tuple[dict | None, str | int | None, dict]: 
         logger.info(f"\n[*] {package_name} | v{target_version} | vc: {target_vc} | {arch}")
 
         package = {}
@@ -35,6 +35,10 @@ class Downloader:
             logger.info(f" └── [✓] {package_name} v{target_version} already exists. Compatible with arch: {arch}.")
             package = {package_name: {target_version: {'version_code': version_code, 'arch': arch}}}
             return patch_details, f"{package_name} already exists", package
+
+        if local_only:
+            logger.warning(f" └── [!] Local-only run: no valid package found for {package_name} v{target_version}.")
+            return None, f"Local package for v{target_version} not found or failed verification", package
 
         outer_dir.mkdir(parents=True, exist_ok=True)
         is_valid_vc = isinstance(target_vc, int) or (isinstance(target_vc, str) and target_vc.isdigit())

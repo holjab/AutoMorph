@@ -51,6 +51,11 @@ def main(project_root: Path, conf: dict) -> None:
                 logger.warning("[!] Failed to read patched.json; treating as empty.")
 
         target_pkg = os.getenv("TARGET_PACKAGE") or (sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None)
+        target_ver = os.getenv("TARGET_VERSION") or None
+
+        if target_ver and not target_pkg:
+            logger.warning("[!] TARGET_VERSION ignored because TARGET_PACKAGE is not set.")
+            target_ver = None
 
         if target_pkg:
             force = True
@@ -63,7 +68,7 @@ def main(project_root: Path, conf: dict) -> None:
                 logger.warning(f"[!] Target package '{target_pkg}' not found in configured apps list.")
         
         morphe = Morphe(project_root, original_dir, detailed_app_list, repo_details, low_spec_mode, force, base_url, patched_data)
-        downlader = Downloader(original_dir, project_root)
+        downloader = Downloader(original_dir, project_root)
         
         result = morphe.package_req_main()
 
@@ -72,14 +77,19 @@ def main(project_root: Path, conf: dict) -> None:
 
         package_version_req, enabled_patches = result
         sources = project_root / "tools" / "automorph-data" / "app_sources.yaml"
-        download_list = check_patched_version(package_version_req, patched_dir, sources, force, detailed_app_list, morphe)
+
+        if target_pkg and target_ver and target_pkg in detailed_app_list:
+            download_list = make_download_list(target_pkg, detailed_app_list, package_version_req, target_ver, downloader)
+        
+        else:
+            download_list = check_patched_version(package_version_req, patched_dir, sources, force, detailed_app_list, morphe)
 
         if target_pkg:
             download_list = {k: v for k, v in download_list.items() if k == target_pkg}
 
         for package_name, details in download_list.items():
             scanned_repos = detailed_app_list[package_name]['repos']
-            result, attempt_details, patched_details = patch_piepline(package_name, details, downlader, morphe, enabled_patches, patched_dir, striplibs, force)            
+            result, attempt_details, patched_details = patch_piepline(package_name, details, downloader, morphe, enabled_patches, patched_dir, striplibs, force, local_only=bool(target_ver))            
 
             resolved_applied = list(patched_details['repos']) if patched_details['repos'] else list(scanned_repos)
                 
@@ -217,6 +227,44 @@ def parse_yaml(conf: dict) -> tuple:
 
     return striplibs, detailed_app_list, repo_details, low_spec_mode, max_original_packages, max_patched_packages, global_arch
 
+def make_download_list(target_package, detailed_app_list, package_version_req, target_ver, downloader) -> dict:
+    arch = detailed_app_list[target_package]['override_arch']
+    package_reqs = package_version_req.get(target_package, {})
+    version_info = package_reqs.get(target_ver)
+    
+    if version_info is None:
+        normalised_target_ver = downloader.normalise_version_name(target_ver)
+        for version, details in package_reqs.items():
+            if normalised_target_ver and downloader.normalise_version_name(version) == normalised_target_ver:
+                version_info = details
+                break
+
+    ver_digits = re.findall(r"\d+", target_ver)
+    tup_ver = tuple(int(d) for d in ver_digits) if ver_digits else (0, 0, 0)
+    is_universal = version_info is None and "0.0.0" in package_reqs
+    target_version_code = "No version codes supplied by patch"
+
+    if version_info:
+        if version_info.get('abi_version_codes'):
+            target_version_code = version_info['abi_version_codes'].get(arch, "No version code for target arch")
+
+    download_list = {
+        target_package: {
+            'target_versions': {
+                (tup_ver, is_universal, target_ver): {
+                    'version_str': target_ver,
+                    'version_code': target_version_code
+                }
+            },
+            'patch_attempt': 0,
+            'arch': arch
+        }
+    }
+    
+    logger.info(f"\n[*] Pinned target version via upload/UI: {target_package} | {arch} | v{target_ver} | vc: {target_version_code}")
+
+    return download_list
+
 def check_patched_version(package_req: dict, patched: Path, sources: Path, force: bool, detailed_app_list: dict, morphe: Morphe):
     logger.debug(f"\npackage_req:\n{package_req}\n")
     needs_patching = {}
@@ -323,7 +371,7 @@ def check_patched_version(package_req: dict, patched: Path, sources: Path, force
 
     return needs_patching
 
-def patch_piepline(package_name: str, details: dict, downloader: Downloader, morphe: Morphe, enabled_patches: dict, patched_dir: Path, striplibs: bool, force: bool) -> tuple[bool, list[dict], dict]:
+def patch_piepline(package_name: str, details: dict, downloader: Downloader, morphe: Morphe, enabled_patches: dict, patched_dir: Path, striplibs: bool, force: bool, local_only: bool) -> tuple[bool, list[dict], dict]:
     targets = details['target_versions']
     patch_attempt = details.get('patch_attempt', 0)
     arch = details['arch']
@@ -357,7 +405,7 @@ def patch_piepline(package_name: str, details: dict, downloader: Downloader, mor
             return True, attempt_details, {'arch': arch, 'repos': None, "strat": run, 'output_dest': patched_package, 'attempt': None}
 
         try:
-            patch_list, dl_reason, package = downloader.download_package_main(package_name, target_version, target_vc, arch)
+            patch_list, dl_reason, package = downloader.download_package_main(package_name, target_version, target_vc, arch, local_only)
 
         except Exception as e:
             logger.exception(f" └── [!] Unexpected error downloading v{target_version}: {e}")
