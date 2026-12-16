@@ -94,8 +94,8 @@
   <!-- Resource Preloads & Stylesheets -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="preload" as="style" href="css/morphe.css?v=4.6">
-  <link rel="stylesheet" href="css/morphe.css?v=4.6">
+  <link rel="preload" as="style" href="css/morphe.css?v=4.7">
+  <link rel="stylesheet" href="css/morphe.css?v=4.7">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block" />
 </head>
@@ -1990,6 +1990,55 @@
   </div>
 
   <!-- ========================================================================
+       MODAL 7B: Custom Patch Run (Target Version & Local-Only Options)
+       ======================================================================== -->
+  <div id="modal-custom-patch" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 520px; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 10px;">
+          <span class="material-symbols-rounded" style="color: var(--primary-cyan); font-size: 24px;">tune</span>
+          <div>
+            <div id="custom-patch-modal-app-name" style="font-size: 1rem; font-weight: 700;">Custom Patch Run</div>
+            <div id="custom-patch-modal-pkg-name" style="font-size: 0.75rem; color: var(--text-dim); font-weight: 400; font-family: var(--font-mono);">com.example</div>
+          </div>
+        </div>
+        <button id="btn-custom-patch-close-x" class="btn btn-secondary btn-icon-only btn-sm" aria-label="Close modal" type="button">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="modal-scroll-body" style="padding: 20px 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 16px;">
+        <div class="form-group" style="margin-bottom: 0;">
+          <label class="form-label" for="custom-patch-version-input">Target Version</label>
+          <input type="text" id="custom-patch-version-input" class="form-control" placeholder="Auto (from patch repo)" autocomplete="off" style="font-family: var(--font-mono);">
+          <div id="custom-patch-version-chips" style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center;"></div>
+          <div class="form-subtext">Leave blank to let AutoMorph resolve the target version from your patch repository, or pick/enter a specific version.</div>
+        </div>
+
+        <label style="display: flex; align-items: flex-start; gap: 10px; font-size: 0.8125rem; color: var(--text-main); cursor: pointer; user-select: none; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle);">
+          <input type="checkbox" id="custom-patch-local-only" style="accent-color: var(--primary-cyan); width: 16px; height: 16px; margin-top: 2px; cursor: pointer; flex-shrink: 0;">
+          <div>
+            <div style="font-weight: 600;">Local files only (don't download)</div>
+            <div style="font-size: 0.75rem; color: var(--text-dim); margin-top: 2px; line-height: 1.4;">
+              When checked, only cached files in <code style="color: var(--primary-cyan);">apps/original/</code> will be used (fails if not found). Uncheck to download the version from Google Play / APKPure if missing.
+            </div>
+          </div>
+        </label>
+
+        <div id="custom-patch-hint-box" class="hidden" style="font-size: 0.78rem; padding: 8px 10px; border-radius: var(--radius-sm); background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: var(--color-warning); line-height: 1.4;"></div>
+      </div>
+
+      <div class="modal-footer" style="padding: 14px 24px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+        <button id="btn-custom-patch-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+        <button id="btn-custom-patch-submit" class="btn btn-primary btn-sm" type="button">
+          <span class="material-symbols-rounded" style="font-size: 16px;">play_arrow</span>
+          <span>Start Patch</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
        MODAL 8: Remove App & Artifact Cleanup Confirmation
        ======================================================================== -->
   <div id="modal-delete-app" class="modal-backdrop">
@@ -2175,6 +2224,6 @@
   <!-- Script logic -->
   <script src="js/qrcode.min.js"></script>
   <script src="js/apk-inspector.js?v=1.0"></script>
-  <script src="js/app.js?v=4.15"></script>
+  <script src="js/app.js?v=4.16"></script>
 </body>
 </html>

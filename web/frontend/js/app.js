@@ -159,6 +159,7 @@ function setupEventListeners() {
 
   // Manual Base Package Upload Modal & Delete Modals Controls
   initUploadPackageModalListeners();
+  initCustomPatchModalListeners();
   initDeleteAppModalListeners();
   initDeleteFileModalListeners();
   initCardMoreMenuListeners();
@@ -1683,10 +1684,15 @@ function renderConfiguredApps() {
         </div>
 
         <div class="app-card-footer">
-          <button onclick="runSingleAppPatch('${pkg}')" class="btn btn-sm btn-patch-now" title="Patch only ${pkg} right now">
-            <span class="material-symbols-rounded" style="font-size: 15px;">play_arrow</span>
-            <span>Patch Now</span>
-          </button>
+          <div class="patch-split-group">
+            <button onclick="runSingleAppPatch('${pkg}')" class="btn btn-sm btn-patch-now" title="Patch only ${pkg} right now">
+              <span class="material-symbols-rounded" style="font-size: 15px;">play_arrow</span>
+              <span>Patch Now</span>
+            </button>
+            <button type="button" onclick="openCustomPatchModal('${pkg}')" class="btn btn-sm btn-patch-now btn-patch-options" title="Choose target version or local-only mode for ${pkg}" aria-label="Patch options for ${pkg}">
+              <span class="material-symbols-rounded" style="font-size: 16px;">expand_more</span>
+            </button>
+          </div>
           <div class="card-actions-group">
             ${lastRes?.download_url ? `
               <a href="${escapeHtml(lastRes.download_url)}" download="${escapeHtml(lastRes.apk_name || (pkg + '.apk'))}" class="btn btn-primary btn-sm" title="Direct download patched APK (v${escapeHtml(lastRes.version || '')})" onclick="event.stopPropagation()">
@@ -1750,10 +1756,13 @@ async function toggleAppActive(pkg, isChecked) {
   }
 }
 
-async function runSingleAppPatch(pkg, targetVersion = null) {
+async function runSingleAppPatch(pkg, targetVersion = null, localOnly = null) {
   try {
     const cleanVer = targetVersion ? String(targetVersion).trim() : '';
-    const qs = cleanVer ? `?target_version=${encodeURIComponent(cleanVer)}` : '';
+    const params = new URLSearchParams();
+    if (cleanVer) params.set('target_version', cleanVer);
+    if (localOnly === true || localOnly === false) params.set('local_only', String(localOnly));
+    const qs = params.toString() ? `?${params.toString()}` : '';
     const res = await fetch(`/api/run/${encodeURIComponent(pkg)}${qs}`, { method: 'POST' });
     if (res.status === 409) {
       showToast('A pipeline run is already in progress! Enabled app for future runs.', 'warning');
@@ -1761,11 +1770,15 @@ async function runSingleAppPatch(pkg, targetVersion = null) {
       await loadConfig();
       return;
     }
-    if (!res.ok) throw new Error(`Run trigger returned ${res.status}`);
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.detail || `Run trigger returned ${res.status}`);
+    }
 
     const data = await res.json().catch(() => ({}));
     const appName = getAppDisplayName(pkg);
-    const verLabel = cleanVer ? ` (v${cleanVer})` : '';
+    const flags = [cleanVer ? `v${cleanVer}` : '', localOnly === true ? 'local-only' : ''].filter(Boolean);
+    const verLabel = flags.length ? ` (${flags.join(', ')})` : '';
     if (data && data.uncommented) {
       showToast(`Enabled ${appName || pkg} in config & initiated patching pipeline${verLabel}!`, 'success');
     } else {
@@ -7753,7 +7766,7 @@ function renderExistingOriginalVersions() {
 async function patchExistingOriginalVersion(pkg, ver) {
   if (uploadPackageState.isUploading || !pkg || !ver) return;
   closeUploadPackageModal();
-  await runSingleAppPatch(pkg, ver);
+  await runSingleAppPatch(pkg, ver, true);
 }
 
 async function fetchOriginalPackageInfo(pkg, autoFillVersion = false) {
@@ -8075,7 +8088,7 @@ async function startChunkedPackageUpload() {
     closeUploadPackageModal();
 
     if (patchNow) {
-      await runSingleAppPatch(pkg, resolvedVer);
+      await runSingleAppPatch(pkg, resolvedVer, true);
     }
   } catch (err) {
     if (err.message === 'UPLOAD_ABORTED' || uploadPackageState.abortRequested) {
@@ -8086,6 +8099,194 @@ async function startChunkedPackageUpload() {
     showUploadError(err.message || 'Upload failed.');
     showToast(`Upload failed: ${err.message}`, 'error');
   }
+}
+
+// ============================================================================
+// Custom Patch Run Modal (Split button options)
+// ============================================================================
+
+const customPatchState = {
+  pkg: '',
+  versionsOnDisk: [],
+  suggestedVersions: [],
+  localOnlyTouched: false,
+};
+
+function initCustomPatchModalListeners() {
+  const modal = document.getElementById('modal-custom-patch');
+  const closeX = document.getElementById('btn-custom-patch-close-x');
+  const cancelBtn = document.getElementById('btn-custom-patch-cancel');
+  const submitBtn = document.getElementById('btn-custom-patch-submit');
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+
+  closeX?.addEventListener('click', closeCustomPatchModal);
+  cancelBtn?.addEventListener('click', closeCustomPatchModal);
+  modal?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-custom-patch') closeCustomPatchModal();
+  });
+
+  versionInput?.addEventListener('input', () => {
+    if (!customPatchState.localOnlyTouched && localOnlyCb) {
+      const ver = (versionInput.value || '').trim();
+      localOnlyCb.checked = Boolean(ver && customPatchState.versionsOnDisk.some(v => v.version === ver));
+    }
+    updateCustomPatchHint();
+  });
+
+  localOnlyCb?.addEventListener('change', () => {
+    customPatchState.localOnlyTouched = true;
+    updateCustomPatchHint();
+  });
+
+  submitBtn?.addEventListener('click', () => submitCustomPatchModal());
+}
+
+function closeCustomPatchModal() {
+  document.getElementById('modal-custom-patch')?.classList.remove('open');
+}
+
+function updateCustomPatchHint() {
+  const hintBox = document.getElementById('custom-patch-hint-box');
+  const submitBtn = document.getElementById('btn-custom-patch-submit');
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+  if (!hintBox) return;
+
+  const ver = (versionInput?.value || '').trim();
+  const localOnly = Boolean(localOnlyCb?.checked);
+  const hasInvalidVer = Boolean(ver && /[\/\\]|\.\./.test(ver));
+
+  if (submitBtn) submitBtn.disabled = hasInvalidVer;
+
+  if (hasInvalidVer) {
+    hintBox.textContent = 'Version name cannot contain slashes or "..".';
+    hintBox.classList.remove('hidden');
+    return;
+  }
+
+  const isOnDisk = Boolean(ver && customPatchState.versionsOnDisk.some(v => v.version === ver));
+  if (localOnly && ver && !isOnDisk) {
+    hintBox.textContent = `v${ver} is not currently cached in apps/original/${customPatchState.pkg}/ — this local-only run will fail unless a matching suffixed folder exists on disk.`;
+    hintBox.classList.remove('hidden');
+  } else if (localOnly && !ver) {
+    hintBox.textContent = 'Auto + Local-only: resolves target version from your patch repo and uses it only if already cached on disk (skips downloading).';
+    hintBox.classList.remove('hidden');
+  } else {
+    hintBox.textContent = '';
+    hintBox.classList.add('hidden');
+  }
+}
+
+function selectCustomPatchVersion(ver, sourceType) {
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+  if (!versionInput) return;
+
+  versionInput.value = ver || '';
+  if (localOnlyCb) {
+    if (sourceType === 'disk') {
+      localOnlyCb.checked = true;
+    } else if (sourceType === 'auto') {
+      localOnlyCb.checked = false;
+    } else {
+      localOnlyCb.checked = Boolean(ver && customPatchState.versionsOnDisk.some(v => v.version === ver));
+    }
+    customPatchState.localOnlyTouched = false;
+  }
+  updateCustomPatchHint();
+}
+
+function renderCustomPatchVersionChips() {
+  const container = document.getElementById('custom-patch-version-chips');
+  if (!container) return;
+
+  const chips = [
+    `<button type="button" class="meta-chip clickable" style="font-size: 0.72rem;" onclick="selectCustomPatchVersion('', 'auto')"><span>Auto (patch repo)</span></button>`
+  ];
+  const seen = new Set();
+
+  for (const item of (customPatchState.versionsOnDisk || [])) {
+    if (!item?.version || seen.has(item.version)) continue;
+    seen.add(item.version);
+    const safeVer = escapeHtml(item.version).replace(/'/g, "\\'");
+    chips.push(
+      `<button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono); border-color: var(--primary-cyan);" onclick="selectCustomPatchVersion('${safeVer}', 'disk')">` +
+      `<span>${escapeHtml(item.version)}</span>` +
+      `<span style="opacity: 0.75; font-family: var(--font-sans);">(On disk)</span>` +
+      `</button>`
+    );
+  }
+
+  for (const item of (customPatchState.suggestedVersions || [])) {
+    if (!item?.version || seen.has(item.version)) continue;
+    seen.add(item.version);
+    const safeVer = escapeHtml(item.version).replace(/'/g, "\\'");
+    chips.push(
+      `<button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono);" onclick="selectCustomPatchVersion('${safeVer}', 'suggested')">` +
+      `<span>${escapeHtml(item.version)}</span>` +
+      `<span style="opacity: 0.7; font-family: var(--font-sans);">(${escapeHtml(item.label)})</span>` +
+      `</button>`
+    );
+  }
+
+  container.innerHTML = chips.join('');
+}
+
+async function openCustomPatchModal(pkg) {
+  const modal = document.getElementById('modal-custom-patch');
+  if (!modal) return;
+
+  const catalogItem = (typeof morpheCatalogData !== 'undefined' && morpheCatalogData && morpheCatalogData[pkg]) ? morpheCatalogData[pkg] : null;
+  const friendlyName = catalogItem?.name || getFallbackAppName(pkg);
+
+  customPatchState.pkg = pkg;
+  customPatchState.versionsOnDisk = [];
+  customPatchState.suggestedVersions = [];
+  customPatchState.localOnlyTouched = false;
+
+  const titleEl = document.getElementById('custom-patch-modal-app-name');
+  const pkgEl = document.getElementById('custom-patch-modal-pkg-name');
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+  const chipsEl = document.getElementById('custom-patch-version-chips');
+
+  if (titleEl) titleEl.textContent = `Custom Patch Run • ${friendlyName}`;
+  if (pkgEl) pkgEl.textContent = pkg;
+  if (versionInput) versionInput.value = '';
+  if (localOnlyCb) localOnlyCb.checked = false;
+  if (chipsEl) chipsEl.innerHTML = `<span style="font-size: 0.72rem; color: var(--text-dim);">Loading versions...</span>`;
+
+  updateCustomPatchHint();
+  modal.classList.add('open');
+
+  try {
+    const res = await fetch(`/api/original/${encodeURIComponent(pkg)}`);
+    if (!res.ok) throw new Error('Failed to load version metadata');
+    const data = await res.json();
+    if (customPatchState.pkg !== pkg) return;
+    customPatchState.versionsOnDisk = data.versions_on_disk || [];
+    customPatchState.suggestedVersions = data.suggested_versions || [];
+    renderCustomPatchVersionChips();
+    updateCustomPatchHint();
+  } catch (_) {
+    if (customPatchState.pkg === pkg) {
+      renderCustomPatchVersionChips();
+    }
+  }
+}
+
+async function submitCustomPatchModal() {
+  const pkg = customPatchState.pkg;
+  if (!pkg) return;
+  const ver = (document.getElementById('custom-patch-version-input')?.value || '').trim();
+  const localOnly = Boolean(document.getElementById('custom-patch-local-only')?.checked);
+  if (ver && /[\/\\]|\.\./.test(ver)) {
+    updateCustomPatchHint();
+    return;
+  }
+  closeCustomPatchModal();
+  await runSingleAppPatch(pkg, ver || null, localOnly);
 }
 
 

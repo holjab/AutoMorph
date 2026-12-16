@@ -78,6 +78,7 @@ class PipelineRunner:
         source: str = "manual",
         package: str | None = None,
         target_version: str | None = None,
+        local_only: bool | None = None,
     ) -> dict[str, Any]:
         """
         Attempts to acquire the execution lock and spawn scripts/main.py.
@@ -109,7 +110,13 @@ class PipelineRunner:
 
         # Spawn background execution
         self.current_task = asyncio.create_task(
-            self._execute_process(run_id, effective_source, package=package, target_version=target_version)
+            self._execute_process(
+                run_id,
+                effective_source,
+                package=package,
+                target_version=target_version,
+                local_only=local_only,
+            )
         )
 
         return {
@@ -118,6 +125,7 @@ class PipelineRunner:
             "source": effective_source,
             "package": package,
             "target_version": target_version,
+            "local_only": local_only,
             "started_at": self.start_time,
         }
 
@@ -127,6 +135,7 @@ class PipelineRunner:
         source: str,
         package: str | None = None,
         target_version: str | None = None,
+        local_only: bool | None = None,
     ) -> None:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
@@ -135,6 +144,8 @@ class PipelineRunner:
             env["TARGET_PACKAGE"] = package
             if target_version:
                 env["TARGET_VERSION"] = target_version
+            if local_only is not None:
+                env["LOCAL_ONLY"] = "true" if local_only else "false"
 
         # Ensure configured timezone is set in env and applied
         tz_obj = None
@@ -150,10 +161,10 @@ class PipelineRunner:
         captured_lines: list[str] = []
 
         # Broadcast initial line
-        if package and target_version:
-            pkg_suffix = f" for package '{package}' (v{target_version})"
-        elif package:
-            pkg_suffix = f" for package '{package}'"
+        if package:
+            flags = [f"v{target_version}" if target_version else "", "local-only" if local_only else ""]
+            flag_str = ", ".join(f for f in flags if f)
+            pkg_suffix = f" for package '{package}' ({flag_str})" if flag_str else f" for package '{package}'"
         else:
             pkg_suffix = ""
         now_dt = datetime.now(tz=tz_obj) if tz_obj else datetime.now()

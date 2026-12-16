@@ -1296,6 +1296,26 @@ a.drawer-patch-owner-chip:hover,
   gap: 4px;
 }
 
+.patch-split-group {
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.patch-split-group .btn-patch-now {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.patch-split-group .btn-patch-options {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 1px solid rgba(99, 102, 241, 0.28);
+  padding-left: 6px;
+  padding-right: 6px;
+  min-width: 28px;
+  justify-content: center;
+}
+
 .btn-patch-now {
   background: linear-gradient(135deg, rgba(99, 102, 241, 0.2), rgba(99, 102, 241, 0.08));
   border: 1px solid rgba(99, 102, 241, 0.4);
@@ -2776,6 +2796,22 @@ body {
     align-items: stretch !important;
     gap: 8px !important;
     padding-top: 10px !important;
+  }
+
+  .patch-split-group {
+    width: 100% !important;
+    display: flex !important;
+  }
+
+  .patch-split-group .btn-patch-now {
+    flex: 1 !important;
+    width: auto !important;
+  }
+
+  .patch-split-group .btn-patch-options {
+    flex: 0 0 36px !important;
+    width: 36px !important;
+    padding: 7px 0 !important;
   }
 
   .btn-patch-now {

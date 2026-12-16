@@ -52,6 +52,7 @@ def main(project_root: Path, conf: dict) -> None:
 
         target_pkg = os.getenv("TARGET_PACKAGE") or (sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None)
         target_ver = os.getenv("TARGET_VERSION") or None
+        local_only = os.getenv("LOCAL_ONLY") == "true"
 
         if target_ver and not target_pkg:
             logger.warning("[!] TARGET_VERSION ignored because TARGET_PACKAGE is not set.")
@@ -89,7 +90,7 @@ def main(project_root: Path, conf: dict) -> None:
 
         for package_name, details in download_list.items():
             scanned_repos = detailed_app_list[package_name]['repos']
-            result, attempt_details, patched_details = patch_piepline(package_name, details, downloader, morphe, enabled_patches, patched_dir, striplibs, force, local_only=bool(target_ver))            
+            result, attempt_details, patched_details = patch_piepline(package_name, details, downloader, morphe, enabled_patches, patched_dir, striplibs, force, local_only)            
 
             resolved_applied = list(patched_details['repos']) if patched_details['repos'] else list(scanned_repos)
                 
