@@ -639,7 +639,11 @@ class Downloader:
         if not source_dir.is_dir():
             logger.warning(f" └── [!] Source directory {source_dir} not found. Skipping move.")
             return
-
+        
+        if source_dir.resolve() == target_dir.resolve():
+            logger.info(f" └── [!] Source and target directories are identical ({source_dir}). Skipping move.")
+            return
+        
         if target_dir.exists():
             logger.info(f" └── [!] Target {target_dir} already exists. Cleaning up...")
             shutil.rmtree(target_dir, ignore_errors=True)
@@ -653,9 +657,15 @@ class Downloader:
     def normalise_version_name(self, version: str | None) -> str:
         if not version:
             return ""
-        version = re.sub(r"^[vV]", "", version.strip())
-        match = re.match(r"^(\d+(?:[.-]\d+)+)", version)
+        
+        version = re.sub(r"^[vV](?=\d)", "", version.strip())
+        match = (
+            re.search(r"(?<![a-zA-Z0-9])(\d+(?:[.-]\d+)+)", version)
+            or re.search(r"(\d+(?:\.\d+)+)", version)
+        )
+
         if match:
             core = match.group(1)
             return core.replace("-", ".").rstrip(".")
+        
         return re.sub(r"[^0-9a-zA-Z.]+$", "", version)
