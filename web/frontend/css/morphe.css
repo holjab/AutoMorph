@@ -1301,32 +1301,45 @@ a.drawer-patch-owner-chip:hover,
   align-items: stretch;
 }
 
-.patch-split-group .btn-patch-now {
+.patch-split-group .btn-patch-now:first-child {
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
+  border-right: none;
 }
 
 .patch-split-group .btn-patch-options {
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
-  border-left: 1px solid rgba(99, 102, 241, 0.28);
-  padding-left: 6px;
-  padding-right: 6px;
-  min-width: 28px;
+  position: relative;
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  border-left: none;
+  padding-left: 7px;
+  padding-right: 9px;
+  min-width: 30px;
   justify-content: center;
 }
 
+.patch-split-group .btn-patch-options::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 1px;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+}
+
 .btn-patch-now {
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.2), rgba(99, 102, 241, 0.08));
-  border: 1px solid rgba(99, 102, 241, 0.4);
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.22), rgba(99, 102, 241, 0.1));
+  border: 1px solid transparent;
   color: var(--primary-cyan);
 }
 
 .btn-patch-now:hover {
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.35), rgba(99, 102, 241, 0.18));
-  border-color: var(--primary-accent);
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.36), rgba(99, 102, 241, 0.18));
+  border-color: transparent;
   color: #fff;
-  box-shadow: 0 0 10px rgba(99, 102, 241, 0.25);
+  box-shadow: 0 0 12px rgba(99, 102, 241, 0.3);
 }
 
 .app-card-footer {
