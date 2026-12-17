@@ -28,7 +28,7 @@ from pyaxmlparser import APK
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 from pydantic import BaseModel
 
-from . import config_manager, mutex, options_manager, repo_version_checker, update_checker
+from . import config_manager, morphe_updater, mutex, options_manager, repo_version_checker, update_checker
 from .runner import runner
 
 
@@ -468,6 +468,38 @@ async def check_updates(force: bool = False) -> dict[str, Any]:
     return await asyncio.to_thread(update_checker.check_for_updates, force=force)
 
 
+@app.get("/api/morphe/check")
+async def check_morphe_updates(force: bool = False) -> dict[str, Any]:
+    """
+    Checks GitHub Releases for MorpheApp/morphe-desktop (stable releases only).
+    Includes ETag support and 60-second cooldown on force=True.
+    """
+    return await asyncio.to_thread(morphe_updater.check_morphe_updates, force=force)
+
+
+@app.post("/api/morphe/update")
+async def update_morphe_desktop() -> dict[str, Any]:
+    """
+    Downloads, verifies, and atomically installs the latest stable Morphe Desktop JAR,
+    removing previous morphe-desktop-*.jar files in tools/.
+    """
+    if runner.is_running or mutex.get_active_lock() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot update Morphe Desktop while a pipeline run is active.",
+        )
+    try:
+        return await asyncio.to_thread(morphe_updater.install_morphe_update)
+    except RuntimeError as e:
+        msg = str(e)
+        if "already in progress" in msg.lower() or "pipeline run is active" in msg.lower():
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=msg) from e
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=msg) from e
+    except Exception as e:
+        logger.exception("Failed to update Morphe Desktop")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)) from e
+
+
 @app.get("/api/status")
 def get_status() -> dict[str, Any]:
     active_lock = mutex.get_active_lock()
@@ -517,6 +549,7 @@ def get_status() -> dict[str, Any]:
             "connected_repos": repos_count,
         },
         "version": get_app_version(),
+        "morphe_version": morphe_updater.get_local_morphe_version(),
     }
 
 

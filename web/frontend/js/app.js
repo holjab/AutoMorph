@@ -25,6 +25,8 @@ const state = {
   streamStartTime: null,
   streamTimerInterval: null,
   updateInfo: null,
+  morpheUpdateInfo: null,
+  morpheUpdating: false,
   repoVersions: null,
   repoVersionsLoading: false,
   downloadingRepoKeys: new Set(),
@@ -105,6 +107,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // Background update check on startup and every 30 minutes
   checkAppUpdates(false);
   setInterval(() => checkAppUpdates(false), 30 * 60 * 1000);
+  checkMorpheUpdates(false);
+  setInterval(() => checkMorpheUpdates(false), 30 * 60 * 1000);
 
   // Background patch repo version check on startup and every 30 minutes
   checkRepoVersions(false);
@@ -165,7 +169,6 @@ function setupEventListeners() {
   initCardMoreMenuListeners();
 
   // Docker Image Update Modal Controls
-  document.getElementById('site-update-btn')?.addEventListener('click', openUpdateModal);
   document.getElementById('site-version-tag')?.addEventListener('click', openUpdateModal);
   document.getElementById('btn-update-modal-close')?.addEventListener('click', closeUpdateModal);
   document.getElementById('btn-update-modal-done')?.addEventListener('click', closeUpdateModal);
@@ -179,6 +182,18 @@ function setupEventListeners() {
     const cmd = document.getElementById('update-modal-cmd')?.textContent || 'docker compose pull && docker compose up -d';
     copyToClipboard(cmd.trim(), 'Upgrade command copied to clipboard!', 'Failed to copy command');
   });
+
+  // Morphe Desktop Update Modal Controls
+  document.getElementById('morphe-version-tag')?.addEventListener('click', openMorpheUpdateModal);
+  document.getElementById('btn-morphe-modal-close')?.addEventListener('click', closeMorpheUpdateModal);
+  document.getElementById('btn-morphe-modal-done')?.addEventListener('click', closeMorpheUpdateModal);
+  document.getElementById('modal-morphe-update')?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-morphe-update') closeMorpheUpdateModal();
+  });
+  document.getElementById('btn-morphe-check-again')?.addEventListener('click', () => {
+    checkMorpheUpdates(true);
+  });
+  document.getElementById('btn-morphe-install-update')?.addEventListener('click', installMorpheUpdate);
 
   // Tabs Switching
   document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -841,21 +856,46 @@ function renderStatus(data) {
     document.getElementById('stat-repos-count').textContent = `${stats.connected_repos} Active Repos`;
   }
 
-  // 6. Version Info
+  // 6. Version Info (AutoMorph + Morphe Desktop)
   const version = data.version;
   const versionValEl = document.getElementById('site-version-val');
   if (version && versionValEl) {
     versionValEl.textContent = `v${version.version || '0.01'}`;
     const versionTagEl = document.getElementById('site-version-tag');
-    if (versionTagEl && version.branch) {
+    if (versionTagEl && version.branch && !versionTagEl.classList.contains('has-update')) {
       versionTagEl.title = `AutoMorph v${version.version} (${version.branch}) — Click to view update details`;
     }
+  }
+
+  const morpheVersion = data.morphe_version;
+  const morpheValEl = document.getElementById('morphe-version-val');
+  if (morpheVersion && morpheValEl) {
+    morpheValEl.textContent = morpheVersion.tag && morpheVersion.tag !== 'unknown'
+      ? morpheVersion.tag
+      : (morpheVersion.version && morpheVersion.version !== 'unknown' ? `v${morpheVersion.version}` : 'unknown');
   }
 }
 
 // ---------------------------------------------------------------------------
-// Docker Image Update Management
+// Footer Pill & Update Management (AutoMorph + Morphe Desktop)
 // ---------------------------------------------------------------------------
+function applyFooterPillUpdateState(pillId, iconId, valId, currentLabel, hasUpdate, tooltipText) {
+  const pill = document.getElementById(pillId);
+  const icon = document.getElementById(iconId);
+  const valEl = document.getElementById(valId);
+
+  if (valEl && currentLabel) {
+    valEl.textContent = currentLabel;
+  }
+  if (pill) {
+    pill.classList.toggle('has-update', hasUpdate);
+    if (tooltipText) pill.title = tooltipText;
+  }
+  if (icon) {
+    icon.textContent = hasUpdate ? 'arrow_circle_up' : 'tag';
+  }
+}
+
 async function checkAppUpdates(force = false) {
   const checkBtn = document.getElementById('btn-update-check-again');
   const checkIcon = document.getElementById('icon-update-check-again');
@@ -873,24 +913,21 @@ async function checkAppUpdates(force = false) {
     const data = await res.json();
     state.updateInfo = data;
 
-    // Update Footer Badge
-    const updateBtn = document.getElementById('site-update-btn');
-    const updateBtnText = document.getElementById('site-update-btn-text');
-    if (updateBtn) {
-      if (data.update_available === true) {
-        updateBtn.classList.remove('hidden');
-        updateBtn.style.display = 'inline-flex';
-        if (updateBtnText) {
-          const verLabel = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : '');
-          updateBtnText.textContent = data.is_prerelease
-            ? `Update: ${verLabel} (pre-release)`
-            : `Update: ${verLabel}`;
-        }
-      } else {
-        updateBtn.classList.add('hidden');
-        updateBtn.style.display = 'none';
-      }
-    }
+    const currentLabel = data.current_version ? `v${data.current_version}` : null;
+    const latestLabel = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : 'newer release');
+    const hasUpdate = data.update_available === true;
+    const tooltip = hasUpdate
+      ? `AutoMorph update available (${latestLabel}) — Click to view update details`
+      : `AutoMorph ${currentLabel || ''} (${data.branch || 'dev'}) — Click to view update details`;
+
+    applyFooterPillUpdateState(
+      'site-version-tag',
+      'site-version-icon',
+      'site-version-val',
+      currentLabel,
+      hasUpdate,
+      tooltip
+    );
 
     // Render modal if currently open
     const modal = document.getElementById('modal-docker-update');
@@ -1055,6 +1092,271 @@ function renderUpdateModal(data) {
       errorBox.style.display = 'block';
     } else {
       errorBox.style.display = 'none';
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Morphe Desktop Update Management
+// ---------------------------------------------------------------------------
+async function checkMorpheUpdates(force = false) {
+  const checkBtn = document.getElementById('btn-morphe-check-again');
+  const checkIcon = document.getElementById('icon-morphe-check-again');
+  const errorBox = document.getElementById('morphe-modal-error-box');
+  const errorText = document.getElementById('morphe-modal-error-text');
+
+  if (force && checkBtn) {
+    checkBtn.disabled = true;
+    if (checkIcon) checkIcon.style.animation = 'spin 0.8s linear infinite';
+  }
+
+  try {
+    const res = await fetch(`/api/morphe/check?force=${force}&_t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+    const data = await res.json();
+    state.morpheUpdateInfo = data;
+
+    const currentLabel = data.current_tag && data.current_tag !== 'unknown'
+      ? data.current_tag
+      : (data.current_version && data.current_version !== 'unknown' ? `v${data.current_version}` : null);
+    const latestLabel = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : 'newer release');
+    const hasUpdate = data.update_available === true;
+    const tooltip = hasUpdate
+      ? `Morphe Desktop update available (${latestLabel}) — Click to view update details`
+      : `Morphe Desktop ${currentLabel || ''} — Click to view update details`;
+
+    applyFooterPillUpdateState(
+      'morphe-version-tag',
+      'morphe-version-icon',
+      'morphe-version-val',
+      currentLabel,
+      hasUpdate,
+      tooltip
+    );
+
+    const modal = document.getElementById('modal-morphe-update');
+    if (modal && modal.classList.contains('open')) {
+      renderMorpheUpdateModal(data);
+    }
+
+    return data;
+  } catch (err) {
+    console.warn('Failed to check Morphe Desktop updates:', err);
+    if (errorBox && errorText) {
+      errorText.textContent = `Couldn't reach GitHub: ${err.message || 'Network error'}`;
+      errorBox.style.display = 'block';
+    }
+  } finally {
+    if (force && checkBtn) {
+      setTimeout(() => {
+        checkBtn.disabled = false;
+        if (checkIcon) checkIcon.style.animation = '';
+      }, 500);
+    }
+  }
+}
+
+function openMorpheUpdateModal() {
+  const modal = document.getElementById('modal-morphe-update');
+  if (!modal) return;
+  modal.classList.add('open');
+
+  if (state.morpheUpdateInfo) {
+    renderMorpheUpdateModal(state.morpheUpdateInfo);
+  } else {
+    checkMorpheUpdates(false);
+  }
+}
+
+function closeMorpheUpdateModal() {
+  const modal = document.getElementById('modal-morphe-update');
+  if (modal) modal.classList.remove('open');
+}
+
+function formatByteSize(bytes) {
+  if (!bytes || isNaN(bytes)) return '';
+  const mb = Number(bytes) / (1024 * 1024);
+  return `${mb.toFixed(1)} MB`;
+}
+
+function renderMorpheUpdateModal(data) {
+  if (!data) return;
+
+  const banner = document.getElementById('morphe-modal-banner');
+  const bannerIcon = document.getElementById('morphe-modal-banner-icon');
+  const bannerText = document.getElementById('morphe-modal-banner-text');
+
+  const currentVer = document.getElementById('morphe-modal-current-ver');
+  const currentFile = document.getElementById('morphe-modal-current-file');
+  const latestVer = document.getElementById('morphe-modal-latest-ver');
+  const latestAsset = document.getElementById('morphe-modal-latest-asset');
+
+  const releaseTitle = document.getElementById('morphe-modal-release-title');
+  const releaseNotes = document.getElementById('morphe-modal-release-notes');
+  const releaseLink = document.getElementById('morphe-modal-release-link');
+  const publishedAt = document.getElementById('morphe-modal-published-at');
+  const checkedAt = document.getElementById('morphe-modal-checked-at');
+
+  const installBtn = document.getElementById('btn-morphe-install-update');
+  const installText = document.getElementById('text-morphe-install');
+  const errorBox = document.getElementById('morphe-modal-error-box');
+  const errorText = document.getElementById('morphe-modal-error-text');
+
+  if (currentVer) {
+    currentVer.textContent = data.current_tag || (data.current_version ? `v${data.current_version}` : '—');
+  }
+  if (currentFile) {
+    currentFile.textContent = data.current_filename || 'tools/morphe.jar';
+  }
+  if (latestVer) {
+    latestVer.textContent = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : '—');
+  }
+  if (latestAsset) {
+    const sizeText = data.asset_size ? ` (${formatByteSize(data.asset_size)})` : '';
+    latestAsset.textContent = data.asset_name ? `${data.asset_name}${sizeText}` : 'Stable Channel';
+  }
+
+  if (releaseTitle) releaseTitle.textContent = data.release_name || 'Release Overview';
+  if (releaseNotes) releaseNotes.textContent = data.release_notes || 'No release notes provided.';
+
+  if (releaseLink) {
+    const relUrl = data.release_url;
+    if (typeof relUrl === 'string' && relUrl.startsWith('https://github.com/')) {
+      releaseLink.href = relUrl;
+      releaseLink.style.display = 'inline-flex';
+    } else {
+      releaseLink.removeAttribute('href');
+      releaseLink.style.display = 'none';
+    }
+  }
+
+  if (publishedAt) {
+    publishedAt.textContent = data.published_at ? `Published: ${new Date(data.published_at).toLocaleString()}` : '';
+  }
+  if (checkedAt) {
+    checkedAt.textContent = data.checked_at ? `Checked: ${new Date(data.checked_at).toLocaleTimeString()}` : 'Checked: Just now';
+  }
+
+  if (banner && bannerText && bannerIcon) {
+    if (data.update_available === true) {
+      banner.style.background = 'rgba(245, 158, 11, 0.1)';
+      banner.style.borderColor = 'rgba(245, 158, 11, 0.3)';
+      banner.style.color = 'var(--color-warning)';
+      bannerIcon.textContent = 'new_releases';
+      const label = data.latest_tag || data.latest_version || 'new';
+      bannerText.textContent = `A newer stable Morphe Desktop release (${label}) is available.`;
+    } else if (data.update_available === false) {
+      banner.style.background = 'rgba(16, 185, 129, 0.1)';
+      banner.style.borderColor = 'rgba(16, 185, 129, 0.3)';
+      banner.style.color = 'var(--color-success)';
+      bannerIcon.textContent = 'check_circle';
+      bannerText.textContent = 'Morphe Desktop is running the latest stable release.';
+    } else {
+      banner.style.background = 'rgba(56, 189, 248, 0.1)';
+      banner.style.borderColor = 'rgba(56, 189, 248, 0.3)';
+      banner.style.color = 'var(--primary-cyan)';
+      bannerIcon.textContent = 'info';
+      bannerText.textContent = data.error ? 'Unable to verify latest Morphe Desktop release.' : 'No Morphe Desktop release info found.';
+    }
+  }
+
+  const canInstall = data.update_available === true && Boolean(data.asset_url);
+  if (installBtn && installText && !state.morpheUpdating) {
+    const targetTag = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : 'Latest');
+    installText.textContent = `Update to ${targetTag}`;
+    installBtn.disabled = !canInstall;
+    if (canInstall) {
+      installBtn.classList.remove('hidden');
+      installBtn.style.display = 'inline-flex';
+    } else {
+      installBtn.classList.add('hidden');
+      installBtn.style.display = 'none';
+    }
+  }
+
+  if (errorBox && errorText) {
+    if (data.cooldown) {
+      errorText.textContent = `Checked recently. Please wait ${data.cooldown_remaining || 60}s before checking again.`;
+      errorBox.style.background = 'rgba(245, 158, 11, 0.1)';
+      errorBox.style.borderColor = 'rgba(245, 158, 11, 0.3)';
+      errorBox.style.color = 'var(--color-warning)';
+      errorBox.style.display = 'block';
+    } else if (data.error) {
+      errorText.textContent = data.error;
+      errorBox.style.background = 'rgba(239, 68, 68, 0.1)';
+      errorBox.style.borderColor = 'rgba(239, 68, 68, 0.3)';
+      errorBox.style.color = 'var(--color-danger)';
+      errorBox.style.display = 'block';
+    } else {
+      errorBox.style.display = 'none';
+    }
+  }
+}
+
+async function installMorpheUpdate() {
+  if (state.morpheUpdating) return;
+
+  const installBtn = document.getElementById('btn-morphe-install-update');
+  const installIcon = document.getElementById('icon-morphe-install');
+  const installText = document.getElementById('text-morphe-install');
+  const checkAgainBtn = document.getElementById('btn-morphe-check-again');
+  const errorBox = document.getElementById('morphe-modal-error-box');
+  const errorText = document.getElementById('morphe-modal-error-text');
+
+  state.morpheUpdating = true;
+  if (installBtn) installBtn.disabled = true;
+  if (checkAgainBtn) checkAgainBtn.disabled = true;
+  if (installIcon) {
+    installIcon.textContent = 'sync';
+    installIcon.style.animation = 'spin 0.8s linear infinite';
+  }
+  if (installText) installText.textContent = 'Downloading & verifying...';
+  if (errorBox) errorBox.style.display = 'none';
+
+  try {
+    const res = await fetch('/api/morphe/update', { method: 'POST' });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(payload.detail || `Server returned HTTP ${res.status}`);
+    }
+
+    if (payload.version_info) {
+      state.morpheUpdateInfo = payload.version_info;
+      const currentLabel = payload.version_info.current_tag || null;
+      applyFooterPillUpdateState(
+        'morphe-version-tag',
+        'morphe-version-icon',
+        'morphe-version-val',
+        currentLabel,
+        payload.version_info.update_available === true,
+        `Morphe Desktop ${currentLabel || ''} — Click to view update details`
+      );
+      renderMorpheUpdateModal(payload.version_info);
+    } else {
+      await checkMorpheUpdates(false);
+    }
+
+    await loadStatus();
+    showToast(payload.message || 'Morphe Desktop updated successfully.', 'success');
+  } catch (err) {
+    const msg = err.message || 'Failed to update Morphe Desktop.';
+    if (errorBox && errorText) {
+      errorText.textContent = msg;
+      errorBox.style.background = 'rgba(239, 68, 68, 0.1)';
+      errorBox.style.borderColor = 'rgba(239, 68, 68, 0.3)';
+      errorBox.style.color = 'var(--color-danger)';
+      errorBox.style.display = 'block';
+    }
+    showToast(msg, 'error');
+  } finally {
+    state.morpheUpdating = false;
+    if (checkAgainBtn) checkAgainBtn.disabled = false;
+    if (installIcon) {
+      installIcon.textContent = 'download';
+      installIcon.style.animation = '';
+    }
+    if (state.morpheUpdateInfo) {
+      renderMorpheUpdateModal(state.morpheUpdateInfo);
     }
   }
 }

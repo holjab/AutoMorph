@@ -94,8 +94,8 @@
   <!-- Resource Preloads & Stylesheets -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="preload" as="style" href="css/morphe.css?v=5.0">
-  <link rel="stylesheet" href="css/morphe.css?v=5.0">
+  <link rel="preload" as="style" href="css/morphe.css?v=5.1">
+  <link rel="stylesheet" href="css/morphe.css?v=5.1">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block" />
 </head>
@@ -644,15 +644,18 @@
         <span style="font-weight: 600; color: var(--text-main);">AutoMorph Control Center</span>
       </div>
       <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-        <button id="site-update-btn" class="badge badge-warning badge-pulse hidden" style="border: 1px solid rgba(245, 158, 11, 0.4); cursor: pointer; align-items: center; gap: 6px; padding: 4px 10px; font-weight: 600; font-family: var(--font-sans);" title="Docker image update available">
-          <span class="material-symbols-rounded" style="font-size: 15px;">arrow_circle_up</span>
-          <span id="site-update-btn-text">Update Available</span>
+        <button id="site-version-tag" type="button" class="footer-version-pill" title="View AutoMorph version &amp; update details">
+          <span id="site-version-icon" class="material-symbols-rounded footer-pill-icon">tag</span>
+          <span>AutoMorph:</span>
+          <span id="site-version-val" class="footer-pill-val">v0.01</span>
+          <span id="site-version-update-label" class="footer-pill-update-label">• Update Available</span>
         </button>
-        <div id="site-version-tag" style="display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 0.75rem; background: var(--bg-surface-elevated); padding: 4px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); cursor: pointer;" title="View version & update details">
-          <span class="material-symbols-rounded" style="font-size: 14px; color: var(--primary-cyan);">tag</span>
-          <span>Version:</span>
-          <span id="site-version-val" style="color: var(--primary-cyan); font-weight: 600;">v0.01</span>
-        </div>
+        <button id="morphe-version-tag" type="button" class="footer-version-pill" title="View Morphe Desktop version &amp; update details">
+          <span id="morphe-version-icon" class="material-symbols-rounded footer-pill-icon">tag</span>
+          <span>Morphe Desktop:</span>
+          <span id="morphe-version-val" class="footer-pill-val">—</span>
+          <span id="morphe-version-update-label" class="footer-pill-update-label">• Update Available</span>
+        </button>
       </div>
     </div>
   </footer>
@@ -743,18 +746,110 @@
   </div>
 
   <!-- ========================================================================
+       MODAL: Morphe Desktop JAR Update Modal
+       ======================================================================== -->
+  <div id="modal-morphe-update" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 600px;">
+      <div class="modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <span class="material-symbols-rounded" style="color: var(--primary-cyan);">deployed_code</span>
+          <span>Morphe Desktop Update</span>
+          <span class="badge badge-info" style="font-family: var(--font-mono);">main</span>
+        </div>
+        <button id="btn-morphe-modal-close" class="btn btn-secondary btn-sm" title="Close modal">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="modal-body" style="padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; max-height: 75vh; overflow-y: auto;">
+        <!-- Status Banner -->
+        <div id="morphe-modal-banner" style="display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: var(--radius-sm); background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); color: var(--primary-cyan);">
+          <span id="morphe-modal-banner-icon" class="material-symbols-rounded" style="font-size: 20px;">info</span>
+          <span id="morphe-modal-banner-text" style="font-size: 0.875rem; font-weight: 500;">Checking Morphe Desktop release status...</span>
+        </div>
+
+        <!-- Comparison Grid -->
+        <div class="update-compare-grid">
+          <div style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px;">
+            <div style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; margin-bottom: 4px;">Currently Installed</div>
+            <div id="morphe-modal-current-ver" style="font-family: var(--font-mono); font-weight: 600; color: var(--text-main); font-size: 0.9375rem;">—</div>
+            <div id="morphe-modal-current-file" style="font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-dim); margin-top: 2px; word-break: break-all;">—</div>
+          </div>
+          <div style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px;">
+            <div style="font-size: 0.75rem; color: var(--primary-cyan); text-transform: uppercase; font-weight: 600; margin-bottom: 4px;">Latest Stable Release</div>
+            <div id="morphe-modal-latest-ver" style="font-family: var(--font-mono); font-weight: 600; color: var(--primary-cyan); font-size: 0.9375rem;">—</div>
+            <div id="morphe-modal-latest-asset" style="font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-dim); margin-top: 2px; word-break: break-all;">—</div>
+          </div>
+        </div>
+
+        <!-- Compatibility Warning -->
+        <div style="display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: var(--radius-sm); background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.35); color: var(--color-warning);">
+          <span class="material-symbols-rounded" style="font-size: 20px; flex-shrink: 0; margin-top: 1px;">warning</span>
+          <div style="font-size: 0.8125rem; line-height: 1.5; color: var(--text-main);">
+            <strong style="color: var(--color-warning);">Wait for an official AutoMorph update if you can.</strong>
+            <div style="margin-top: 3px; color: var(--text-muted);">
+              Updating Morphe Desktop on its own may break AutoMorph. Only use this if you're running into patching issues caused by your current Morphe Desktop version.
+            </div>
+            <div style="margin-top: 6px; font-size: 0.75rem; color: var(--text-dim);">
+              To undo in Docker: <code style="font-family: var(--font-mono); color: var(--primary-cyan);">docker compose up -d --force-recreate</code>
+            </div>
+          </div>
+        </div>
+
+        <!-- Release Notes Box -->
+        <div style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 14px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span class="material-symbols-rounded" style="font-size: 16px; color: var(--primary-cyan);">article</span>
+              <span id="morphe-modal-release-title" style="font-size: 0.875rem; color: var(--text-main); font-weight: 600;">Release Overview</span>
+            </div>
+            <a id="morphe-modal-release-link" href="#" target="_blank" rel="noopener noreferrer" style="font-size: 0.75rem; color: var(--primary-cyan); display: inline-flex; align-items: center; gap: 4px; text-decoration: none;">
+              <span>View on GitHub</span>
+              <span class="material-symbols-rounded" style="font-size: 14px;">open_in_new</span>
+            </a>
+          </div>
+          <pre id="morphe-modal-release-notes" style="font-family: var(--font-sans); font-size: 0.8125rem; color: var(--text-muted); line-height: 1.5; white-space: pre-wrap; word-break: break-word; margin: 0; max-height: 140px; overflow-y: auto; background: var(--bg-surface); padding: 10px 12px; border-radius: var(--radius-xs); border: 1px solid var(--border-subtle);">—</pre>
+          <div id="morphe-modal-published-at" style="font-size: 0.75rem; color: var(--text-dim); margin-top: 8px;">—</div>
+        </div>
+
+        <!-- Error / Cooldown Notice Box -->
+        <div id="morphe-modal-error-box" style="display: none; font-size: 0.8125rem; padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--color-danger);">
+          <span id="morphe-modal-error-text"></span>
+        </div>
+      </div>
+
+      <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+        <span id="morphe-modal-checked-at" style="font-size: 0.75rem; color: var(--text-dim);">Checked: —</span>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+          <button id="btn-morphe-install-update" type="button" class="btn btn-sm hidden" style="display: none; background: rgba(245, 158, 11, 0.2); border: 1px solid rgba(245, 158, 11, 0.5); color: #fbbf24;">
+            <span class="material-symbols-rounded" id="icon-morphe-install" style="font-size: 16px;">download</span>
+            <span id="text-morphe-install">Update</span>
+          </button>
+          <button id="btn-morphe-check-again" class="btn btn-secondary btn-sm" title="Check GitHub Releases for Morphe Desktop updates now">
+            <span class="material-symbols-rounded" id="icon-morphe-check-again" style="font-size: 16px;">refresh</span>
+            <span id="text-morphe-check-again">Check Again</span>
+          </button>
+          <button id="btn-morphe-modal-done" class="btn btn-primary btn-sm">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
        MODAL 1: Real-Time SSE Terminal Modal
        ======================================================================== -->
   <div id="modal-terminal" class="modal-backdrop">
     <div class="modal-card">
-      <div class="modal-header">
+      <div class="modal-header lrs-modal-header">
         <div class="modal-title" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-          <span class="material-symbols-rounded" style="color: var(--primary-cyan);">terminal</span>
-          <span>Pipeline Execution Console</span>
+          <span class="lrs-title-heading">
+            <span class="material-symbols-rounded" style="color: var(--primary-cyan); flex-shrink: 0;">terminal</span>
+            <span>Pipeline Execution Console</span>
+          </span>
           <span id="term-status-badge" class="badge badge-pulse badge-info">Active</span>
           <span id="term-trigger-badge" class="badge badge-warning" style="display: none;"></span>
         </div>
-        <div style="display: flex; gap: 8px; align-items: center;">
+        <div class="lrs-header-actions" style="display: flex; gap: 8px; align-items: center;">
           <a id="btn-term-report" href="/report" target="_blank" class="btn btn-secondary btn-sm" title="Open full HTML build report" style="display: none; text-decoration: none; align-items: center; gap: 4px;">
             <span class="material-symbols-rounded" style="font-size: 16px;">description</span>
             <span>Report</span>
@@ -796,14 +891,16 @@
        ======================================================================== -->
   <div id="modal-last-run-summary" class="modal-backdrop">
     <div class="modal-card" style="max-width: 900px; max-height: 90vh; display: flex; flex-direction: column;">
-      <div class="modal-header">
+      <div class="modal-header lrs-modal-header">
         <div class="modal-title" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-          <span class="material-symbols-rounded" style="color: var(--primary-cyan);">summarize</span>
-          <span>Last Pipeline Run Summary</span>
+          <span class="lrs-title-heading">
+            <span class="material-symbols-rounded" style="color: var(--primary-cyan); flex-shrink: 0;">summarize</span>
+            <span>Last Pipeline Run Summary</span>
+          </span>
           <span id="lrs-status-badge" class="badge badge-info">Loading...</span>
           <span id="lrs-trigger-badge" class="badge badge-warning" style="display: none;"></span>
         </div>
-        <div style="display: flex; gap: 8px; align-items: center;">
+        <div class="lrs-header-actions" style="display: flex; gap: 8px; align-items: center;">
           <a id="btn-lrs-html-report" href="/report" target="_blank" class="btn btn-secondary btn-sm" title="Open full HTML build report" style="display: none; text-decoration: none; align-items: center; gap: 4px;">
             <span class="material-symbols-rounded" style="font-size: 16px;">description</span>
             <span>HTML Report</span>
