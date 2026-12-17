@@ -1780,7 +1780,7 @@ function renderConfiguredApps() {
     }
 
     const aliasChip = aliases.length > 0
-      ? `<span class="meta-chip alias" title="Configured patch aliases"><span class="material-symbols-rounded" style="font-size: 13px;">alt_route</span> ${aliases.length} Aliases</span>`
+      ? `<span class="meta-chip alias" title="Configured patch aliases"><span class="material-symbols-rounded" style="font-size: 13px;">alt_route</span> ${aliases.length} ${aliases.length === 1 ? 'Alias' : 'Aliases'}</span>`
       : '';
 
     const sysArch = state.systemArch || 'arm64-v8a';
@@ -5786,6 +5786,9 @@ function readAliasRowsFromDom(container, includeIncomplete = false) {
 function syncAliasDomToState(isWizard) {
   const container = document.getElementById(isWizard ? 'wiz-aliases-list' : 'edit-aliases-list');
   if (!container) return;
+  if (!isWizard && (state.editApp?.aliasesLoading || container.querySelector('.alias-loading-placeholder'))) {
+    return;
+  }
   const items = readAliasRowsFromDom(container, true);
   if (isWizard && state.wizard) {
     state.wizard.aliases = items;
@@ -5839,13 +5842,13 @@ function renderAliasRow(isWizard, aliasItem = null) {
 
     if (!explicitCustom && aliasItem && Array.isArray(aliasItem.aliases)) {
       for (const al of aliasItem.aliases) {
-        if (!assignedAliases.has(al)) {
-          const found = patches.find(p => p.name.toLowerCase() === al.toLowerCase());
-          if (found) {
-            matchedPatch = found.name;
-            assignedAliases.add(al);
-            break;
-          }
+        const normAl = String(al || '').trim().toLowerCase();
+        if (!normAl) continue;
+        const found = patches.find(p => p.name.trim().toLowerCase() === normAl);
+        if (found) {
+          matchedPatch = found.name;
+          assignedAliases.add(al);
+          break;
         }
       }
     }
@@ -5877,15 +5880,17 @@ function renderAliasRow(isWizard, aliasItem = null) {
   });
 
   row.innerHTML = `
-    <div class="alias-fields-grid">
+    <div class="alias-row-header">
       <div class="alias-name-col">
         <label class="alias-col-label">ALIAS NAME</label>
         <input type="text" class="form-control alias-name" placeholder="e.g. Unlock Premium" value="${escapeHtml(nameVal)}" style="font-size: 0.8125rem;">
       </div>
-      ${repoColsHtml}
+      <div class="alias-remove-col">
+        <button class="btn btn-danger btn-sm btn-icon-only" type="button" title="Remove alias"><span class="material-symbols-rounded">close</span></button>
+      </div>
     </div>
-    <div class="alias-remove-col">
-      <button class="btn btn-danger btn-sm btn-icon-only" type="button" title="Remove alias"><span class="material-symbols-rounded">close</span></button>
+    <div class="alias-repos-grid">
+      ${repoColsHtml}
     </div>
   `;
 
@@ -6580,7 +6585,9 @@ function ensureEditPatchesLoaded() {
 
 function switchEditTab(tabName) {
   if (state.editApp?.activeTab === 'rules' && tabName !== 'rules') {
-    syncAliasDomToState(false);
+    if (!state.editApp.aliasesLoading && state.editApp.aliasesHydrated) {
+      syncAliasDomToState(false);
+    }
   }
   state.editApp.activeTab = tabName;
 
@@ -6601,6 +6608,7 @@ function switchEditTab(tabName) {
     const pending = ensureEditPatchesLoaded();
     if (pending) {
       state.editApp.aliasesLoading = true;
+      state.editApp.aliasesHydrated = false;
       renderEditRulesTab();
       const editRef = state.editApp;
       pending.finally(() => {
@@ -6814,7 +6822,7 @@ function renderEditRulesTab() {
 
   aliasContainer.innerHTML = '';
 
-  if (state.editApp?.aliasesLoading && !state.editApp?.aliasesHydrated) {
+  if (state.editApp?.aliasesLoading) {
     aliasContainer.innerHTML = `<div class="alias-loading-placeholder" style="font-size: 0.8125rem; color: var(--text-dim); padding: 10px 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); display: flex; align-items: center; gap: 8px;"><span class="material-symbols-rounded" style="font-size: 16px; animation: spin 1s linear infinite;">sync</span><span>Loading repository patches for alias mapping...</span></div>`;
     return;
   }
