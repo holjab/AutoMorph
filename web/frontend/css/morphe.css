@@ -2394,7 +2394,8 @@ button.btn-repo-update:disabled {
   cursor: wait;
 }
 
-.badge-neutral {
+.badge-neutral,
+.badge-secondary {
   background: rgba(148, 163, 184, 0.12);
   color: var(--text-muted);
   border: 1px solid var(--border-subtle);
@@ -3047,15 +3048,23 @@ body {
 
   /* Patch Alias Rows */
   .alias-mapping-row {
-    flex-direction: column;
-    align-items: stretch !important;
-    gap: 12px !important;
+    position: relative;
+    padding: 12px;
   }
 
-  .alias-mapping-row > div {
-    min-width: 0 !important;
-    width: 100% !important;
-    flex: none !important;
+  .alias-fields-grid {
+    grid-template-columns: 1fr !important;
+  }
+
+  .alias-name-col {
+    padding-right: 38px;
+  }
+
+  .alias-remove-col {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    padding-top: 0 !important;
   }
 
   /* Email Wizard Grid Stacks */
@@ -3750,9 +3759,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 6px 8px;
+  gap: 12px;
+  padding: 7px 10px;
   border-radius: 6px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -3766,20 +3774,59 @@ body {
   font-weight: 500;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.lrs-repo-slug {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .lrs-repo-link:hover {
   text-decoration: underline;
 }
 
+.lrs-repo-meta {
+  display: grid;
+  grid-template-columns: 92px 106px 118px;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.lrs-repo-ver {
+  font-size: 0.6875rem;
+  font-family: var(--font-mono);
+  width: 100%;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.lrs-repo-ver-empty {
+  text-align: center;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+
+.lrs-repo-ch,
+.lrs-repo-status {
+  font-size: 0.6875rem;
+  width: 100%;
+  justify-content: center;
+  white-space: nowrap;
+}
+
 .lrs-patch-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 6px 8px;
+  padding: 6px 10px;
   border-radius: 6px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -3797,6 +3844,56 @@ body {
   flex-wrap: wrap;
   font-size: 0.75rem;
   color: var(--text-dim);
+}
+
+/* ==========================================================================
+   Patch Alias Mapping Rows (Wizard & Configure App)
+   ========================================================================== */
+.alias-mapping-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 10px;
+  background: rgba(0, 0, 0, 0.22);
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+}
+
+[data-theme="light"] .alias-mapping-row {
+  background: var(--bg-surface-elevated);
+}
+
+.alias-fields-grid {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.1fr) repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.alias-name-col,
+.alias-repo-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.alias-col-label {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.alias-remove-col {
+  padding-top: 20px;
+  flex-shrink: 0;
 }
 
 [data-theme="light"] #modal-last-run-summary .drawer-attempt-card {
@@ -3868,11 +3965,29 @@ body {
     padding: 0 12px 12px 12px;
   }
 
+  .lrs-repo-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+  }
+
   .lrs-repo-link {
+    width: 100%;
     max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  }
+
+  .lrs-repo-meta {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+    gap: 6px;
+  }
+
+  .lrs-repo-ver,
+  .lrs-repo-ch,
+  .lrs-repo-status {
+    width: auto;
   }
 
   .lrs-artifact-bar {

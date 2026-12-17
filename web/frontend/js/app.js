@@ -3908,18 +3908,20 @@ function renderLastRunReposDropdown(repos, openByDefault = true) {
         const repoUrl = formatRepoUrl(r.url || r.slug);
         const slug = r.slug || cleanRepoSlug(r.url) || 'Repository';
         const channel = r.channel || 'latest';
-        const verTag = r.version ? `<span class="badge badge-secondary" style="font-size: 0.6875rem; font-family: var(--font-mono);">v${escapeHtml(r.version)}</span>` : '';
-        const chTag = `<span class="badge ${channel === 'pre-release' ? 'badge-warning' : 'badge-info'}" style="font-size: 0.6875rem;">${escapeHtml(channel)}</span>`;
+        const verTag = r.version
+          ? `<span class="badge badge-secondary lrs-repo-ver" title="Patch bundle v${escapeHtml(r.version)}">v${escapeHtml(r.version)}</span>`
+          : `<span class="lrs-repo-ver-empty">—</span>`;
+        const chTag = `<span class="badge ${channel === 'pre-release' ? 'badge-warning' : 'badge-info'} lrs-repo-ch">${escapeHtml(channel)}</span>`;
         const statusTag = r.applied
-          ? `<span class="badge badge-success" style="font-size: 0.6875rem;"><span class="material-symbols-rounded" style="font-size: 12px;">check_circle</span> Applied</span>`
-          : `<span class="badge badge-secondary" style="font-size: 0.6875rem;">Scanned / Not Applied</span>`;
+          ? `<span class="badge badge-success lrs-repo-status"><span class="material-symbols-rounded" style="font-size: 12px;">check_circle</span> Applied</span>`
+          : `<span class="badge badge-secondary lrs-repo-status" title="Scanned during this run, not applied in final build"><span class="material-symbols-rounded" style="font-size: 12px;">remove_circle_outline</span> Not Applied</span>`;
         return `
           <div class="lrs-repo-row">
             <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" class="lrs-repo-link" onclick="event.stopPropagation()">
-              <span class="material-symbols-rounded" style="font-size: 15px;">source</span>
-              <span>${escapeHtml(slug)}</span>
+              <span class="material-symbols-rounded" style="font-size: 15px; flex-shrink: 0;">source</span>
+              <span class="lrs-repo-slug">${escapeHtml(slug)}</span>
             </a>
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+            <div class="lrs-repo-meta">
               ${verTag}
               ${chTag}
               ${statusTag}
@@ -5106,33 +5108,21 @@ function refreshWizardAliases() {
   const container = document.getElementById('wiz-aliases-list');
   if (!container) return;
 
-  const rows = container.querySelectorAll('.alias-mapping-row');
-  if (rows.length === 0) return;
-
-  const preserved = [];
-  rows.forEach(row => {
-    const name = (row.querySelector('.alias-name')?.value || '').trim();
-    const selectedPatches = [];
-    row.querySelectorAll('.alias-repo-col').forEach(col => {
-      const select = col.querySelector('.alias-repo-select');
-      const custom = col.querySelector('.alias-repo-custom');
-      let val = select ? select.value : '';
-      if (val === '__custom__') val = (custom?.value || '').trim();
-      if (val && !selectedPatches.includes(val)) selectedPatches.push(val);
-    });
-    if (name || selectedPatches.length > 0) {
-      preserved.push({ name, aliases: selectedPatches });
-    }
-  });
+  const existingRows = container.querySelectorAll('.alias-mapping-row');
+  if (existingRows.length > 0) {
+    state.wizard.aliases = readAliasRowsFromDom(container, true);
+  }
+  const items = Array.isArray(state.wizard?.aliases) ? state.wizard.aliases : [];
 
   container.innerHTML = '';
-  preserved.forEach(item => {
+  items.forEach(item => {
     renderAliasRow(true, item);
   });
 }
 
 function addAliasRow(aliasItem = null) {
   renderAliasRow(true, aliasItem);
+  syncAliasDomToState(true);
 }
 
 function generateYamlPreview() {
@@ -5756,51 +5746,75 @@ function getFilteredPatches(isWizard) {
   };
 }
 
-function collectAliasData(isWizard) {
-  const container = document.getElementById(isWizard ? 'wiz-aliases-list' : 'edit-aliases-list');
+function readAliasRowsFromDom(container, includeIncomplete = false) {
   if (!container) return [];
   const aliases = [];
   container.querySelectorAll('.alias-mapping-row').forEach(row => {
     const name = (row.querySelector('.alias-name')?.value || '').trim();
-    if (!name) return;
     const selectedPatches = [];
+    const customByOwner = {};
     row.querySelectorAll('.alias-repo-col').forEach(col => {
+      const owner = col.dataset.owner || '';
       const select = col.querySelector('.alias-repo-select');
       const custom = col.querySelector('.alias-repo-custom');
       let val = select ? select.value : '';
       if (val === '__custom__') {
         val = (custom?.value || '').trim();
+        if (val && owner) {
+          customByOwner[owner] = val;
+        }
       }
       if (val && !selectedPatches.includes(val)) {
         selectedPatches.push(val);
       }
     });
-    if (selectedPatches.length > 0) {
-      aliases.push({
-        name: name,
-        aliases: selectedPatches
-      });
+
+    if (includeIncomplete) {
+      const hasCustomDraft = Object.keys(customByOwner).length > 0;
+      if (name || selectedPatches.length > 0 || hasCustomDraft) {
+        const entry = { name, aliases: selectedPatches };
+        if (hasCustomDraft) entry._customByOwner = customByOwner;
+        aliases.push(entry);
+      }
+    } else if (name && selectedPatches.length > 0) {
+      aliases.push({ name, aliases: selectedPatches });
     }
   });
   return aliases;
+}
+
+function syncAliasDomToState(isWizard) {
+  const container = document.getElementById(isWizard ? 'wiz-aliases-list' : 'edit-aliases-list');
+  if (!container) return;
+  const items = readAliasRowsFromDom(container, true);
+  if (isWizard && state.wizard) {
+    state.wizard.aliases = items;
+  } else if (!isWizard && state.editApp) {
+    state.editApp.aliases = items;
+  }
+}
+
+function collectAliasData(isWizard) {
+  const container = document.getElementById(isWizard ? 'wiz-aliases-list' : 'edit-aliases-list');
+  return readAliasRowsFromDom(container, false);
 }
 
 function renderAliasRow(isWizard, aliasItem = null) {
   const container = document.getElementById(isWizard ? 'wiz-aliases-list' : 'edit-aliases-list');
   if (!container) return;
 
+  // Remove any placeholder banner before adding an actual alias row
+  container.querySelectorAll('.alias-loading-placeholder').forEach(el => el.remove());
+
   const repoPatches = isWizard ? state.wizardPatches.repoPatches : state.editApp.repoPatches;
-  let activeRepos = [];
-  if (isWizard) {
-    activeRepos = Array.from(state.wizard.repos || []);
-  } else {
-    activeRepos = Array.from(state.editApp.repos || []);
-  }
+  const activeRepos = isWizard
+    ? Array.from(state.wizard.repos || [])
+    : Array.from(state.editApp.repos || []);
 
   let owners = activeRepos.map(extractRepoOwner).filter(Boolean);
   owners = [...new Set(owners)];
   if (owners.length === 0) {
-    owners = Object.keys(repoPatches);
+    owners = Object.keys(repoPatches || {});
   }
   if (owners.length === 0) {
     owners = ['Repo 1', 'Repo 2'];
@@ -5808,20 +5822,22 @@ function renderAliasRow(isWizard, aliasItem = null) {
 
   const row = document.createElement('div');
   row.className = 'alias-mapping-row';
-  row.style.cssText = 'display: flex; gap: 10px; align-items: flex-start; margin-bottom: 10px; flex-wrap: wrap; background: rgba(0,0,0,0.22); padding: 12px 14px; border-radius: var(--radius-md); border: 1px solid var(--border-subtle);';
 
   const nameVal = aliasItem?.name || '';
+  const customByOwner = (aliasItem && typeof aliasItem._customByOwner === 'object') ? aliasItem._customByOwner : {};
+  const hasLoadedRepoPatches = Object.keys(repoPatches || {}).length > 0;
   let repoColsHtml = '';
   const assignedAliases = new Set();
 
   owners.forEach(owner => {
-    const rData = repoPatches[owner];
+    const rData = repoPatches?.[owner];
     const patches = rData?.patches || [];
+    const explicitCustom = customByOwner[owner] || '';
 
     let optionsHtml = '<option value="">-- None / Skip --</option>';
     let matchedPatch = '';
 
-    if (aliasItem && Array.isArray(aliasItem.aliases)) {
+    if (!explicitCustom && aliasItem && Array.isArray(aliasItem.aliases)) {
       for (const al of aliasItem.aliases) {
         if (!assignedAliases.has(al)) {
           const found = patches.find(p => p.name.toLowerCase() === al.toLowerCase());
@@ -5834,23 +5850,24 @@ function renderAliasRow(isWizard, aliasItem = null) {
       }
     }
 
-    // Only show patches that are enabled (or explicitly matched for an existing alias configuration)
-    const enabledPatches = patches.filter(p => p.enabled || (matchedPatch && p.name === matchedPatch));
+    // Show enabled patches plus any disabled patch that is already mapped in this alias
+    const visiblePatches = patches.filter(p => p.enabled || (matchedPatch && p.name === matchedPatch));
 
-    if (enabledPatches.length === 0) {
+    if (visiblePatches.length === 0) {
       optionsHtml += '<option value="" disabled>(No enabled patches)</option>';
     } else {
-      enabledPatches.forEach(p => {
+      visiblePatches.forEach(p => {
         const isSel = (p.name === matchedPatch);
-        optionsHtml += `<option value="${escapeHtml(p.name)}" ${isSel ? 'selected' : ''}>${escapeHtml(p.name)}</option>`;
+        const label = p.enabled ? p.name : `${p.name} (disabled)`;
+        optionsHtml += `<option value="${escapeHtml(p.name)}" ${isSel ? 'selected' : ''}>${escapeHtml(label)}</option>`;
       });
     }
 
     optionsHtml += `<option value="__custom__">-- Custom / Unlisted --</option>`;
 
     repoColsHtml += `
-      <div style="flex: 1; min-width: 170px; display: flex; flex-direction: column; gap: 4px;" class="alias-repo-col" data-owner="${escapeHtml(owner)}">
-        <label style="font-size: 0.75rem; color: var(--text-muted); font-weight: 600; text-transform: uppercase;">[${escapeHtml(owner)}] PATCH</label>
+      <div class="alias-repo-col" data-owner="${escapeHtml(owner)}">
+        <label class="alias-col-label" title="[${escapeHtml(owner)}] Patch">[${escapeHtml(owner)}] PATCH</label>
         <select class="form-control alias-repo-select" style="font-size: 0.8125rem;">
           ${optionsHtml}
         </select>
@@ -5860,44 +5877,36 @@ function renderAliasRow(isWizard, aliasItem = null) {
   });
 
   row.innerHTML = `
-    <div class="alias-name-col" style="flex: 1.2; min-width: 180px; display: flex; flex-direction: column; gap: 4px;">
-      <label style="font-size: 0.75rem; color: var(--text-muted); font-weight: 600; text-transform: uppercase;">ALIAS NAME</label>
-      <input type="text" class="form-control alias-name" placeholder="e.g. Unlock Premium" value="${escapeHtml(nameVal)}" style="font-size: 0.8125rem;">
+    <div class="alias-fields-grid">
+      <div class="alias-name-col">
+        <label class="alias-col-label">ALIAS NAME</label>
+        <input type="text" class="form-control alias-name" placeholder="e.g. Unlock Premium" value="${escapeHtml(nameVal)}" style="font-size: 0.8125rem;">
+      </div>
+      ${repoColsHtml}
     </div>
-    ${repoColsHtml}
-    <div style="padding-top: 22px;">
+    <div class="alias-remove-col">
       <button class="btn btn-danger btn-sm btn-icon-only" type="button" title="Remove alias"><span class="material-symbols-rounded">close</span></button>
     </div>
   `;
 
-  // Attach event handlers
-  row.querySelector('.alias-name')?.addEventListener('input', () => {
-    if (isWizard) generateYamlPreview();
-  });
-
+  // Restore explicit per-owner custom inputs first
   row.querySelectorAll('.alias-repo-col').forEach(col => {
-    const sel = col.querySelector('.alias-repo-select');
-    const custom = col.querySelector('.alias-repo-custom');
-    if (!sel || !custom) return;
-
-    sel.addEventListener('change', (e) => {
-      if (e.target.value === '__custom__') {
+    const owner = col.dataset.owner || '';
+    const customVal = customByOwner[owner];
+    if (customVal) {
+      const sel = col.querySelector('.alias-repo-select');
+      const custom = col.querySelector('.alias-repo-custom');
+      if (sel && custom) {
+        sel.value = '__custom__';
         custom.classList.remove('hidden');
-        custom.focus();
-      } else {
-        custom.classList.add('hidden');
-        custom.value = '';
+        custom.value = customVal;
+        assignedAliases.add(customVal);
       }
-      if (isWizard) generateYamlPreview();
-    });
-
-    custom.addEventListener('input', () => {
-      if (isWizard) generateYamlPreview();
-    });
+    }
   });
 
-  // Assign leftover aliases in aliasItem.aliases that did not match patch names by exact string
-  if (aliasItem && Array.isArray(aliasItem.aliases)) {
+  // Preserve leftover unmatched aliases from config.yaml only after patches have loaded
+  if (hasLoadedRepoPatches && aliasItem && Array.isArray(aliasItem.aliases)) {
     const unassigned = aliasItem.aliases.filter(al => !assignedAliases.has(al));
     if (unassigned.length > 0) {
       const cols = row.querySelectorAll('.alias-repo-col');
@@ -5914,8 +5923,38 @@ function renderAliasRow(isWizard, aliasItem = null) {
     }
   }
 
+  // Attach event handlers & sync edits back to state
+  row.querySelector('.alias-name')?.addEventListener('input', () => {
+    syncAliasDomToState(isWizard);
+    if (isWizard) generateYamlPreview();
+  });
+
+  row.querySelectorAll('.alias-repo-col').forEach(col => {
+    const sel = col.querySelector('.alias-repo-select');
+    const custom = col.querySelector('.alias-repo-custom');
+    if (!sel || !custom) return;
+
+    sel.addEventListener('change', (e) => {
+      if (e.target.value === '__custom__') {
+        custom.classList.remove('hidden');
+        custom.focus();
+      } else {
+        custom.classList.add('hidden');
+        custom.value = '';
+      }
+      syncAliasDomToState(isWizard);
+      if (isWizard) generateYamlPreview();
+    });
+
+    custom.addEventListener('input', () => {
+      syncAliasDomToState(isWizard);
+      if (isWizard) generateYamlPreview();
+    });
+  });
+
   row.querySelector('.btn-danger')?.addEventListener('click', () => {
     row.remove();
+    syncAliasDomToState(isWizard);
     if (isWizard) generateYamlPreview();
   });
 
@@ -6445,6 +6484,10 @@ async function openEditAppModal(pkg) {
     }
   }
 
+  // Always clear stale alias rows from any previously opened app before initializing
+  const aliasContainer = document.getElementById('edit-aliases-list');
+  if (aliasContainer) aliasContainer.innerHTML = '';
+
   state.editApp = {
     package: pkg,
     appName: friendlyName,
@@ -6455,6 +6498,8 @@ async function openEditAppModal(pkg) {
     initialRepoChannels: { ...appRepoChannels },
     initialAliases: JSON.stringify(app.patch_aliases || []),
     aliases: JSON.parse(JSON.stringify(app.patch_aliases || [])),
+    aliasesLoading: true,
+    aliasesHydrated: false,
     initialArch: currentArch,
     activeTab: 'repos',
     repoPatches: {},
@@ -6467,6 +6512,8 @@ async function openEditAppModal(pkg) {
     patchesLoadSeq: 0,
   };
 
+  const currentEditState = state.editApp;
+
   switchEditTab('repos');
   renderEditReposTab();
   renderEditRulesTab();
@@ -6478,8 +6525,13 @@ async function openEditAppModal(pkg) {
     await loadEditAppPatches();
   } catch (e) {
     console.error('Error loading patches for edit modal:', e);
+  } finally {
+    if (state.editApp === currentEditState) {
+      currentEditState.aliasesLoading = false;
+      currentEditState.aliasesHydrated = true;
+      renderEditRulesTab();
+    }
   }
-  renderEditRulesTab();
 }
 
 function closeEditAppModal() {
@@ -6487,11 +6539,49 @@ function closeEditAppModal() {
     state.editApp.patchesLoadSeq = (state.editApp.patchesLoadSeq || 0) + 1;
     state.editApp.patchesLoadPromise = null;
     state.editApp.patchesLoadKey = null;
+    state.editApp.aliasesLoading = false;
+    state.editApp.aliasesHydrated = false;
   }
+  const aliasContainer = document.getElementById('edit-aliases-list');
+  if (aliasContainer) aliasContainer.innerHTML = '';
   document.getElementById('modal-edit-app')?.classList.remove('open');
 }
 
+function ensureEditPatchesLoaded() {
+  const currentActiveRepos = Array.from(state.editApp.repos || []);
+  if (currentActiveRepos.length === 0) {
+    return loadEditAppPatches();
+  }
+  const currentOwners = currentActiveRepos.map(extractRepoOwner);
+  const existingLoadedOwners = Object.keys(state.editApp.repoPatches);
+  const editChannels = state.editApp.repoChannels || {};
+  const desiredKey = currentActiveRepos
+    .slice()
+    .sort()
+    .map(r => `${r}::${editChannels[r] === 'pre-release' ? 'pre-release' : 'latest'}`)
+    .join('|');
+
+  if (state.editApp.patchesLoadPromise && state.editApp.patchesLoadKey === desiredKey) {
+    return state.editApp.patchesLoadPromise;
+  }
+
+  const needsReload = currentActiveRepos.some(r => {
+    const o = extractRepoOwner(r);
+    const loaded = state.editApp.repoPatches[o];
+    const desiredCh = editChannels[r] === 'pre-release' ? 'pre-release' : 'latest';
+    return !loaded || (loaded.channel && loaded.channel !== desiredCh);
+  }) || existingLoadedOwners.some(o => !currentOwners.includes(o));
+
+  if (needsReload || existingLoadedOwners.length === 0) {
+    return loadEditAppPatches();
+  }
+  return null;
+}
+
 function switchEditTab(tabName) {
+  if (state.editApp?.activeTab === 'rules' && tabName !== 'rules') {
+    syncAliasDomToState(false);
+  }
   state.editApp.activeTab = tabName;
 
   document.querySelectorAll('#modal-edit-app .modal-tab-item').forEach(btn => {
@@ -6503,38 +6593,26 @@ function switchEditTab(tabName) {
   document.getElementById('edit-tab-content-rules')?.classList.toggle('hidden', tabName !== 'rules');
 
   if (tabName === 'patches') {
-    const currentActiveRepos = Array.from(state.editApp.repos || []);
-    if (currentActiveRepos.length === 0) {
-      loadEditAppPatches();
-      return;
-    }
-    const currentOwners = currentActiveRepos.map(extractRepoOwner);
-    const existingLoadedOwners = Object.keys(state.editApp.repoPatches);
-    const editChannels = state.editApp.repoChannels || {};
-    const desiredKey = currentActiveRepos
-      .slice()
-      .sort()
-      .map(r => `${r}::${editChannels[r] === 'pre-release' ? 'pre-release' : 'latest'}`)
-      .join('|');
-
-    if (state.editApp.patchesLoadPromise && state.editApp.patchesLoadKey === desiredKey) {
-      return;
-    }
-
-    const needsReload = currentActiveRepos.some(r => {
-      const o = extractRepoOwner(r);
-      const loaded = state.editApp.repoPatches[o];
-      const desiredCh = editChannels[r] === 'pre-release' ? 'pre-release' : 'latest';
-      return !loaded || (loaded.channel && loaded.channel !== desiredCh);
-    }) || existingLoadedOwners.some(o => !currentOwners.includes(o));
-
-    if (needsReload || existingLoadedOwners.length === 0) {
-      loadEditAppPatches();
-    } else {
+    const pending = ensureEditPatchesLoaded();
+    if (!pending) {
       renderEditPatchesList();
     }
   } else if (tabName === 'rules') {
-    renderEditRulesTab();
+    const pending = ensureEditPatchesLoaded();
+    if (pending) {
+      state.editApp.aliasesLoading = true;
+      renderEditRulesTab();
+      const editRef = state.editApp;
+      pending.finally(() => {
+        if (state.editApp === editRef) {
+          editRef.aliasesLoading = false;
+          editRef.aliasesHydrated = true;
+          renderEditRulesTab();
+        }
+      });
+    } else {
+      renderEditRulesTab();
+    }
   }
 }
 
@@ -6731,40 +6809,29 @@ function createEditRepoCheckboxElement(url, label, badgeText, isChecked = false,
 
 
 function renderEditRulesTab() {
-  // Aliases
   const aliasContainer = document.getElementById('edit-aliases-list');
   if (!aliasContainer) return;
 
-  const existingRows = aliasContainer.querySelectorAll('.alias-mapping-row');
-  let itemsToRender = [];
+  aliasContainer.innerHTML = '';
 
-  if (existingRows.length > 0) {
-    existingRows.forEach(row => {
-      const name = (row.querySelector('.alias-name')?.value || '').trim();
-      const selectedPatches = [];
-      row.querySelectorAll('.alias-repo-col').forEach(col => {
-        const select = col.querySelector('.alias-repo-select');
-        const custom = col.querySelector('.alias-repo-custom');
-        let val = select ? select.value : '';
-        if (val === '__custom__') val = (custom?.value || '').trim();
-        if (val && !selectedPatches.includes(val)) selectedPatches.push(val);
-      });
-      if (name || selectedPatches.length > 0) {
-        itemsToRender.push({ name, aliases: selectedPatches });
-      }
-    });
-  } else if (Array.isArray(state.editApp.aliases) && state.editApp.aliases.length > 0) {
-    itemsToRender = state.editApp.aliases;
+  if (state.editApp?.aliasesLoading && !state.editApp?.aliasesHydrated) {
+    aliasContainer.innerHTML = `<div class="alias-loading-placeholder" style="font-size: 0.8125rem; color: var(--text-dim); padding: 10px 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); display: flex; align-items: center; gap: 8px;"><span class="material-symbols-rounded" style="font-size: 16px; animation: spin 1s linear infinite;">sync</span><span>Loading repository patches for alias mapping...</span></div>`;
+    return;
   }
 
-  aliasContainer.innerHTML = '';
+  const itemsToRender = Array.isArray(state.editApp?.aliases) ? state.editApp.aliases : [];
   itemsToRender.forEach(item => {
-    addEditAliasRow(item);
+    renderAliasRow(false, item);
   });
 }
 
 function addEditAliasRow(aliasItem = null) {
+  if (state.editApp) {
+    state.editApp.aliasesLoading = false;
+    state.editApp.aliasesHydrated = true;
+  }
   renderAliasRow(false, aliasItem);
+  syncAliasDomToState(false);
 }
 
 async function loadEditAppPatches() {
@@ -7076,7 +7143,9 @@ async function saveEditAppModal() {
     }
 
     // 2. Only update config.yaml if Repositories, Channels, Aliases, or Architecture were modified
-    const aliases = collectAliasData(false);
+    const aliases = state.editApp.aliasesHydrated
+      ? collectAliasData(false)
+      : (state.editApp.aliases || []).filter(a => a && a.name && Array.isArray(a.aliases) && a.aliases.length > 0).map(a => ({ name: a.name, aliases: a.aliases }));
     const finalRepoUrls = Array.from(state.editApp.repos || []);
     const initialRepoUrls = Array.from(state.editApp.initialRepos || []);
     const finalChannels = state.editApp.repoChannels || {};
