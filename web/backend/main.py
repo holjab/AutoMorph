@@ -979,6 +979,28 @@ async def get_run_logs() -> dict[str, Any]:
     return runner.get_last_run_logs()
 
 
+@app.get("/api/run/debug-log")
+async def get_run_debug_log() -> dict[str, Any]:
+    """
+    Returns the newest detailed automorph_*.log debug log file on disk.
+    """
+    return runner.get_debug_log()
+
+
+@app.get("/api/run/summary")
+async def get_run_summary() -> dict[str, Any]:
+    """
+    Returns a structured summary of the last pipeline run (patched apps,
+    failed attempts, repositories, and applied patches) aggregated from
+    last_run.json, last_run_report.json, and patched.json.
+    """
+    try:
+        return config_manager.get_last_run_summary()
+    except Exception as e:
+        logger.error(f"Error building last run summary: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.get("/api/run/stream")
 async def stream_logs() -> StreamingResponse:
     """

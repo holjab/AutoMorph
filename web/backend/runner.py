@@ -451,42 +451,97 @@ class PipelineRunner:
             self.subscribers.discard(queue)
 
     def get_last_run_info(self) -> dict[str, Any] | None:
-        target_file = LAST_RUN_FILE
-        if target_file.is_file():
+        last_run_data: dict[str, Any] | None = None
+        last_run_ts = 0.0
+        if LAST_RUN_FILE.is_file():
             try:
-                data = json.loads(target_file.read_text(encoding="utf-8"))
-                if "duration_formatted" not in data:
-                    data["duration_formatted"] = format_duration(data.get("duration_seconds"))
-                return data
+                data = json.loads(LAST_RUN_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    if "duration_formatted" not in data:
+                        data["duration_formatted"] = format_duration(data.get("duration_seconds"))
+                    last_run_data = data
+                    last_run_ts = float(data.get("finished_at") or 0.0)
             except Exception:
                 pass
 
-        # Fallback to last_run_report.json in logs directory if available
+        # Compare against last_run_report.json (in case a CLI run occurred after last_run.json)
         last_report_file = LOGS_DIR / "last_run_report.json"
         if last_report_file.is_file():
             try:
                 rep_data = json.loads(last_report_file.read_text(encoding="utf-8"))
-                ts = rep_data.get("timestamp") or 0.0
-                dur = rep_data.get("duration")
-                failures = rep_data.get("failures") or {}
-                status = "failed" if failures else "success"
-                return {
-                    "run_id": f"cli-{int(ts)}",
-                    "status": status,
-                    "returncode": 1 if failures else 0,
-                    "duration_seconds": dur,
-                    "duration_formatted": format_duration(dur),
-                    "finished_at": ts,
-                    "source": "cli",
-                }
+                if isinstance(rep_data, dict):
+                    rep_ts = float(rep_data.get("timestamp") or 0.0)
+                    if last_run_data is None or rep_ts > last_run_ts + 5.0:
+                        dur = rep_data.get("duration")
+                        failures = rep_data.get("failures") or {}
+                        status = "failed" if failures else "success"
+                        return {
+                            "run_id": f"cli-{int(rep_ts)}",
+                            "status": status,
+                            "returncode": 1 if failures else 0,
+                            "duration_seconds": dur,
+                            "duration_formatted": format_duration(dur),
+                            "finished_at": rep_ts,
+                            "source": "cli",
+                            "package": None,
+                        }
             except Exception:
                 pass
 
+        return last_run_data
+
+    def _find_latest_cli_log(self, min_timestamp: float = 0.0) -> Path | None:
+        """Finds the newest automorph_*.log file, optionally bounded by min_timestamp."""
+        if not LOGS_DIR.is_dir():
+            return None
+        candidates = sorted(
+            LOGS_DIR.glob("automorph_*.log"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for cand in candidates:
+            try:
+                if min_timestamp <= 0.0 or cand.stat().st_mtime >= min_timestamp - 5.0:
+                    return cand
+            except OSError:
+                continue
         return None
 
-    def get_last_run_logs(self) -> dict[str, Any]:
-        """Returns the full log lines and execution summary for the last or currently active run."""
+    def get_debug_log(self) -> dict[str, Any]:
+        """Returns the latest detailed automorph_*.log debug file on disk."""
         run_info = self.get_last_run_info()
+        finished_at = float(run_info.get("finished_at") or 0.0) if run_info else 0.0
+
+        # Prefer a debug log matching the latest run, otherwise fall back to newest automorph_*.log
+        cand = self._find_latest_cli_log(finished_at) if finished_at > 0 else None
+        if cand is None:
+            cand = self._find_latest_cli_log(0.0)
+
+        if cand and cand.is_file():
+            try:
+                content = cand.read_text(encoding="utf-8", errors="replace")
+                return {
+                    "available": True,
+                    "filename": cand.name,
+                    "content": content,
+                    "line_count": len(content.splitlines()),
+                }
+            except Exception as e:
+                logger.warning(f"Could not read debug log {cand.name}: {e}")
+
+        return {
+            "available": False,
+            "filename": None,
+            "content": "",
+            "line_count": 0,
+        }
+
+    def get_last_run_logs(self) -> dict[str, Any]:
+        """Returns the console log lines and execution summary for the last or currently active run."""
+        run_info = self.get_last_run_info()
+        debug_cand = self._find_latest_cli_log(0.0)
+        has_debug_log = debug_cand is not None and debug_cand.is_file()
+        debug_log_file = debug_cand.name if has_debug_log else None
 
         # If currently running, fetch from active ring buffer
         if self.is_running:
@@ -495,20 +550,26 @@ class PipelineRunner:
                 "is_running": True,
                 "run_id": self.active_run_id,
                 "run_info": run_info,
+                "log_source": "console",
+                "has_debug_log": has_debug_log,
+                "debug_log_file": debug_log_file,
                 "lines": lines,
             }
 
-        # If not running, check in-memory ring buffer first
+        # If not running, check in-memory ring buffer first (live-captured console log from latest UI run)
         if self.ring_buffer:
             lines = [item.get("line") for item in list(self.ring_buffer) if item.get("line") is not None]
             if lines:
                 return {
                     "is_running": False,
                     "run_info": run_info,
+                    "log_source": "console",
+                    "has_debug_log": has_debug_log,
+                    "debug_log_file": debug_log_file,
                     "lines": lines,
                 }
 
-        # Fallback to persistent last_run.log file on disk
+        # Prefer persistent last_run.log (preserves [*]/[✓]/[!]/[✗] console colors & formatting)
         target_log = LAST_RUN_LOG_FILE
         if target_log.is_file():
             try:
@@ -517,14 +578,35 @@ class PipelineRunner:
                 return {
                     "is_running": False,
                     "run_info": run_info,
+                    "log_source": "console",
+                    "has_debug_log": has_debug_log,
+                    "debug_log_file": debug_log_file,
                     "lines": lines,
                 }
             except Exception as e:
                 logger.warning(f"Could not read last_run.log: {e}")
 
+        # Only fall back to automorph_*.log if no last_run.log exists on disk
+        if has_debug_log and debug_cand is not None:
+            try:
+                content = debug_cand.read_text(encoding="utf-8", errors="replace")
+                return {
+                    "is_running": False,
+                    "run_info": run_info,
+                    "log_source": "debug",
+                    "has_debug_log": True,
+                    "debug_log_file": debug_cand.name,
+                    "lines": content.splitlines(),
+                }
+            except Exception as e:
+                logger.warning(f"Could not read {debug_cand.name}: {e}")
+
         return {
             "is_running": False,
             "run_info": run_info,
+            "log_source": None,
+            "has_debug_log": has_debug_log,
+            "debug_log_file": debug_log_file,
             "lines": [],
         }
 

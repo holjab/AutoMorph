@@ -2019,6 +2019,584 @@ This test message confirms that your AutoMorph email dispatcher configuration an
             pass
 
 
+def _clean_repo_slug(repo_url: str) -> str:
+    """Normalizes a GitHub/GitLab repository URL into an owner/repo slug."""
+    if not repo_url or not isinstance(repo_url, str):
+        return ""
+    cleaned = repo_url.strip().rstrip("/")
+    cleaned = re.sub(r"^https?://[^/]+/", "", cleaned)
+    return cleaned[:-4] if cleaned.endswith(".git") else cleaned
+
+
+def _format_duration_short(duration: float | int | str | None) -> str:
+    """Formats seconds into a compact human-readable duration string."""
+    if duration is None or duration == "":
+        return "--"
+    try:
+        total_sec = max(0, int(round(float(duration))))
+        mins, secs = divmod(total_sec, 60)
+        hours, mins = divmod(mins, 60)
+        if hours > 0:
+            return f"{hours}h {mins}m {secs}s"
+        if mins > 0:
+            return f"{mins}m {secs}s"
+        return f"{secs}s"
+    except Exception:
+        return f"{duration}s"
+
+
+def _normalize_run_repos(
+    patch_repos_raw: Any,
+    scanned_repos_raw: Any,
+    applied_repos_raw: Any,
+) -> list[dict[str, Any]]:
+    """
+    Produces a unified list of repository records with applied/scanned status,
+    channel, version, and sha from patched.json and/or last_run_report.json.
+    """
+    repos_out: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    applied_set: set[str] = set()
+    if isinstance(applied_repos_raw, (list, tuple, set)):
+        applied_set = {str(r).strip() for r in applied_repos_raw if str(r).strip()}
+
+    scanned_map: dict[str, str] = {}
+    if isinstance(scanned_repos_raw, dict):
+        for r_url, ch in scanned_repos_raw.items():
+            u = str(r_url).strip()
+            if u:
+                scanned_map[u] = str(ch or "latest")
+    elif isinstance(scanned_repos_raw, (list, tuple, set)):
+        for r_url in scanned_repos_raw:
+            u = str(r_url).strip()
+            if u:
+                scanned_map[u] = "latest"
+
+    if isinstance(patch_repos_raw, dict) and patch_repos_raw:
+        for repo_url, channels in patch_repos_raw.items():
+            u = str(repo_url).strip()
+            if not u:
+                continue
+            if isinstance(channels, dict) and channels:
+                for ch_name, ch_info in channels.items():
+                    ch = str(ch_name or "latest")
+                    info = ch_info if isinstance(ch_info, dict) else {}
+                    is_applied = bool(info.get("applied", True)) if "applied" in info else (not applied_set or u in applied_set)
+                    repos_out.append({
+                        "url": u,
+                        "slug": _clean_repo_slug(u),
+                        "owner": _extract_repo_owner(u),
+                        "channel": ch,
+                        "version": info.get("version"),
+                        "sha": info.get("sha"),
+                        "applied": is_applied,
+                    })
+                    seen_keys.add((u, ch))
+            else:
+                ch = scanned_map.get(u, "latest")
+                repos_out.append({
+                    "url": u,
+                    "slug": _clean_repo_slug(u),
+                    "owner": _extract_repo_owner(u),
+                    "channel": ch,
+                    "version": None,
+                    "sha": None,
+                    "applied": (u in applied_set) if applied_set else True,
+                })
+                seen_keys.add((u, ch))
+    elif isinstance(patch_repos_raw, list) and patch_repos_raw:
+        for item in patch_repos_raw:
+            u = str(item).strip()
+            if not u:
+                continue
+            ch = scanned_map.get(u, "latest")
+            repos_out.append({
+                "url": u,
+                "slug": _clean_repo_slug(u),
+                "owner": _extract_repo_owner(u),
+                "channel": ch,
+                "version": None,
+                "sha": None,
+                "applied": (u in applied_set) if applied_set else True,
+            })
+            seen_keys.add((u, ch))
+
+    # Ensure any scanned repos missing from patch.repos are also included
+    for u, ch in scanned_map.items():
+        if any(existing_u == u for existing_u, _ in seen_keys):
+            continue
+        repos_out.append({
+            "url": u,
+            "slug": _clean_repo_slug(u),
+            "owner": _extract_repo_owner(u),
+            "channel": ch,
+            "version": None,
+            "sha": None,
+            "applied": u in applied_set,
+        })
+        seen_keys.add((u, ch))
+
+    # Ensure any applied repos missing from both are included
+    for u in applied_set:
+        if any(existing_u == u for existing_u, _ in seen_keys):
+            continue
+        repos_out.append({
+            "url": u,
+            "slug": _clean_repo_slug(u),
+            "owner": _extract_repo_owner(u),
+            "channel": "latest",
+            "version": None,
+            "sha": None,
+            "applied": True,
+        })
+
+    return repos_out
+
+
+def _normalize_run_attempts(
+    raw_attempts: Any,
+    fallback_repos: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Normalizes pipeline attempt entries from last_run_report.json."""
+    attempts_out: list[dict[str, Any]] = []
+    if not isinstance(raw_attempts, list):
+        return attempts_out
+
+    for idx, att in enumerate(raw_attempts):
+        if not isinstance(att, dict):
+            continue
+        raw_ver = att.get("version") or att.get("target_version")
+        if isinstance(raw_ver, (list, tuple)) and raw_ver:
+            ver = str(raw_ver[0])
+        else:
+            ver = str(raw_ver or "Unknown")
+
+        strat = att.get("strategy") or att.get("run") or 1
+        try:
+            strat_num = int(strat)
+        except Exception:
+            strat_num = 1
+        strat_name = att.get("strategy_name") or (
+            "Strategy 1 (All Repos)" if strat_num == 1 else "Strategy 2 (Version-Compatible)"
+        )
+        attempts_out.append({
+            "attempt_number": idx + 1,
+            "version": ver,
+            "strategy": strat_num,
+            "strategy_name": strat_name,
+            "stage": str(att.get("stage") or "Morphe Patching"),
+            "status": str(att.get("status") or "failed"),
+            "reason": str(att.get("reason") or ""),
+            "repos": [str(r).strip() for r in (att.get("repos") or fallback_repos or []) if str(r).strip()],
+        })
+    return attempts_out
+
+
+def get_last_run_summary() -> dict[str, Any]:
+    """
+    Aggregates a structured summary of the latest pipeline run by combining:
+      - state/logs/last_run.json (run metadata & exit status)
+      - state/logs/last_run_report.json (packages patched/failed & attempt details)
+      - state/patched.json (applied patches, repo versions/channels, aliases, APK metadata)
+    """
+    logs_dir = STATE_DIR / "logs"
+    last_run_file = logs_dir / "last_run.json"
+    last_report_file = logs_dir / "last_run_report.json"
+    last_run_log_file = logs_dir / "last_run.log"
+    build_report_file = STATE_DIR / "reports" / "build_report.html"
+
+    last_run_data: dict[str, Any] | None = None
+    last_run_ts = 0.0
+    if last_run_file.is_file():
+        try:
+            parsed = json.loads(last_run_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                last_run_data = parsed
+                last_run_ts = float(parsed.get("finished_at") or 0.0)
+        except Exception as e:
+            logger.debug(f"Could not read last_run.json: {e}")
+
+    report_data: dict[str, Any] | None = None
+    report_ts = 0.0
+    if last_report_file.is_file():
+        try:
+            parsed = json.loads(last_report_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                report_data = parsed
+                report_ts = float(parsed.get("timestamp") or 0.0)
+        except Exception as e:
+            logger.debug(f"Could not read last_run_report.json: {e}")
+
+    has_html_report = build_report_file.is_file()
+    cli_log_candidates = sorted(
+        logs_dir.glob("automorph_*.log"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    ) if logs_dir.is_dir() else []
+    has_debug_log = len(cli_log_candidates) > 0
+    debug_log_file = cli_log_candidates[0].name if has_debug_log else None
+    has_raw_log = last_run_log_file.is_file() or has_debug_log
+
+    if last_run_data is None and report_data is None:
+        return {
+            "has_run": False,
+            "report_available": False,
+            "report_unavailable_reason": "No previous pipeline execution has been recorded yet.",
+            "has_html_report": has_html_report,
+            "has_raw_log": has_raw_log,
+            "has_debug_log": has_debug_log,
+            "debug_log_file": debug_log_file,
+            "run_info": None,
+            "counts": {"patched": 0, "failed": 0, "total_packages": 0, "total_attempts": 0},
+            "patched_apps": [],
+            "failed_apps": [],
+        }
+
+    # Determine whether last_run_report.json corresponds to the latest run
+    report_available = False
+    report_unavailable_reason: str | None = None
+
+    if report_data is not None and (last_run_data is None or report_ts > last_run_ts + 5.0):
+        # A CLI run happened more recently than last_run.json
+        report_available = True
+        failures_map = report_data.get("failures") or {}
+        dur = report_data.get("duration")
+        run_info: dict[str, Any] = {
+            "run_id": f"cli-{int(report_ts)}",
+            "status": "failed" if failures_map else "success",
+            "returncode": 1 if failures_map else 0,
+            "duration_seconds": dur,
+            "duration_formatted": _format_duration_short(dur),
+            "finished_at": report_ts,
+            "source": "cli",
+            "package": None,
+        }
+    elif last_run_data is not None and (report_data is None or last_run_ts > report_ts + 15.0):
+        # Latest Web UI/scheduled run exited/stopped before dispatcher wrote last_run_report.json
+        run_info = dict(last_run_data)
+        if "duration_formatted" not in run_info:
+            run_info["duration_formatted"] = _format_duration_short(run_info.get("duration_seconds"))
+        rc = run_info.get("returncode")
+        if rc == 130 or run_info.get("status") == "stopped":
+            report_unavailable_reason = "This run was stopped before completing. Open the Raw Console Log to inspect its output."
+        elif run_info.get("status") == "failed":
+            report_unavailable_reason = "This run exited before generating a build report. Open the Raw Console Log to inspect what failed."
+        else:
+            report_unavailable_reason = "No structured build report was generated for this run. Open the Raw Console Log for details."
+    else:
+        # Both exist for the same run
+        report_available = report_data is not None
+        run_info = dict(last_run_data or {})
+        if "duration_formatted" not in run_info:
+            run_info["duration_formatted"] = _format_duration_short(
+                run_info.get("duration_seconds") if run_info.get("duration_seconds") is not None else (report_data or {}).get("duration")
+            )
+        if not run_info.get("finished_at") and report_ts:
+            run_info["finished_at"] = report_ts
+
+    tz = get_current_timezone()
+    finished_at = float(run_info.get("finished_at") or 0.0)
+    if finished_at > 0:
+        dt = datetime.fromtimestamp(finished_at, tz=tz)
+        run_info["finished_at_formatted"] = dt.strftime("%b %d, %Y at %H:%M")
+    else:
+        run_info["finished_at_formatted"] = None
+
+    if not report_available or report_data is None:
+        outcome = "stopped" if (run_info.get("returncode") == 130 or run_info.get("status") == "stopped") else str(run_info.get("status") or "failed")
+        run_info["outcome"] = outcome
+        return {
+            "has_run": True,
+            "report_available": False,
+            "report_unavailable_reason": report_unavailable_reason,
+            "has_html_report": has_html_report,
+            "has_raw_log": has_raw_log,
+            "has_debug_log": has_debug_log,
+            "debug_log_file": debug_log_file,
+            "run_info": run_info,
+            "counts": {"patched": 0, "failed": 0, "total_packages": 0, "total_attempts": 0},
+            "patched_apps": [],
+            "failed_apps": [],
+        }
+
+    patched_registry = load_patched_registry()
+    success_map = report_data.get("success") or {}
+    failures_map = report_data.get("failures") or {}
+
+    patched_apps: list[dict[str, Any]] = []
+    failed_apps: list[dict[str, Any]] = []
+    total_attempts = 0
+
+    for pkg_name, raw_s in success_map.items():
+        s_data = raw_s if isinstance(raw_s, dict) else {"dest": raw_s}
+        dest_str = str(s_data.get("dest") or s_data.get("path") or "")
+        dest_path = Path(dest_str) if dest_str else None
+        version_str = dest_path.parent.name if (dest_path and dest_path.parent and dest_path.parent.name) else ""
+
+        pkg_reg = patched_registry.get(pkg_name)
+        reg_ver_info: dict[str, Any] = {}
+        if isinstance(pkg_reg, dict) and pkg_reg:
+            if version_str and version_str in pkg_reg and isinstance(pkg_reg[version_str], dict):
+                reg_ver_info = pkg_reg[version_str]
+            else:
+                # Match by package.patched_version_name if version dir differs
+                for ver_key, v_info in pkg_reg.items():
+                    if not isinstance(v_info, dict):
+                        continue
+                    p_meta = v_info.get("package", {}) if isinstance(v_info.get("package"), dict) else {}
+                    if version_str and p_meta.get("patched_version_name") == version_str:
+                        reg_ver_info = v_info
+                        break
+                if not reg_ver_info:
+                    last_key = list(pkg_reg.keys())[-1]
+                    if isinstance(pkg_reg[last_key], dict):
+                        reg_ver_info = pkg_reg[last_key]
+                        if not version_str:
+                            version_str = last_key
+
+        meta_dict = reg_ver_info.get("metadata", {}) if isinstance(reg_ver_info.get("metadata"), dict) else {}
+        pkg_dict = reg_ver_info.get("package", {}) if isinstance(reg_ver_info.get("package"), dict) else {}
+        file_dict = reg_ver_info.get("file", {}) if isinstance(reg_ver_info.get("file"), dict) else {}
+        patch_dict = reg_ver_info.get("patch", {}) if isinstance(reg_ver_info.get("patch"), dict) else {}
+
+        if not version_str:
+            version_str = str(pkg_dict.get("patched_version_name") or "Unknown")
+
+        arch = str(pkg_dict.get("arch") or s_data.get("arch") or "arm64-v8a")
+        clean_name = str(pkg_dict.get("clean_name") or "") or None
+        icon_url = str(meta_dict.get("icon_url") or "") or None
+
+        repos = _normalize_run_repos(
+            patch_dict.get("repos") or reg_ver_info.get("repos"),
+            s_data.get("scanned_repos"),
+            s_data.get("applied_repos"),
+        )
+        applied_repo_urls = [r["url"] for r in repos if r.get("applied")]
+
+        # Applied patches from patched.json (with result.json fallback)
+        applied_patches: list[dict[str, Any]] = []
+        raw_applied_patches = patch_dict.get("applied_patches") or reg_ver_info.get("applied_patches") or {}
+        if isinstance(raw_applied_patches, dict) and raw_applied_patches:
+            for p_name, p_val in raw_applied_patches.items():
+                if isinstance(p_val, dict):
+                    r_url = str(p_val.get("repo") or "").strip()
+                    owner = str(p_val.get("owner") or "").strip() or _extract_repo_owner(r_url)
+                    raw_alias = str(p_val.get("alias") or "").strip()
+                    alias = None if raw_alias in ("", "Unable to detemine alias", "Unable to determine alias") else raw_alias
+                    raw_opts = p_val.get("options")
+                    opts = None if raw_opts == "Unable to determine patch options" else raw_opts
+                else:
+                    r_url = str(p_val or "").strip()
+                    owner = _extract_repo_owner(r_url)
+                    alias = None
+                    opts = None
+                applied_patches.append({
+                    "name": str(p_name).strip(),
+                    "alias": alias,
+                    "repo": r_url,
+                    "repo_slug": _clean_repo_slug(r_url),
+                    "owner": owner,
+                    "options": opts,
+                })
+        elif isinstance(raw_applied_patches, list):
+            for item in raw_applied_patches:
+                if isinstance(item, dict):
+                    r_url = str(item.get("repo") or "").strip()
+                    applied_patches.append({
+                        "name": str(item.get("name") or "Patch").strip(),
+                        "alias": item.get("alias"),
+                        "repo": r_url,
+                        "repo_slug": _clean_repo_slug(r_url),
+                        "owner": str(item.get("owner") or "").strip() or _extract_repo_owner(r_url),
+                        "options": item.get("options"),
+                    })
+                elif isinstance(item, str):
+                    applied_patches.append({
+                        "name": item.strip(),
+                        "alias": None,
+                        "repo": "",
+                        "repo_slug": "",
+                        "owner": "",
+                        "options": None,
+                    })
+
+        # Fallback to result.json on disk if patched.json lacked applied_patches
+        apk_candidate = None
+        if dest_path and dest_path.is_file():
+            apk_candidate = dest_path
+        elif version_str and version_str != "Unknown":
+            ver_dir = PATCHED_DIR / pkg_name / version_str
+            if ver_dir.is_dir():
+                apks = list(ver_dir.glob("*.apk"))
+                if apks:
+                    apk_candidate = apks[0]
+
+        result_file = (apk_candidate.parent / "result.json") if apk_candidate else (PATCHED_DIR / pkg_name / version_str / "result.json")
+        has_result_json = result_file.is_file()
+        if not applied_patches and has_result_json:
+            try:
+                res_json = json.loads(result_file.read_text(encoding="utf-8"))
+                for p_item in (res_json.get("appliedPatches") or []):
+                    p_name = p_item.get("name") if isinstance(p_item, dict) else str(p_item)
+                    p_opts = p_item.get("options") if isinstance(p_item, dict) else None
+                    applied_patches.append({
+                        "name": str(p_name).strip(),
+                        "alias": None,
+                        "repo": "",
+                        "repo_slug": "",
+                        "owner": "",
+                        "options": p_opts,
+                    })
+            except Exception:
+                pass
+
+        raw_strat = patch_dict.get("strat") or reg_ver_info.get("strat") or s_data.get("strategy") or 1
+        try:
+            strat_num = int(raw_strat)
+        except Exception:
+            strat_num = 1
+        strat_name = "Strategy 1 (All Repos)" if strat_num == 1 else "Strategy 2 (Version-Compatible)"
+
+        raw_att = patch_dict.get("attempt") or reg_ver_info.get("attempt") or s_data.get("attempt") or 1
+        try:
+            winning_attempt_num = int(raw_att)
+        except Exception:
+            winning_attempt_num = 1
+
+        prior_attempts = _normalize_run_attempts(s_data.get("attempts"), applied_repo_urls)
+        all_attempts = list(prior_attempts) + [{
+            "attempt_number": len(prior_attempts) + 1,
+            "version": version_str,
+            "strategy": strat_num,
+            "strategy_name": strat_name,
+            "stage": "Morphe Patching",
+            "status": "success",
+            "reason": "",
+            "repos": applied_repo_urls,
+            "applied_count": len(applied_patches),
+        }]
+        total_attempts += len(all_attempts)
+
+        download_url = None
+        result_json_url = None
+        if apk_candidate and apk_candidate.is_file():
+            try:
+                rel_apk = apk_candidate.resolve().relative_to(PATCHED_DIR.resolve())
+                download_url = f"/repo/files/{rel_apk.as_posix()}"
+            except Exception:
+                pass
+        if has_result_json:
+            try:
+                rel_res = result_file.resolve().relative_to(PATCHED_DIR.resolve())
+                result_json_url = f"/repo/files/{rel_res.as_posix()}"
+            except Exception:
+                pass
+
+        patched_apps.append({
+            "package": pkg_name,
+            "clean_name": clean_name,
+            "icon_url": icon_url,
+            "version": version_str,
+            "arch": arch,
+            "strategy": strat_num,
+            "strategy_name": strat_name,
+            "attempt": winning_attempt_num,
+            "total_attempts": len(all_attempts),
+            "morphe_desktop_version": patch_dict.get("morphe_desktop_version"),
+            "built_at": meta_dict.get("time"),
+            "file_name": file_dict.get("file_name") or (apk_candidate.name if apk_candidate else None),
+            "file_size": file_dict.get("file_size"),
+            "sha256": file_dict.get("sha256"),
+            "download_url": download_url,
+            "result_json_url": result_json_url,
+            "repos": repos,
+            "applied_patches": applied_patches,
+            "attempts": all_attempts,
+        })
+
+    for pkg_name, raw_f in failures_map.items():
+        f_data = raw_f if isinstance(raw_f, dict) else {"reason": str(raw_f)}
+        raw_targets = f_data.get("target_versions") or []
+        target_versions = [
+            str(t[0]) if isinstance(t, (list, tuple)) and t else str(t)
+            for t in (list(raw_targets) if isinstance(raw_targets, (list, tuple, set)) else [raw_targets])
+            if t is not None
+        ]
+
+        repos = _normalize_run_repos(
+            None,
+            f_data.get("scanned_repos"),
+            f_data.get("applied_repos"),
+        )
+        attempts = _normalize_run_attempts(
+            f_data.get("attempts"),
+            [r["url"] for r in repos],
+        )
+        if not attempts and f_data.get("reason"):
+            attempts.append({
+                "attempt_number": 1,
+                "version": target_versions[0] if target_versions else "Unknown",
+                "strategy": 1,
+                "strategy_name": "Strategy 1 (All Repos)",
+                "stage": str(f_data.get("stage") or "Pipeline"),
+                "status": "failed",
+                "reason": str(f_data.get("reason")),
+                "repos": [r["url"] for r in repos],
+            })
+        total_attempts += max(len(attempts), 1)
+
+        # Pull icon/clean_name from any previously indexed version in patched.json if present
+        clean_name = None
+        icon_url = None
+        pkg_reg = patched_registry.get(pkg_name)
+        if isinstance(pkg_reg, dict) and pkg_reg:
+            last_entry = pkg_reg[list(pkg_reg.keys())[-1]]
+            if isinstance(last_entry, dict):
+                clean_name = (last_entry.get("package") or {}).get("clean_name") or None
+                icon_url = (last_entry.get("metadata") or {}).get("icon_url") or None
+
+        failed_apps.append({
+            "package": pkg_name,
+            "clean_name": clean_name,
+            "icon_url": icon_url,
+            "arch": str(f_data.get("arch") or "arm64-v8a"),
+            "target_versions": target_versions,
+            "repos": repos,
+            "attempts": attempts,
+        })
+
+    if patched_apps and failed_apps:
+        outcome = "partial"
+    elif failed_apps:
+        outcome = "failed"
+    elif patched_apps:
+        outcome = "success"
+    else:
+        outcome = "up_to_date"
+
+    run_info["outcome"] = outcome
+
+    return {
+        "has_run": True,
+        "report_available": True,
+        "report_unavailable_reason": None,
+        "has_html_report": has_html_report,
+        "has_raw_log": has_raw_log,
+        "has_debug_log": has_debug_log,
+        "debug_log_file": debug_log_file,
+        "run_info": run_info,
+        "counts": {
+            "patched": len(patched_apps),
+            "failed": len(failed_apps),
+            "total_packages": len(patched_apps) + len(failed_apps),
+            "total_attempts": total_attempts,
+        },
+        "patched_apps": patched_apps,
+        "failed_apps": failed_apps,
+    }
+
+
 # Initialize active timezone on module import
 try:
     apply_timezone()

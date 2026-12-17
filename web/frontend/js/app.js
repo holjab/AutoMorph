@@ -271,7 +271,28 @@ function setupEventListeners() {
   // Terminal Modal Actions
   document.getElementById('btn-term-close')?.addEventListener('click', closeTerminalModal);
   document.getElementById('btn-term-copy')?.addEventListener('click', copyTerminalOutput);
+  document.getElementById('btn-term-copy-debug')?.addEventListener('click', copyDebugLog);
   document.getElementById('btn-term-stop')?.addEventListener('click', () => stopRunningPipeline());
+
+  // Last Run Summary Modal Actions
+  document.querySelectorAll('#modal-last-run-summary .modal-tab-item').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.lrsTab;
+      if (tab) switchLastRunSummaryTab(tab);
+    });
+  });
+  document.getElementById('btn-lrs-close')?.addEventListener('click', closeLastRunSummaryModal);
+  document.getElementById('btn-lrs-close-x')?.addEventListener('click', closeLastRunSummaryModal);
+  document.getElementById('modal-last-run-summary')?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-last-run-summary') closeLastRunSummaryModal();
+  });
+  document.getElementById('btn-lrs-copy-log')?.addEventListener('click', () => {
+    const text = document.getElementById('lrs-terminal-output')?.innerText || '';
+    copyToClipboard(text, 'Console log copied to clipboard', 'Failed to copy logs');
+  });
+  document.getElementById('btn-lrs-copy-debug-log')?.addEventListener('click', copyDebugLog);
+  document.getElementById('btn-lrs-expand-all')?.addEventListener('click', () => setAllLastRunAppsExpanded(true));
+  document.getElementById('btn-lrs-collapse-all')?.addEventListener('click', () => setAllLastRunAppsExpanded(false));
 
   // Wizard Launch & Nav
   document.getElementById('btn-add-app-nav')?.addEventListener('click', openAddPackageWizard);
@@ -781,6 +802,18 @@ function renderStatus(data) {
   const lastStatusEl = document.getElementById('stat-last-status');
   const lastSubEl = document.getElementById('stat-last-sub');
   const lastIconWrap = document.getElementById('stat-last-icon-wrap');
+  const lastRunCardEl = document.getElementById('stat-card-last-run');
+  const lastActionHintEl = document.getElementById('stat-last-action-hint');
+
+  if (lastRunCardEl) {
+    lastRunCardEl.title = data.is_running
+      ? 'Click to open live execution console'
+      : 'Click to view summary of the last run';
+  }
+  if (lastActionHintEl) {
+    lastActionHintEl.textContent = data.is_running ? 'terminal' : 'summarize';
+    lastActionHintEl.title = data.is_running ? 'Live console available' : 'Click to view run summary';
+  }
 
   if (lastRun) {
     const isSuccess = lastRun.status === 'success';
@@ -3412,8 +3445,8 @@ async function stopRunningPipeline() {
   }
 }
 
-function appendTerminalLine(text) {
-  const output = document.getElementById('terminal-output');
+function appendTerminalLine(text, targetId = 'terminal-output') {
+  const output = document.getElementById(targetId);
   if (!output) return;
 
   const div = document.createElement('div');
@@ -3438,6 +3471,14 @@ function appendTerminalLine(text) {
     div.classList.add('log-warning');
   } else if (text.includes('[*]')) {
     div.classList.add('log-info');
+  } else if (/\b\[(ERROR|CRITICAL)\]/i.test(text)) {
+    div.classList.add('log-error');
+  } else if (/\b\[WARNING\]/i.test(text)) {
+    div.classList.add('log-warning');
+  } else if (/\b\[INFO\]/i.test(text)) {
+    div.classList.add('log-info');
+  } else if (/\b\[DEBUG\]/i.test(text)) {
+    div.classList.add('log-debug');
   }
 
   // Prominently highlight core patch milestones
@@ -3451,9 +3492,11 @@ function appendTerminalLine(text) {
   div.textContent = text;
   output.appendChild(div);
 
-  const autoScroll = document.getElementById('term-autoscroll')?.checked;
-  if (autoScroll) {
-    output.scrollTop = output.scrollHeight;
+  if (targetId === 'terminal-output') {
+    const autoScroll = document.getElementById('term-autoscroll')?.checked;
+    if (autoScroll) {
+      output.scrollTop = output.scrollHeight;
+    }
   }
 }
 
@@ -3462,6 +3505,26 @@ function copyTerminalOutput() {
   copyToClipboard(text, 'Logs copied to clipboard', 'Failed to copy logs');
 }
 
+async function copyDebugLog() {
+  try {
+    const res = await fetch('/api/run/debug-log');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data.available || !data.content) {
+      showToast('No debug log file found on disk yet.', 'warning');
+      return;
+    }
+    const label = data.filename ? `Copied debug log (${data.filename}, ${data.line_count} lines)` : 'Debug log copied to clipboard';
+    copyToClipboard(data.content, label, 'Failed to copy debug log');
+  } catch (err) {
+    showToast(`Could not load debug log: ${err.message}`, 'error');
+  }
+}
+
+let lastRunLogLoaded = false;
+let lastRunHasDebugLog = false;
+let lastRunDebugLogFile = null;
+
 async function openLastRunLogModal() {
   // If pipeline is actively running, open live terminal and connect SSE
   if (state.status?.is_running) {
@@ -3469,95 +3532,497 @@ async function openLastRunLogModal() {
     return;
   }
 
-  openTerminalModal();
-  const stopBtn = document.getElementById('btn-term-stop');
-  if (stopBtn) {
-    stopBtn.style.display = 'none';
-  }
-  setTerminalReportVisible(true);
-  const triggerBadge = document.getElementById('term-trigger-badge');
-  if (triggerBadge) {
-    triggerBadge.style.display = 'none';
-  }
-  const output = document.getElementById('terminal-output');
-  const badge = document.getElementById('term-status-badge');
-  const elapsedEl = document.getElementById('term-time-elapsed');
-  clearInterval(state.streamTimerInterval);
+  await openLastRunSummaryModal();
+}
 
-  if (badge) {
-    badge.className = 'badge badge-pulse badge-info';
-    badge.textContent = 'Loading Log...';
+function closeLastRunSummaryModal() {
+  document.getElementById('modal-last-run-summary')?.classList.remove('open');
+}
+
+function updateLastRunLogActionButtons(tabName) {
+  const isLogs = tabName === 'logs';
+  document.getElementById('btn-lrs-copy-log')?.classList.toggle('hidden', !isLogs);
+  const debugBtn = document.getElementById('btn-lrs-copy-debug-log');
+  if (debugBtn) {
+    debugBtn.classList.toggle('hidden', !(isLogs && lastRunHasDebugLog));
+    if (lastRunDebugLogFile) {
+      debugBtn.title = `Copy detailed debug log (${lastRunDebugLogFile})`;
+    }
   }
-  if (output) {
-    output.innerHTML = '<div class="terminal-line log-info">[*] Fetching execution log of the last run...</div>';
+}
+
+function switchLastRunSummaryTab(tabName) {
+  document.querySelectorAll('#modal-last-run-summary .modal-tab-item').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.lrsTab === tabName);
+  });
+  document.getElementById('lrs-tab-content-summary')?.classList.toggle('hidden', tabName !== 'summary');
+  document.getElementById('lrs-tab-content-logs')?.classList.toggle('hidden', tabName !== 'logs');
+  updateLastRunLogActionButtons(tabName);
+
+  if (tabName === 'logs' && !lastRunLogLoaded) {
+    loadLastRunRawLogsIntoSummaryModal();
   }
+}
+
+function toggleLastRunAppCard(btnOrEl) {
+  const card = btnOrEl?.closest?.('.lrs-app-card');
+  if (!card) return;
+  const isOpen = card.classList.toggle('open');
+  const summaryBtn = card.querySelector('.lrs-app-summary');
+  if (summaryBtn) summaryBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+}
+
+function setAllLastRunAppsExpanded(expand) {
+  document.querySelectorAll('#modal-last-run-summary .lrs-app-card').forEach(card => {
+    card.classList.toggle('open', expand);
+    const summaryBtn = card.querySelector('.lrs-app-summary');
+    if (summaryBtn) summaryBtn.setAttribute('aria-expanded', expand ? 'true' : 'false');
+    card.querySelectorAll('.lrs-sub-dropdown').forEach(det => {
+      det.open = expand;
+    });
+  });
+}
+
+function renderLastRunAppIcon(pkg, cleanName, iconUrl) {
+  const resolvedIcon = iconUrl || (typeof morpheCatalogData !== 'undefined' && morpheCatalogData?.[pkg]?.icon_url) || '';
+  const displayName = cleanName || getAppDisplayName(pkg);
+  if (resolvedIcon) {
+    return `<img src="${escapeHtml(resolvedIcon)}" alt="" class="lrs-app-icon" loading="lazy" onerror="this.style.display='none'">`;
+  }
+  const letter = (displayName || pkg || '?').charAt(0).toUpperCase();
+  return `<div class="lrs-app-icon-fallback">${escapeHtml(letter)}</div>`;
+}
+
+function renderLastRunReposDropdown(repos, openByDefault = true) {
+  const list = Array.isArray(repos) ? repos : [];
+  const appliedCount = list.filter(r => r.applied).length;
+  const label = appliedCount > 0 && appliedCount < list.length
+    ? `Repositories (${appliedCount} Applied / ${list.length} Scanned)`
+    : `Repositories (${list.length})`;
+
+  const rowsHtml = list.length === 0
+    ? `<div style="font-size: 0.78rem; color: var(--text-dim);">No repository details recorded.</div>`
+    : list.map(r => {
+        const repoUrl = formatRepoUrl(r.url || r.slug);
+        const slug = r.slug || cleanRepoSlug(r.url) || 'Repository';
+        const channel = r.channel || 'latest';
+        const verTag = r.version ? `<span class="badge badge-secondary" style="font-size: 0.6875rem; font-family: var(--font-mono);">v${escapeHtml(r.version)}</span>` : '';
+        const chTag = `<span class="badge ${channel === 'pre-release' ? 'badge-warning' : 'badge-info'}" style="font-size: 0.6875rem;">${escapeHtml(channel)}</span>`;
+        const statusTag = r.applied
+          ? `<span class="badge badge-success" style="font-size: 0.6875rem;"><span class="material-symbols-rounded" style="font-size: 12px;">check_circle</span> Applied</span>`
+          : `<span class="badge badge-secondary" style="font-size: 0.6875rem;">Scanned / Not Applied</span>`;
+        return `
+          <div class="lrs-repo-row">
+            <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" class="lrs-repo-link" onclick="event.stopPropagation()">
+              <span class="material-symbols-rounded" style="font-size: 15px;">source</span>
+              <span>${escapeHtml(slug)}</span>
+            </a>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              ${verTag}
+              ${chTag}
+              ${statusTag}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+  return `
+    <details class="lrs-sub-dropdown"${openByDefault ? ' open' : ''}>
+      <summary>
+        <span>${escapeHtml(label)}</span>
+        <span class="material-symbols-rounded lrs-sub-chevron">expand_more</span>
+      </summary>
+      <div class="lrs-sub-body">${rowsHtml}</div>
+    </details>
+  `;
+}
+
+function renderLastRunPatchesDropdown(patches, openByDefault = true) {
+  const list = Array.isArray(patches) ? patches : [];
+  const rowsHtml = list.length === 0
+    ? `<div style="font-size: 0.78rem; color: var(--text-dim);">No applied patch names recorded in patched.json or result.json.</div>`
+    : list.map(p => {
+        const name = p.name || 'Patch';
+        const ownerChip = p.owner ? formatPatchOwnerChip(p.owner) : '';
+        const aliasHtml = p.alias && p.alias.toLowerCase() !== name.toLowerCase()
+          ? `<span style="font-size: 0.72rem; color: var(--text-dim);">(alias: ${escapeHtml(p.alias)})</span>`
+          : '';
+        let optsHtml = '';
+        if (Array.isArray(p.options) && p.options.length > 0) {
+          optsHtml = formatPatchOptions(p.options);
+        } else if (p.options && typeof p.options === 'object') {
+          const pairs = Object.entries(p.options).map(([k, v]) => ({ key: k, value: v }));
+          optsHtml = formatPatchOptions(pairs);
+        }
+        return `
+          <div class="lrs-patch-row">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <span class="material-symbols-rounded" style="font-size: 14px; color: var(--color-success); flex-shrink: 0;">check</span>
+              <span style="font-weight: 500; color: var(--text-main);">${escapeHtml(name)}</span>
+              ${aliasHtml}
+              ${optsHtml}
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              ${ownerChip}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+  return `
+    <details class="lrs-sub-dropdown"${openByDefault ? ' open' : ''}>
+      <summary>
+        <span>Applied Patches (${list.length})</span>
+        <span class="material-symbols-rounded lrs-sub-chevron">expand_more</span>
+      </summary>
+      <div class="lrs-sub-body">${rowsHtml}</div>
+    </details>
+  `;
+}
+
+function renderLastRunAttemptsDropdown(attempts, openByDefault = false) {
+  const list = Array.isArray(attempts) ? attempts : [];
+  if (list.length === 0) return '';
+  const cardsHtml = list.map((att, idx) => renderAttemptCard(att, idx, list.length, null)).join('');
+  return `
+    <details class="lrs-sub-dropdown"${openByDefault ? ' open' : ''}>
+      <summary>
+        <span>Attempt History (${list.length})</span>
+        <span class="material-symbols-rounded lrs-sub-chevron">expand_more</span>
+      </summary>
+      <div class="lrs-sub-body">${cardsHtml}</div>
+    </details>
+  `;
+}
+
+function renderLastRunPatchedCard(app, expandedByDefault = false) {
+  const displayName = app.clean_name || getAppDisplayName(app.package);
+  const iconHtml = renderLastRunAppIcon(app.package, displayName, app.icon_url);
+  const appliedRepoCount = (app.repos || []).filter(r => r.applied).length;
+  const totalRepoCount = (app.repos || []).length;
+  const patchCount = (app.applied_patches || []).length;
+  const stratPill = `Strategy ${app.strategy || 1} • Attempt ${app.attempt || 1}`;
+  const repoSummary = totalRepoCount > 0 ? `${appliedRepoCount}/${totalRepoCount} repos` : '0 repos';
+  const openClass = expandedByDefault ? ' open' : '';
+
+  const shaShort = app.sha256 ? `${app.sha256.slice(0, 12)}…` : null;
+  const downloadBtn = app.download_url
+    ? `<a href="${escapeHtml(app.download_url)}" download class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 3px 9px;" onclick="event.stopPropagation()"><span class="material-symbols-rounded" style="font-size: 14px;">download</span><span>Download APK</span></a>`
+    : '';
+  const resultBtn = app.result_json_url
+    ? `<button type="button" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 3px 9px;" onclick="event.stopPropagation(); viewResultJson('${escapeHtml(app.result_json_url)}', 'result.json', '${escapeHtml(`${app.package}/${app.version}`)}')"><span class="material-symbols-rounded" style="font-size: 14px;">data_object</span><span>result.json</span></button>`
+    : '';
+
+  return `
+    <div class="lrs-app-card lrs-app-success${openClass}">
+      <button type="button" class="lrs-app-summary" aria-expanded="${expandedByDefault ? 'true' : 'false'}" onclick="toggleLastRunAppCard(this)">
+        <div class="lrs-app-identity">
+          ${iconHtml}
+          <div class="lrs-app-titles">
+            <div class="lrs-app-name-row">
+              <span class="lrs-app-name">${escapeHtml(displayName)}</span>
+              <span class="badge-version">v${escapeHtml(app.version || 'latest')}</span>
+              <span class="badge badge-secondary" style="font-size: 0.6875rem;">${escapeHtml(app.arch || 'arm64-v8a')}</span>
+            </div>
+            <div class="lrs-app-pkg">${escapeHtml(app.package)}</div>
+          </div>
+        </div>
+        <div class="lrs-app-right">
+          <span class="badge-attempt-count">${escapeHtml(stratPill)}</span>
+          <span class="badge badge-success" style="font-size: 0.72rem;">✓ ${patchCount} ${patchCount === 1 ? 'patch' : 'patches'} • ${escapeHtml(repoSummary)}</span>
+          <span class="material-symbols-rounded lrs-app-chevron">expand_more</span>
+        </div>
+      </button>
+      <div class="lrs-app-body">
+        ${renderLastRunReposDropdown(app.repos, true)}
+        ${renderLastRunPatchesDropdown(app.applied_patches, true)}
+        ${renderLastRunAttemptsDropdown(app.attempts, (app.attempts || []).length > 1)}
+        <div class="lrs-artifact-bar">
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-family: var(--font-mono);">
+            ${app.file_size ? `<span>Size: <strong style="color: var(--text-main);">${escapeHtml(app.file_size)}</strong></span>` : ''}
+            ${shaShort ? `<span title="${escapeHtml(app.sha256)}">SHA-256: <strong style="color: var(--text-main);">${escapeHtml(shaShort)}</strong></span>` : ''}
+            ${app.morphe_desktop_version ? `<span>Morphe: <strong style="color: var(--text-main);">v${escapeHtml(app.morphe_desktop_version)}</strong></span>` : ''}
+          </div>
+          <div style="display: flex; gap: 6px; align-items: center;">
+            ${resultBtn}
+            ${downloadBtn}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderLastRunFailedCard(app, expandedByDefault = false) {
+  const displayName = app.clean_name || getAppDisplayName(app.package);
+  const iconHtml = renderLastRunAppIcon(app.package, displayName, app.icon_url);
+  const attCount = (app.attempts || []).length;
+  const targets = (app.target_versions || []).map(v => `v${escapeHtml(v)}`).join(', ');
+  const openClass = expandedByDefault ? ' open' : '';
+
+  return `
+    <div class="lrs-app-card lrs-app-failed${openClass}">
+      <button type="button" class="lrs-app-summary" aria-expanded="${expandedByDefault ? 'true' : 'false'}" onclick="toggleLastRunAppCard(this)">
+        <div class="lrs-app-identity">
+          ${iconHtml}
+          <div class="lrs-app-titles">
+            <div class="lrs-app-name-row">
+              <span class="lrs-app-name">${escapeHtml(displayName)}</span>
+              ${targets ? `<span class="badge-version" title="Target version(s)">${targets}</span>` : ''}
+              <span class="badge badge-secondary" style="font-size: 0.6875rem;">${escapeHtml(app.arch || 'arm64-v8a')}</span>
+            </div>
+            <div class="lrs-app-pkg">${escapeHtml(app.package)}</div>
+          </div>
+        </div>
+        <div class="lrs-app-right">
+          <span class="badge badge-danger" style="font-size: 0.72rem;">Failed • ${attCount} ${attCount === 1 ? 'attempt' : 'attempts'}</span>
+          <span class="material-symbols-rounded lrs-app-chevron">expand_more</span>
+        </div>
+      </button>
+      <div class="lrs-app-body">
+        ${renderLastRunReposDropdown(app.repos, false)}
+        ${renderLastRunAttemptsDropdown(app.attempts, true)}
+      </div>
+    </div>
+  `;
+}
+
+async function openLastRunSummaryModal() {
+  const modal = document.getElementById('modal-last-run-summary');
+  if (!modal) return;
+
+  lastRunLogLoaded = false;
+  const logContainer = document.getElementById('lrs-terminal-output');
+  if (logContainer) {
+    logContainer.innerHTML = '<div class="terminal-line log-info">[*] Fetching execution log...</div>';
+  }
+
+  modal.classList.add('open');
+  switchLastRunSummaryTab('summary');
+
+  const statusBadge = document.getElementById('lrs-status-badge');
+  const triggerBadge = document.getElementById('lrs-trigger-badge');
+  const htmlReportBtn = document.getElementById('btn-lrs-html-report');
+  const noticeBanner = document.getElementById('lrs-notice-banner');
+  const controlsBar = document.getElementById('lrs-controls-bar');
+  const failedSection = document.getElementById('lrs-failed-section');
+  const patchedSection = document.getElementById('lrs-patched-section');
+  const footerMeta = document.getElementById('lrs-footer-meta');
+
+  if (statusBadge) {
+    statusBadge.className = 'badge badge-pulse badge-info';
+    statusBadge.textContent = 'Loading...';
+  }
+  if (triggerBadge) triggerBadge.style.display = 'none';
+  if (htmlReportBtn) htmlReportBtn.style.display = 'none';
+  if (noticeBanner) {
+    noticeBanner.className = 'hidden lrs-notice-banner';
+    noticeBanner.innerHTML = '';
+  }
+  if (controlsBar) controlsBar.classList.add('hidden');
+  if (failedSection) failedSection.classList.add('hidden');
+  if (patchedSection) patchedSection.classList.add('hidden');
+
+  try {
+    const res = await fetch('/api/run/summary');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+
+    const runInfo = data.run_info || state.status?.last_run || {};
+    const outcome = runInfo.outcome || runInfo.status || 'unknown';
+    const counts = data.counts || { patched: 0, failed: 0, total_attempts: 0 };
+
+    if (statusBadge) {
+      if (outcome === 'success') {
+        statusBadge.className = 'badge badge-success';
+        statusBadge.textContent = 'Completed';
+      } else if (outcome === 'partial') {
+        statusBadge.className = 'badge badge-warning';
+        statusBadge.textContent = 'Partial Pass';
+      } else if (outcome === 'up_to_date') {
+        statusBadge.className = 'badge badge-success';
+        statusBadge.textContent = 'Up to Date';
+      } else if (outcome === 'stopped') {
+        statusBadge.className = 'badge badge-warning';
+        statusBadge.textContent = 'Stopped';
+      } else if (outcome === 'failed') {
+        statusBadge.className = 'badge badge-danger';
+        statusBadge.textContent = 'Failed';
+      } else {
+        statusBadge.className = 'badge badge-secondary';
+        statusBadge.textContent = data.has_run ? String(outcome) : 'No Runs';
+      }
+    }
+
+    if (triggerBadge && data.has_run && (runInfo.source || runInfo.package)) {
+      const triggerInfo = getRunTriggerInfo(runInfo);
+      triggerBadge.className = 'badge badge-warning';
+      triggerBadge.textContent = runInfo.source === 'cli' ? 'Trigger: CLI' : triggerInfo.consoleBadgeText;
+      triggerBadge.style.display = 'inline-flex';
+    }
+
+    if (htmlReportBtn) {
+      htmlReportBtn.style.display = data.has_html_report ? 'inline-flex' : 'none';
+    }
+    lastRunHasDebugLog = Boolean(data.has_debug_log);
+    lastRunDebugLogFile = data.debug_log_file || null;
+    const activeTab = document.querySelector('#modal-last-run-summary .modal-tab-item.active')?.dataset?.lrsTab || 'summary';
+    updateLastRunLogActionButtons(activeTab);
+
+    const patchedEl = document.getElementById('lrs-count-patched');
+    const failedEl = document.getElementById('lrs-count-failed');
+    const attemptsEl = document.getElementById('lrs-count-attempts');
+    const durationEl = document.getElementById('lrs-duration-val');
+    const finishedSubEl = document.getElementById('lrs-finished-sub');
+
+    if (patchedEl) patchedEl.textContent = data.report_available ? String(counts.patched ?? 0) : '—';
+    if (failedEl) {
+      failedEl.textContent = data.report_available ? String(counts.failed ?? 0) : '—';
+      failedEl.style.color = (counts.failed > 0) ? 'var(--color-danger)' : 'var(--text-dim)';
+    }
+    if (attemptsEl) attemptsEl.textContent = data.report_available ? String(counts.total_attempts ?? 0) : '—';
+    if (durationEl) {
+      durationEl.textContent = runInfo.duration_formatted || formatDuration(runInfo.duration_seconds);
+    }
+    if (finishedSubEl) {
+      finishedSubEl.textContent = runInfo.finished_at_formatted || (runInfo.source ? `Source: ${runInfo.source}` : '');
+    }
+    if (footerMeta) {
+      footerMeta.textContent = runInfo.run_id ? `Run ID: ${runInfo.run_id}` : 'Last run summary';
+    }
+
+    if (!data.has_run) {
+      if (noticeBanner) {
+        noticeBanner.className = 'lrs-notice-banner';
+        noticeBanner.innerHTML = `
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span class="material-symbols-rounded" style="color: var(--primary-cyan);">info</span>
+            <span>No previous pipeline execution has been recorded yet. Click <strong>Run Now</strong> to start your first build.</span>
+          </div>
+        `;
+      }
+      return;
+    }
+
+    if (!data.report_available) {
+      if (noticeBanner) {
+        noticeBanner.className = 'lrs-notice-banner lrs-notice-warn';
+        noticeBanner.innerHTML = `
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span class="material-symbols-rounded" style="color: var(--color-warning);">warning</span>
+            <span>${escapeHtml(data.report_unavailable_reason || 'No structured build report was generated for this run.')}</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchLastRunSummaryTab('logs')">
+            <span class="material-symbols-rounded" style="font-size: 15px;">terminal</span>
+            <span>View Console Log</span>
+          </button>
+        `;
+      }
+      return;
+    }
+
+    const failedApps = data.failed_apps || [];
+    const patchedApps = data.patched_apps || [];
+
+    if (failedApps.length === 0 && patchedApps.length === 0) {
+      if (noticeBanner) {
+        noticeBanner.className = 'lrs-notice-banner';
+        noticeBanner.innerHTML = `
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span class="material-symbols-rounded" style="color: var(--color-success);">check_circle</span>
+            <span>All configured packages were already up to date — no new builds or patch attempts were needed.</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchLastRunSummaryTab('logs')">
+            <span class="material-symbols-rounded" style="font-size: 15px;">terminal</span>
+            <span>View Console Log</span>
+          </button>
+        `;
+      }
+      return;
+    }
+
+    if (controlsBar) {
+      controlsBar.classList.remove('hidden');
+    }
+
+    if (failedApps.length > 0 && failedSection) {
+      failedSection.classList.remove('hidden');
+      const fCountEl = document.getElementById('lrs-failed-section-count');
+      if (fCountEl) fCountEl.textContent = String(failedApps.length);
+      const fListEl = document.getElementById('lrs-failed-list');
+      if (fListEl) {
+        fListEl.innerHTML = failedApps.map(app => renderLastRunFailedCard(app, false)).join('');
+      }
+    }
+
+    if (patchedApps.length > 0 && patchedSection) {
+      patchedSection.classList.remove('hidden');
+      const pCountEl = document.getElementById('lrs-patched-section-count');
+      if (pCountEl) pCountEl.textContent = String(patchedApps.length);
+      const pListEl = document.getElementById('lrs-patched-list');
+      if (pListEl) {
+        pListEl.innerHTML = patchedApps.map(app => renderLastRunPatchedCard(app, false)).join('');
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load last run summary:', err);
+    if (statusBadge) {
+      statusBadge.className = 'badge badge-danger';
+      statusBadge.textContent = 'Error';
+    }
+    if (noticeBanner) {
+      noticeBanner.className = 'lrs-notice-banner lrs-notice-warn';
+      noticeBanner.innerHTML = `
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span class="material-symbols-rounded" style="color: var(--color-danger);">error</span>
+          <span>Could not load last run summary: ${escapeHtml(err.message)}</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="switchLastRunSummaryTab('logs')">
+          <span class="material-symbols-rounded" style="font-size: 15px;">terminal</span>
+          <span>View Console Log</span>
+        </button>
+      `;
+    }
+  }
+}
+
+async function loadLastRunRawLogsIntoSummaryModal() {
+  const output = document.getElementById('lrs-terminal-output');
+  if (!output) return;
+  output.innerHTML = '<div class="terminal-line log-info">[*] Fetching execution log of the last run...</div>';
 
   try {
     const res = await fetch('/api/run/logs');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    output.innerHTML = '';
 
-    if (output) output.innerHTML = '';
+    if (typeof data.has_debug_log === 'boolean') {
+      lastRunHasDebugLog = data.has_debug_log;
+      lastRunDebugLogFile = data.debug_log_file || lastRunDebugLogFile;
+      updateLastRunLogActionButtons('logs');
+    }
 
     const lastRun = data.run_info || state.status?.last_run;
-    const isSuccess = (lastRun?.status === 'success') || (data.status === 'success');
-    const isFailed = (lastRun?.status === 'failed') || (data.status === 'failed');
-
-    if (badge) {
-      if (isSuccess) {
-        badge.className = 'badge badge-success';
-        badge.textContent = 'Completed';
-      } else if (isFailed) {
-        badge.className = 'badge badge-danger';
-        badge.textContent = 'Failed';
-      } else if (lastRun?.status) {
-        badge.className = 'badge badge-secondary';
-        badge.textContent = lastRun.status;
-      } else {
-        badge.className = 'badge badge-secondary';
-        badge.textContent = 'Log View';
-      }
-    }
-
-    if (triggerBadge && lastRun && (lastRun.source || lastRun.package)) {
-      const triggerInfo = getRunTriggerInfo(lastRun);
-      triggerBadge.className = 'badge badge-warning';
-      triggerBadge.textContent = triggerInfo.consoleBadgeText;
-      triggerBadge.style.display = 'inline-flex';
-    }
-
-    if (elapsedEl && lastRun) {
-      const dur = lastRun.duration_formatted || formatDuration(lastRun.duration_seconds || lastRun.duration);
-      elapsedEl.textContent = `Duration: ${dur}`;
-    } else if (elapsedEl) {
-      elapsedEl.textContent = 'Duration: --';
-    }
-
     const lines = data.lines || [];
     if (lines.length === 0) {
       if (lastRun) {
-        appendTerminalLine(`[*] AutoMorph Last Pipeline Run (${lastRun.source || 'pipeline'})`);
-        appendTerminalLine(`[*] Status: ${lastRun.status || 'unknown'}`);
-        appendTerminalLine(`[*] Duration: ${lastRun.duration_formatted || formatDuration(lastRun.duration_seconds || lastRun.duration)}`);
-        appendTerminalLine(`[*] No verbose console log file is currently saved on disk for this run.`);
+        appendTerminalLine(`[*] AutoMorph Last Pipeline Run (${lastRun.source || 'pipeline'})`, 'lrs-terminal-output');
+        appendTerminalLine(`[*] Status: ${lastRun.status || 'unknown'}`, 'lrs-terminal-output');
+        appendTerminalLine(`[*] Duration: ${lastRun.duration_formatted || formatDuration(lastRun.duration_seconds || lastRun.duration)}`, 'lrs-terminal-output');
+        appendTerminalLine(`[*] No verbose console log file is currently saved on disk for this run.`, 'lrs-terminal-output');
       } else {
-        appendTerminalLine('[*] No previous pipeline execution logs found.');
-        appendTerminalLine('[*] Click "Run Pipeline" to trigger a build and stream live execution logs.');
+        appendTerminalLine('[*] No previous pipeline execution logs found.', 'lrs-terminal-output');
       }
     } else {
       for (const line of lines) {
-        appendTerminalLine(typeof line === 'string' ? line : (line.line || ''));
+        appendTerminalLine(typeof line === 'string' ? line : (line.line || ''), 'lrs-terminal-output');
       }
     }
+    lastRunLogLoaded = true;
   } catch (err) {
-    console.error('Failed to load last run log:', err);
-    if (badge) {
-      badge.className = 'badge badge-danger';
-      badge.textContent = 'Error';
-    }
-    if (output) {
-      appendTerminalLine(`[✗] Could not load last execution log: ${err.message}`);
-    }
+    output.innerHTML = '';
+    appendTerminalLine(`[✗] Could not load last execution log: ${err.message}`, 'lrs-terminal-output');
   }
 }
 
@@ -3748,6 +4213,10 @@ function setTerminalReportVisible(visible) {
   const reportBtn = document.getElementById('btn-term-report');
   if (reportBtn) {
     reportBtn.style.display = visible ? 'inline-flex' : 'none';
+  }
+  const debugBtn = document.getElementById('btn-term-copy-debug');
+  if (debugBtn) {
+    debugBtn.style.display = visible ? 'inline-flex' : 'none';
   }
 }
 
