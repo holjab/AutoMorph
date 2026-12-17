@@ -5,9 +5,9 @@
 # Setting Up Oracle Free Tier VPS & Launching AutoMorph (Optional)
 
 > [!TIP]
-> **Have your own server already?** AutoMorph runs anywhere Docker is supported (home server, homelab, Unraid, TrueNAS, Raspberry Pi, or another VPS). If you already have hardware to run it on, you can skip this guide entirely and head straight to the [Remote Access & Tunnels Guide](tunnels.md).
+> **Have your own server already?** AutoMorph runs anywhere Docker is supported (home server, homelab, Unraid, TrueNAS, Raspberry Pi, or another VPS). If you already have hardware to run it on, skip this guide and head straight to the [Remote Access & Tunnels Guide](tunnels.md) (if using a tunnel) or the [Installation & `.env` Configuration Guide](installation.md).
 
-This guide walks you through creating and launching your own free Virtual Private Server (VPS) on Oracle Cloud Infrastructure (OCI) under their **Always Free** tier, configuring SSH access, and starting AutoMorph.
+This guide walks you through creating and launching a free Virtual Private Server (VPS) on Oracle Cloud Infrastructure (OCI) under their **Always Free** tier and connecting via SSH. Once your VM is running, you'll follow the standard [Tunnels](tunnels.md) and [Installation](installation.md) guides just like any other server.
 
 > [!NOTE]
 > Oracle can and does change their policies from time to time, so keep an eye out to make sure your service does not creep into a paid tier. As long as you stay on the pure Always Free tier and do not convert to Pay-As-You-Go (which can also be free), you should not accidentally incur a charge. You will need a card to register; Oracle charges a temporary verification hold (~$1.00 USD) that is returned to confirm your account is genuine and that you are of age. Note that the location of your server cannot be changed once set on the free tier.
@@ -26,12 +26,8 @@ This guide walks you through creating and launching your own free Virtual Privat
   - [2.1 SSH via Windows PowerShell](#21-ssh-via-windows-powershell)
   - [2.2 Windows SSH Key Permission Fix (If Needed)](#22-windows-ssh-key-permission-fix-if-needed)
   - [2.3 SSH via macOS / Linux](#23-ssh-via-macos--linux)
-- [Step 3: Starting AutoMorph](#step-3-starting-automorph)
-  - [3.1 Enter the Project Folder](#31-enter-the-project-folder)
-  - [3.2 Configure `.env`](#32-configure-env)
-  - [3.3 Starting the Service](#33-starting-the-service)
-  - [3.4 Access the Web Portal](#34-access-the-web-portal)
-- [Troubleshooting & FAQs](#troubleshooting--faqs)
+- [Step 3: Next Steps (Tunnel & Docker Setup)](#step-3-next-steps-tunnel--docker-setup)
+- [Oracle-Specific Troubleshooting & FAQs](#oracle-specific-troubleshooting--faqs)
 
 ---
 
@@ -171,116 +167,22 @@ ssh -i /path/to/ssh-key.key ubuntu@<PUBLIC-IP>
 
 ---
 
-## Step 3: Starting AutoMorph
+## Step 3: Next Steps (Tunnel & Docker Setup)
 
-### 3.1 Enter the Project Folder
+Once you are connected to your Oracle VM over SSH, the remaining setup is identical to any other Docker host:
 
-If you used the initialization script, the directory is already created with the required templates:
-```bash
-cd automorph
-```
-
-*(If you did not use the initialization script, install Docker & Docker Compose first, then run `mkdir automorph && cd automorph` and download `default_compose.yaml` as `compose.yaml` and `example.env` as `.env`).*
-
-You can verify whether the initialization script has completed by running:
-```bash
-tail -f /var/log/cloud-init-output.log
-```
-*(Press `Ctrl + C` once you see completion).*
+1. **Wait for cloud-init (if used)**: Confirm Docker and `~/automorph` are ready by running `tail -f /var/log/cloud-init-output.log` (press `Ctrl + C` once finished).
+2. **Set up a Tunnel**: Follow the [Remote Access & Tunnels Guide](tunnels.md) to choose Pangolin, Tailscale Funnel, or Cloudflare Tunnel and obtain your URL/tokens. *(Oracle VCN blocks direct access to port `8080` by default, so a tunnel is strongly recommended.)*
+3. **Configure `.env` & Start AutoMorph**: Follow the [Installation & `.env` Configuration Guide](installation.md) to fill in `~/automorph/.env` (including a disposable `GOOPDL_ACCOUNT_EMAIL` / `GOOPDL_AAS_TOKEN`, since anonymous Google Play tokens are often rate-limited on Oracle IPs) and start the containers with `docker compose up -d`.
 
 ---
 
-### 3.2 Configure `.env`
-
-> [!IMPORTANT]
-> **Set up your tunnel first!** Before editing `.env`, choose and configure your preferred remote access tunnel (see the [Remote Access & Tunnels Guide](tunnels.md)). You will need the public tunnel URL or tokens generated from that step to paste into your `.env`.
-
-Edit the `.env` file to set up email reporting, downloads, and remote access tunnels:
-```bash
-nano .env
-```
-
-Key configuration areas:
-1. **Email Reports**: Enter your `SMTP_USERNAME` and `SMTP_PASSWORD` (for Gmail, generate a 16-character [Google App Password](https://myaccount.google.com/apppasswords)).
-2. **Tunnel & Remote Access**: Paste the credentials from your chosen tunnel provider ([Pangolin, Tailscale, or Cloudflare](tunnels.md)):
-   * **Pangolin**: Fill in `PANGOLIN_ENDPOINT`, `PANGOLIN_ID`, `PANGOLIN_SECRET`, and `PANGOLIN_URL`.
-   * **Tailscale Funnel**: Fill in `TAILSCALE_FUNNEL_URL`.
-   * **Cloudflare Tunnel**: Fill in `CLOUDFLARE_TUNNEL_TOKEN` and `CLOUDFLARE_TUNNEL_URL`.
-3. **Set Compose Profile**: If using Pangolin or Cloudflare, ensure you set:
-   ```bash
-   COMPOSE_PROFILES=pangolin
-   # or COMPOSE_PROFILES=cloudflare
-   ```
-   *(Tailscale runs directly on the host, so it does not need a compose profile).*
-4. **Google Play Authentication (Recommended for Oracle)**:
-   Google frequently blocks or rate-limits anonymous Aurora Store dispenser tokens on Oracle Cloud IP ranges. If you want reliable Google Play downloads on your Oracle VPS, configure a dedicated, disposable Google account:
-   * `GOOPDL_ACCOUNT_EMAIL`: Your disposable Google account email.
-   * `GOOPDL_AAS_TOKEN`: Your generated AAS token (see the [apkeep Google Play Guide](https://github.com/EFForg/apkeep/blob/master/USAGE-google-play.md) for how to generate this).
-   > [!WARNING]
-   > Always use a secondary, disposable Google account for this purpose — never your primary personal account.
-
-To save and exit in `nano`:
-* Press `Ctrl + O`, then `Enter` to save.
-* Press `Ctrl + X` to exit.
-
-Verify your saved values:
-```bash
-cat .env
-```
-
----
-
-### 3.3 Starting the Service
-
-1. Pull the latest AutoMorph image:
-   ```bash
-   docker compose pull
-   ```
-2. Start the application in the background:
-   ```bash
-   docker compose up -d
-   ```
-3. Check container status:
-   ```bash
-   docker compose ps
-   ```
-
-<!-- Screenshot placeholder: docker compose up -d output -->
-
----
-
-### 3.4 Access the Web Portal
-
-Once the containers are running:
-* If you set up **Pangolin** or **Cloudflare**, navigate to your configured tunnel URL in your browser.
-* If you set up **Tailscale**, navigate to your MagicDNS name or Funnel URL.
-
-Congratulations! Your AutoMorph instance is running on Oracle's free tier.
-
----
-
-## Troubleshooting & FAQs
+## Oracle-Specific Troubleshooting & FAQs
 
 <details>
 <summary><b>Why can't I access http://&lt;PUBLIC-IP&gt;:8080 directly in my browser?</b></summary>
 
 Oracle Cloud Virtual Cloud Networks (VCNs) and Ubuntu's default firewall block ingress traffic on arbitrary ports like 8080 by default. Rather than exposing raw ports over plain HTTP, we strongly recommend using a tunnel (Pangolin, Tailscale, or Cloudflare). Tunnels provide free SSL encryption and require no open ports on the server.
-</details>
-
-<details>
-<summary><b>How do I check live container logs?</b></summary>
-
-To inspect logs:
-```bash
-# AutoMorph main application logs
-docker compose logs -f automorph
-
-# Pangolin tunnel logs
-docker compose logs -f pangolin
-
-# Cloudflare tunnel logs
-docker compose logs -f cloudflared
-```
 </details>
 
 <details>
