@@ -916,7 +916,7 @@ class Morphe:
 
         return output 
 
-    def patch(self, package_name: str, version_name: str, repos: dict[str, str], options_to_use: Path, striplibs: bool, strat: int, arch: str, output: Path) -> tuple[bool, Path | str | None, Path | str | None, dict | None]:
+    def patch(self, package_name: str, version_name: str, repos: dict[str, str], options_to_use: Path, striplibs: bool, strat: int, arch: str, output: Path, original_dir: Path | None = None) -> tuple[bool, Path | str | None, Path | str | None, dict | None]:
         dest = None
 
         cmd = ["java"]
@@ -949,12 +949,17 @@ class Morphe:
 
         output.parent.mkdir(parents=True, exist_ok=True)
         result_dest = output.parent / "result.json"
-        version_dir = self.original_dir / package_name / version_name
+        version_dir = original_dir if original_dir is not None else (self.original_dir / package_name / version_name)
+        version_dir_name = version_dir.name
         candidate_names = (
             f"{package_name}.xapk",
+            f"{package_name}.apkm",
+            f"{package_name}.apks",
             f"{package_name}.apk",
-            f"{package_name}-{version_name}.xapk",
-            f"{package_name}-{version_name}.apk",
+            f"{package_name}-{version_dir_name}.xapk",
+            f"{package_name}-{version_dir_name}.apkm",
+            f"{package_name}-{version_dir_name}.apks",
+            f"{package_name}-{version_dir_name}.apk",
         )
         input_package = next((version_dir / name for name in candidate_names if (version_dir / name).is_file()), None)
 

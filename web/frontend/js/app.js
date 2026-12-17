@@ -159,6 +159,7 @@ function setupEventListeners() {
 
   // Manual Base Package Upload Modal & Delete Modals Controls
   initUploadPackageModalListeners();
+  initCustomPatchModalListeners();
   initDeleteAppModalListeners();
   initDeleteFileModalListeners();
   initCardMoreMenuListeners();
@@ -1683,10 +1684,15 @@ function renderConfiguredApps() {
         </div>
 
         <div class="app-card-footer">
-          <button onclick="runSingleAppPatch('${pkg}')" class="btn btn-sm btn-patch-now" title="Patch only ${pkg} right now">
-            <span class="material-symbols-rounded" style="font-size: 15px;">play_arrow</span>
-            <span>Patch Now</span>
-          </button>
+          <div class="patch-split-group">
+            <button onclick="runSingleAppPatch('${pkg}')" class="btn btn-sm btn-patch-now" title="Patch only ${pkg} right now">
+              <span class="material-symbols-rounded" style="font-size: 15px;">play_arrow</span>
+              <span>Patch Now</span>
+            </button>
+            <button type="button" onclick="openCustomPatchModal('${pkg}')" class="btn btn-sm btn-patch-now btn-patch-options" title="Choose target version or local-only mode for ${pkg}" aria-label="Patch options for ${pkg}">
+              <span class="material-symbols-rounded" style="font-size: 16px;">expand_more</span>
+            </button>
+          </div>
           <div class="card-actions-group">
             ${lastRes?.download_url ? `
               <a href="${escapeHtml(lastRes.download_url)}" download="${escapeHtml(lastRes.apk_name || (pkg + '.apk'))}" class="btn btn-primary btn-sm" title="Direct download patched APK (v${escapeHtml(lastRes.version || '')})" onclick="event.stopPropagation()">
@@ -1703,7 +1709,7 @@ function renderConfiguredApps() {
               <div id="more-menu-${pkg}" class="card-more-menu" role="menu" onclick="event.stopPropagation()">
                 <button type="button" class="card-more-item" role="menuitem" onclick="closeAllCardMoreMenus(); openUploadPackageModal('${pkg}')">
                   <span class="material-symbols-rounded">upload</span>
-                  <span>Upload Base APK / XAPK</span>
+                  <span>Upload Base Package</span>
                 </button>
                 <button type="button" class="card-more-item" role="menuitem" onclick="closeAllCardMoreMenus(); navigateToPackageFiles('${pkg}')">
                   <span class="material-symbols-rounded">folder_open</span>
@@ -1750,23 +1756,33 @@ async function toggleAppActive(pkg, isChecked) {
   }
 }
 
-async function runSingleAppPatch(pkg) {
+async function runSingleAppPatch(pkg, targetVersion = null, localOnly = null) {
   try {
-    const res = await fetch(`/api/run/${encodeURIComponent(pkg)}`, { method: 'POST' });
+    const cleanVer = targetVersion ? String(targetVersion).trim() : '';
+    const params = new URLSearchParams();
+    if (cleanVer) params.set('target_version', cleanVer);
+    if (localOnly === true || localOnly === false) params.set('local_only', String(localOnly));
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await fetch(`/api/run/${encodeURIComponent(pkg)}${qs}`, { method: 'POST' });
     if (res.status === 409) {
       showToast('A pipeline run is already in progress! Enabled app for future runs.', 'warning');
       openTerminalAndConnect();
       await loadConfig();
       return;
     }
-    if (!res.ok) throw new Error(`Run trigger returned ${res.status}`);
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.detail || `Run trigger returned ${res.status}`);
+    }
 
     const data = await res.json().catch(() => ({}));
     const appName = getAppDisplayName(pkg);
+    const flags = [cleanVer ? `v${cleanVer}` : '', localOnly === true ? 'local-only' : ''].filter(Boolean);
+    const verLabel = flags.length ? ` (${flags.join(', ')})` : '';
     if (data && data.uncommented) {
-      showToast(`Enabled ${appName || pkg} in config & initiated patching pipeline!`, 'success');
+      showToast(`Enabled ${appName || pkg} in config & initiated patching pipeline${verLabel}!`, 'success');
     } else {
-      showToast(`Patching pipeline initiated for ${appName || pkg}!`, 'success');
+      showToast(`Patching pipeline initiated for ${appName || pkg}${verLabel}!`, 'success');
     }
     state.status = {
       ...state.status,
@@ -7334,6 +7350,13 @@ const uploadPackageState = {
   ext: '',
   versionsOnDisk: [],
   suggestedVersions: [],
+  inspected: null,
+  inspectSeq: 0,
+  inspecting: false,
+  versionTouchedByUser: false,
+  packageMismatch: false,
+  splitOnlyError: false,
+  allowServerAutoVersion: false,
   isUploading: false,
   abortRequested: false,
   activeXhr: null,
@@ -7377,6 +7400,8 @@ function initUploadPackageModalListeners() {
   });
 
   versionInput?.addEventListener('input', () => {
+    uploadPackageState.versionTouchedByUser = Boolean((versionInput.value || '').trim());
+    renderUploadInspectionState();
     updateUploadDestinationPreview();
   });
 
@@ -7429,18 +7454,208 @@ function showUploadError(msg) {
   }
 }
 
+function getConfiguredArchForPackage(pkg) {
+  const sysArch = state.systemArch || 'arm64-v8a';
+  const app = (state.configuredApps || []).find(a => (a.package || a.package_name) === pkg);
+  return (app && (app.override_arch || app.architecture)) || sysArch;
+}
+
+function applyDetectedUploadVersion(ver) {
+  const versionInput = document.getElementById('upload-version-input');
+  if (versionInput && ver) {
+    versionInput.value = ver;
+    uploadPackageState.versionTouchedByUser = false;
+    renderUploadInspectionState();
+    updateUploadDestinationPreview();
+  }
+}
+
+function resetUploadInspectionUI() {
+  uploadPackageState.inspected = null;
+  uploadPackageState.inspecting = false;
+  uploadPackageState.packageMismatch = false;
+  uploadPackageState.splitOnlyError = false;
+  uploadPackageState.allowServerAutoVersion = false;
+  const box = document.getElementById('upload-inspect-box');
+  const chips = document.getElementById('upload-inspect-chips');
+  const note = document.getElementById('upload-inspect-note');
+  if (box) box.classList.add('hidden');
+  if (chips) chips.innerHTML = '';
+  if (note) {
+    note.classList.add('hidden');
+    note.innerHTML = '';
+  }
+}
+
+function renderUploadInspectionState() {
+  const box = document.getElementById('upload-inspect-box');
+  const statusEl = document.getElementById('upload-inspect-status');
+  const chipsEl = document.getElementById('upload-inspect-chips');
+  const noteEl = document.getElementById('upload-inspect-note');
+  if (!box) return;
+
+  if (!uploadPackageState.file) {
+    box.classList.add('hidden');
+    return;
+  }
+
+  box.classList.remove('hidden');
+
+  if (uploadPackageState.inspecting) {
+    if (statusEl) {
+      statusEl.textContent = 'Inspecting...';
+      statusEl.style.color = 'var(--primary-cyan)';
+    }
+    if (chipsEl) chipsEl.innerHTML = '';
+    if (noteEl) noteEl.classList.add('hidden');
+    return;
+  }
+
+  const info = uploadPackageState.inspected;
+  if (!info) {
+    box.classList.add('hidden');
+    return;
+  }
+
+  const targetPkg = uploadPackageState.pkg;
+  const targetArch = getConfiguredArchForPackage(targetPkg);
+  const currentVer = (document.getElementById('upload-version-input')?.value || '').trim();
+  const chips = [];
+  const notes = [];
+
+  if (!info.ok) {
+    if (statusEl) {
+      statusEl.textContent = 'Server check pending';
+      statusEl.style.color = 'var(--text-dim)';
+    }
+    if (info.abis && info.abis.length > 0) {
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono);">ABI: ${escapeHtml(info.abis.join(', '))}</span>`);
+    }
+    notes.push(`<span style="color: var(--text-muted);">Could not inspect archive locally (${escapeHtml(info.error || 'unsupported structure')}). You can still upload (leave Target Version blank to auto-detect on the server).</span>`);
+  } else {
+    const pkgMatches = !info.packageName || info.packageName === targetPkg;
+    const pkgIcon = pkgMatches ? '✓' : '✗';
+    const pkgColor = pkgMatches ? 'var(--color-success, #10b981)' : 'var(--color-danger)';
+    if (info.packageName) {
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono); border-color: ${pkgColor}; color: ${pkgColor};">${pkgIcon} ${escapeHtml(info.packageName)}</span>`);
+    }
+
+    if (info.versionName) {
+      const vcSuffix = info.versionCode !== null && info.versionCode !== undefined ? ` (vc ${info.versionCode})` : '';
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono);">v${escapeHtml(info.versionName)}${escapeHtml(vcSuffix)}</span>`);
+    }
+
+    if (info.abis && info.abis.length > 0) {
+      const archMatch = targetArch === 'universal' || targetArch === 'all' || info.abis.includes(targetArch);
+      const archColor = archMatch ? 'var(--color-success, #10b981)' : 'var(--color-warning)';
+      const archIcon = archMatch ? '✓' : '⚠';
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono); border-color: ${archColor}; color: ${archColor};">${archIcon} ${escapeHtml(info.abis.join(', '))}</span>`);
+      if (!archMatch) {
+        notes.push(`<span style="color: var(--color-warning);">ABI mismatch: package has ${escapeHtml(info.abis.join(', '))}, but ${escapeHtml(targetPkg)} targets ${escapeHtml(targetArch)}.</span>`);
+      }
+    } else {
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono);">No native libs</span>`);
+    }
+
+    if (info.isSplitBundle && info.format === 'apk') {
+      notes.push(`<span style="color: var(--color-danger);">This is a split APK, not a standalone base APK. Upload a full .xapk/.apkm/.apks bundle or standalone .apk instead.</span>`);
+    } else if (!pkgMatches) {
+      notes.push(`<span style="color: var(--color-danger);">Package mismatch: file is <code>${escapeHtml(info.packageName)}</code>, expected <code>${escapeHtml(targetPkg)}</code>.</span>`);
+    } else if (info.versionName && currentVer && currentVer !== info.versionName) {
+      const safeVer = escapeHtml(info.versionName).replace(/'/g, "\\'");
+      notes.push(`<span style="color: var(--color-warning);">Target Version differs from manifest (<code>${escapeHtml(info.versionName)}</code>). <button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono); margin-left: 4px;" onclick="applyDetectedUploadVersion('${safeVer}')">Use detected</button></span>`);
+    }
+
+    if (Array.isArray(info.warnings)) {
+      for (const w of info.warnings) {
+        if (!info.isSplitBundle || info.format !== 'apk') {
+          notes.push(`<span style="color: var(--color-warning);">${escapeHtml(w)}</span>`);
+        }
+      }
+    }
+
+    if (statusEl) {
+      if (uploadPackageState.packageMismatch || uploadPackageState.splitOnlyError) {
+        statusEl.textContent = 'Blocked';
+        statusEl.style.color = 'var(--color-danger)';
+      } else if (notes.length > 0) {
+        statusEl.textContent = 'Warning';
+        statusEl.style.color = 'var(--color-warning)';
+      } else {
+        statusEl.textContent = 'Verified';
+        statusEl.style.color = 'var(--color-success, #10b981)';
+      }
+    }
+  }
+
+  if (chipsEl) chipsEl.innerHTML = chips.join('');
+  if (noteEl) {
+    if (notes.length > 0) {
+      noteEl.innerHTML = notes.join('<br>');
+      noteEl.classList.remove('hidden');
+    } else {
+      noteEl.innerHTML = '';
+      noteEl.classList.add('hidden');
+    }
+  }
+}
+
+async function inspectSelectedUploadFile(file) {
+  const seq = ++uploadPackageState.inspectSeq;
+  uploadPackageState.inspecting = true;
+  uploadPackageState.inspected = null;
+  uploadPackageState.packageMismatch = false;
+  uploadPackageState.splitOnlyError = false;
+  uploadPackageState.allowServerAutoVersion = false;
+  renderUploadInspectionState();
+  updateUploadDestinationPreview();
+
+  let res;
+  if (typeof window.inspectPackageFile === 'function') {
+    res = await window.inspectPackageFile(file);
+  } else {
+    res = { ok: false, format: 'unknown', packageName: null, versionName: null, versionCode: null, abis: [], isSplitBundle: false, warnings: [], error: 'Inspector unavailable.' };
+  }
+
+  if (seq !== uploadPackageState.inspectSeq || uploadPackageState.file !== file) {
+    return;
+  }
+
+  uploadPackageState.inspecting = false;
+  uploadPackageState.inspected = res;
+  uploadPackageState.packageMismatch = Boolean(res.ok && res.packageName && res.packageName !== uploadPackageState.pkg);
+  uploadPackageState.splitOnlyError = Boolean(res.ok && res.format === 'apk' && res.isSplitBundle);
+  uploadPackageState.allowServerAutoVersion = Boolean(!res.ok || !res.versionName);
+
+  const versionInput = document.getElementById('upload-version-input');
+  if (res.ok && res.versionName && versionInput && !uploadPackageState.versionTouchedByUser) {
+    versionInput.value = res.versionName;
+  }
+
+  if (uploadPackageState.packageMismatch) {
+    showUploadError(`Selected file belongs to "${res.packageName}", not "${uploadPackageState.pkg}".`);
+  } else if (uploadPackageState.splitOnlyError) {
+    showUploadError('Selected file is a split APK, not a standalone base APK. Upload a standalone .apk or full .xapk/.apkm/.apks bundle.');
+  }
+
+  renderUploadInspectionState();
+  updateUploadDestinationPreview();
+}
+
 function handleSelectedUploadFile(file) {
   showUploadError('');
   const name = file.name || '';
-  const match = name.match(/\.(apk|xapk)$/i);
+  const match = name.match(/\.(apk|xapk|apkm|apks)$/i);
   if (!match) {
+    uploadPackageState.inspectSeq++;
     uploadPackageState.file = null;
     uploadPackageState.ext = '';
+    resetUploadInspectionUI();
     const titleEl = document.getElementById('upload-dropzone-title');
     const subEl = document.getElementById('upload-dropzone-sub');
     if (titleEl) titleEl.textContent = 'Click to choose or drag & drop a file';
-    if (subEl) subEl.textContent = 'Supports .apk and .xapk • Uploaded in 5 MB chunks';
-    showUploadError('Unsupported file type. Please choose a .apk or .xapk file.');
+    if (subEl) subEl.textContent = 'Supports .apk, .xapk, .apkm, and .apks • Uploaded in 5 MB chunks';
+    showUploadError('Unsupported file type. Please choose a .apk, .xapk, .apkm, or .apks file.');
     updateUploadDestinationPreview();
     return;
   }
@@ -7452,7 +7667,7 @@ function handleSelectedUploadFile(file) {
   const subEl = document.getElementById('upload-dropzone-sub');
   if (titleEl) titleEl.textContent = name;
   if (subEl) subEl.textContent = `${formatUploadBytes(file.size)} • .${uploadPackageState.ext.toUpperCase()} ready to upload`;
-  updateUploadDestinationPreview();
+  inspectSelectedUploadFile(file);
 }
 
 function updateUploadDestinationPreview() {
@@ -7467,7 +7682,7 @@ function updateUploadDestinationPreview() {
   const root = uploadPackageState.originalRoot || 'apps/original';
 
   if (previewEl) {
-    const verDisplay = ver || '<version>';
+    const verDisplay = ver || (uploadPackageState.allowServerAutoVersion ? '<auto-detect>' : '<version>');
     previewEl.textContent = `${root}/${pkg}/${verDisplay}/${pkg}.${ext}`;
   }
 
@@ -7477,9 +7692,18 @@ function updateUploadDestinationPreview() {
     else warningEl.classList.add('hidden');
   }
 
-  const hasInvalidVer = /[\/\\]|\.\./.test(ver);
+  const hasInvalidVer = Boolean(ver && /[\/\\]|\.\./.test(ver));
+  const missingRequiredVer = !ver && !uploadPackageState.allowServerAutoVersion;
   if (submitBtn) {
-    submitBtn.disabled = uploadPackageState.isUploading || !ver || hasInvalidVer || !uploadPackageState.file;
+    submitBtn.disabled = (
+      uploadPackageState.isUploading ||
+      uploadPackageState.inspecting ||
+      uploadPackageState.packageMismatch ||
+      uploadPackageState.splitOnlyError ||
+      !uploadPackageState.file ||
+      missingRequiredVer ||
+      hasInvalidVer
+    );
   }
 }
 
@@ -7506,6 +7730,8 @@ function selectSuggestedUploadVersion(ver) {
   const versionInput = document.getElementById('upload-version-input');
   if (versionInput) {
     versionInput.value = ver;
+    uploadPackageState.versionTouchedByUser = true;
+    renderUploadInspectionState();
     updateUploadDestinationPreview();
   }
 }
@@ -7525,11 +7751,22 @@ function renderExistingOriginalVersions() {
         <div style="font-family: var(--font-mono); font-weight: 600; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">v${escapeHtml(item.version)} &bull; ${escapeHtml(item.filename)}</div>
         <div style="font-size: 0.72rem; color: var(--text-dim);">${escapeHtml(item.size)} &bull; ${escapeHtml(item.mtime)}</div>
       </div>
-      <button type="button" class="btn btn-danger btn-sm btn-icon-only" title="Delete cached original v${escapeHtml(item.version)}" onclick="deleteOriginalPackageVersion('${escapeHtml(uploadPackageState.pkg).replace(/'/g, "\\'")}', '${escapeHtml(item.version).replace(/'/g, "\\'")}')">
-        <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
-      </button>
+      <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+        <button type="button" class="btn btn-primary btn-sm btn-icon-only" title="Patch cached original v${escapeHtml(item.version)}" onclick="patchExistingOriginalVersion('${escapeHtml(uploadPackageState.pkg).replace(/'/g, "\\'")}', '${escapeHtml(item.version).replace(/'/g, "\\'")}')">
+          <span class="material-symbols-rounded" style="font-size: 16px;">play_arrow</span>
+        </button>
+        <button type="button" class="btn btn-danger btn-sm btn-icon-only" title="Delete cached original v${escapeHtml(item.version)}" onclick="deleteOriginalPackageVersion('${escapeHtml(uploadPackageState.pkg).replace(/'/g, "\\'")}', '${escapeHtml(item.version).replace(/'/g, "\\'")}')">
+          <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+        </button>
+      </div>
     </div>
   `).join('');
+}
+
+async function patchExistingOriginalVersion(pkg, ver) {
+  if (uploadPackageState.isUploading || !pkg || !ver) return;
+  closeUploadPackageModal();
+  await runSingleAppPatch(pkg, ver, true);
 }
 
 async function fetchOriginalPackageInfo(pkg, autoFillVersion = false) {
@@ -7544,7 +7781,14 @@ async function fetchOriginalPackageInfo(pkg, autoFillVersion = false) {
     uploadPackageState.suggestedVersions = data.suggested_versions || [];
 
     const versionInput = document.getElementById('upload-version-input');
-    if (autoFillVersion && versionInput && !versionInput.value.trim() && uploadPackageState.suggestedVersions.length > 0) {
+    if (
+      autoFillVersion &&
+      versionInput &&
+      !uploadPackageState.versionTouchedByUser &&
+      !uploadPackageState.inspected?.versionName &&
+      !versionInput.value.trim() &&
+      uploadPackageState.suggestedVersions.length > 0
+    ) {
       versionInput.value = uploadPackageState.suggestedVersions[0].version;
     }
 
@@ -7585,6 +7829,9 @@ async function openUploadPackageModal(pkg) {
   uploadPackageState.ext = '';
   uploadPackageState.versionsOnDisk = [];
   uploadPackageState.suggestedVersions = [];
+  uploadPackageState.inspectSeq++;
+  uploadPackageState.versionTouchedByUser = false;
+  resetUploadInspectionUI();
   uploadPackageState.isUploading = false;
   uploadPackageState.abortRequested = false;
   uploadPackageState.activeXhr = null;
@@ -7605,7 +7852,7 @@ async function openUploadPackageModal(pkg) {
   if (versionInput) versionInput.value = '';
   if (fileInput) fileInput.value = '';
   if (dzTitle) dzTitle.textContent = 'Click to choose or drag & drop a file';
-  if (dzSub) dzSub.textContent = 'Supports .apk and .xapk • Uploaded in 5 MB chunks';
+  if (dzSub) dzSub.textContent = 'Supports .apk, .xapk, .apkm, and .apks • Uploaded in 5 MB chunks';
   if (progressBox) progressBox.classList.add('hidden');
   if (patchNowCb) patchNowCb.checked = false;
 
@@ -7634,7 +7881,18 @@ function setUploadControlsLocked(locked) {
   if (fileInput) fileInput.disabled = locked;
   if (closeX) closeX.disabled = locked;
   if (cancelBtn) cancelBtn.textContent = locked ? 'Abort Upload' : 'Cancel';
-  if (submitBtn) submitBtn.disabled = locked || !uploadPackageState.file || !(versionInput?.value || '').trim();
+  if (submitBtn) {
+    const ver = (versionInput?.value || '').trim();
+    const missingRequiredVer = !ver && !uploadPackageState.allowServerAutoVersion;
+    submitBtn.disabled = (
+      locked ||
+      uploadPackageState.inspecting ||
+      uploadPackageState.packageMismatch ||
+      uploadPackageState.splitOnlyError ||
+      !uploadPackageState.file ||
+      missingRequiredVer
+    );
+  }
 }
 
 function updateUploadProgressUI(pct, label, detail) {
@@ -7696,9 +7954,9 @@ function sendSingleUploadChunk(url, blob, onProgress) {
 }
 
 async function cleanupPartialUpload(pkg, ver, uploadId) {
-  if (!pkg || !ver || !uploadId) return;
+  if (!pkg || !uploadId) return;
   try {
-    const qs = new URLSearchParams({ package_name: pkg, version_name: ver, upload_id: uploadId });
+    const qs = new URLSearchParams({ package_name: pkg, version_name: ver || '', upload_id: uploadId });
     await fetch(`/api/original/upload?${qs.toString()}`, { method: 'DELETE' });
   } catch (_) {}
 }
@@ -7725,8 +7983,13 @@ async function startChunkedPackageUpload() {
   const file = uploadPackageState.file;
   const ext = uploadPackageState.ext;
 
-  if (!pkg || !ver || !file || !ext) return;
-  if (/[\/\\]|\.\./.test(ver)) {
+  if (!pkg || !file || !ext) return;
+  if (uploadPackageState.packageMismatch || uploadPackageState.splitOnlyError) return;
+  if (!ver && !uploadPackageState.allowServerAutoVersion) {
+    showUploadError('Please enter a Target Version.');
+    return;
+  }
+  if (ver && /[\/\\]|\.\./.test(ver)) {
     showUploadError('Version name cannot contain slashes or "..".');
     return;
   }
@@ -7810,15 +8073,22 @@ async function startChunkedPackageUpload() {
       }
     }
 
+    const resolvedVer = finalResult?.version_name || ver;
     updateUploadProgressUI(100, 'Upload complete!', `${finalResult?.filename || `${pkg}.${ext}`} (${formatUploadBytes(file.size)})`);
-    showToast(`Uploaded ${finalResult?.filename || `${pkg}.${ext}`} for v${ver}`, 'success');
+    showToast(`Uploaded ${finalResult?.filename || `${pkg}.${ext}`} for v${resolvedVer}`, 'success');
+    const serverWarnings = finalResult?.inspection?.warnings;
+    if (Array.isArray(serverWarnings)) {
+      for (const w of serverWarnings) {
+        showToast(w, 'warning');
+      }
+    }
 
     const patchNow = Boolean(document.getElementById('upload-patch-now-checkbox')?.checked);
     setUploadControlsLocked(false);
     closeUploadPackageModal();
 
     if (patchNow) {
-      await runSingleAppPatch(pkg);
+      await runSingleAppPatch(pkg, resolvedVer, true);
     }
   } catch (err) {
     if (err.message === 'UPLOAD_ABORTED' || uploadPackageState.abortRequested) {
@@ -7829,6 +8099,194 @@ async function startChunkedPackageUpload() {
     showUploadError(err.message || 'Upload failed.');
     showToast(`Upload failed: ${err.message}`, 'error');
   }
+}
+
+// ============================================================================
+// Custom Patch Run Modal (Split button options)
+// ============================================================================
+
+const customPatchState = {
+  pkg: '',
+  versionsOnDisk: [],
+  suggestedVersions: [],
+  localOnlyTouched: false,
+};
+
+function initCustomPatchModalListeners() {
+  const modal = document.getElementById('modal-custom-patch');
+  const closeX = document.getElementById('btn-custom-patch-close-x');
+  const cancelBtn = document.getElementById('btn-custom-patch-cancel');
+  const submitBtn = document.getElementById('btn-custom-patch-submit');
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+
+  closeX?.addEventListener('click', closeCustomPatchModal);
+  cancelBtn?.addEventListener('click', closeCustomPatchModal);
+  modal?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-custom-patch') closeCustomPatchModal();
+  });
+
+  versionInput?.addEventListener('input', () => {
+    if (!customPatchState.localOnlyTouched && localOnlyCb) {
+      const ver = (versionInput.value || '').trim();
+      localOnlyCb.checked = Boolean(ver && customPatchState.versionsOnDisk.some(v => v.version === ver));
+    }
+    updateCustomPatchHint();
+  });
+
+  localOnlyCb?.addEventListener('change', () => {
+    customPatchState.localOnlyTouched = true;
+    updateCustomPatchHint();
+  });
+
+  submitBtn?.addEventListener('click', () => submitCustomPatchModal());
+}
+
+function closeCustomPatchModal() {
+  document.getElementById('modal-custom-patch')?.classList.remove('open');
+}
+
+function updateCustomPatchHint() {
+  const hintBox = document.getElementById('custom-patch-hint-box');
+  const submitBtn = document.getElementById('btn-custom-patch-submit');
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+  if (!hintBox) return;
+
+  const ver = (versionInput?.value || '').trim();
+  const localOnly = Boolean(localOnlyCb?.checked);
+  const hasInvalidVer = Boolean(ver && /[\/\\]|\.\./.test(ver));
+
+  if (submitBtn) submitBtn.disabled = hasInvalidVer;
+
+  if (hasInvalidVer) {
+    hintBox.textContent = 'Version name cannot contain slashes or "..".';
+    hintBox.classList.remove('hidden');
+    return;
+  }
+
+  const isOnDisk = Boolean(ver && customPatchState.versionsOnDisk.some(v => v.version === ver));
+  if (localOnly && ver && !isOnDisk) {
+    hintBox.textContent = `v${ver} is not currently cached in apps/original/${customPatchState.pkg}/ — this local-only run will fail unless a matching suffixed folder exists on disk.`;
+    hintBox.classList.remove('hidden');
+  } else if (localOnly && !ver) {
+    hintBox.textContent = 'Auto + Local-only: resolves target version from your patch repo and uses it only if already cached on disk (skips downloading).';
+    hintBox.classList.remove('hidden');
+  } else {
+    hintBox.textContent = '';
+    hintBox.classList.add('hidden');
+  }
+}
+
+function selectCustomPatchVersion(ver, sourceType) {
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+  if (!versionInput) return;
+
+  versionInput.value = ver || '';
+  if (localOnlyCb) {
+    if (sourceType === 'disk') {
+      localOnlyCb.checked = true;
+    } else if (sourceType === 'auto') {
+      localOnlyCb.checked = false;
+    } else {
+      localOnlyCb.checked = Boolean(ver && customPatchState.versionsOnDisk.some(v => v.version === ver));
+    }
+    customPatchState.localOnlyTouched = false;
+  }
+  updateCustomPatchHint();
+}
+
+function renderCustomPatchVersionChips() {
+  const container = document.getElementById('custom-patch-version-chips');
+  if (!container) return;
+
+  const chips = [
+    `<button type="button" class="meta-chip clickable" style="font-size: 0.72rem;" onclick="selectCustomPatchVersion('', 'auto')"><span>Auto (patch repo)</span></button>`
+  ];
+  const seen = new Set();
+
+  for (const item of (customPatchState.versionsOnDisk || [])) {
+    if (!item?.version || seen.has(item.version)) continue;
+    seen.add(item.version);
+    const safeVer = escapeHtml(item.version).replace(/'/g, "\\'");
+    chips.push(
+      `<button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono); border-color: var(--primary-cyan);" onclick="selectCustomPatchVersion('${safeVer}', 'disk')">` +
+      `<span>${escapeHtml(item.version)}</span>` +
+      `<span style="opacity: 0.75; font-family: var(--font-sans);">(On disk)</span>` +
+      `</button>`
+    );
+  }
+
+  for (const item of (customPatchState.suggestedVersions || [])) {
+    if (!item?.version || seen.has(item.version)) continue;
+    seen.add(item.version);
+    const safeVer = escapeHtml(item.version).replace(/'/g, "\\'");
+    chips.push(
+      `<button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono);" onclick="selectCustomPatchVersion('${safeVer}', 'suggested')">` +
+      `<span>${escapeHtml(item.version)}</span>` +
+      `<span style="opacity: 0.7; font-family: var(--font-sans);">(${escapeHtml(item.label)})</span>` +
+      `</button>`
+    );
+  }
+
+  container.innerHTML = chips.join('');
+}
+
+async function openCustomPatchModal(pkg) {
+  const modal = document.getElementById('modal-custom-patch');
+  if (!modal) return;
+
+  const catalogItem = (typeof morpheCatalogData !== 'undefined' && morpheCatalogData && morpheCatalogData[pkg]) ? morpheCatalogData[pkg] : null;
+  const friendlyName = catalogItem?.name || getFallbackAppName(pkg);
+
+  customPatchState.pkg = pkg;
+  customPatchState.versionsOnDisk = [];
+  customPatchState.suggestedVersions = [];
+  customPatchState.localOnlyTouched = false;
+
+  const titleEl = document.getElementById('custom-patch-modal-app-name');
+  const pkgEl = document.getElementById('custom-patch-modal-pkg-name');
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+  const chipsEl = document.getElementById('custom-patch-version-chips');
+
+  if (titleEl) titleEl.textContent = `Custom Patch Run • ${friendlyName}`;
+  if (pkgEl) pkgEl.textContent = pkg;
+  if (versionInput) versionInput.value = '';
+  if (localOnlyCb) localOnlyCb.checked = false;
+  if (chipsEl) chipsEl.innerHTML = `<span style="font-size: 0.72rem; color: var(--text-dim);">Loading versions...</span>`;
+
+  updateCustomPatchHint();
+  modal.classList.add('open');
+
+  try {
+    const res = await fetch(`/api/original/${encodeURIComponent(pkg)}`);
+    if (!res.ok) throw new Error('Failed to load version metadata');
+    const data = await res.json();
+    if (customPatchState.pkg !== pkg) return;
+    customPatchState.versionsOnDisk = data.versions_on_disk || [];
+    customPatchState.suggestedVersions = data.suggested_versions || [];
+    renderCustomPatchVersionChips();
+    updateCustomPatchHint();
+  } catch (_) {
+    if (customPatchState.pkg === pkg) {
+      renderCustomPatchVersionChips();
+    }
+  }
+}
+
+async function submitCustomPatchModal() {
+  const pkg = customPatchState.pkg;
+  if (!pkg) return;
+  const ver = (document.getElementById('custom-patch-version-input')?.value || '').trim();
+  const localOnly = Boolean(document.getElementById('custom-patch-local-only')?.checked);
+  if (ver && /[\/\\]|\.\./.test(ver)) {
+    updateCustomPatchHint();
+    return;
+  }
+  closeCustomPatchModal();
+  await runSingleAppPatch(pkg, ver || null, localOnly);
 }
 
 

@@ -19,10 +19,12 @@ import time
 from typing import Any
 import urllib.parse
 import uuid
+from zipfile import BadZipFile, ZipFile
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from pyaxmlparser import APK
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 from pydantic import BaseModel
 
@@ -120,6 +122,8 @@ class AppToggleRequest(BaseModel):
 class RunRequest(BaseModel):
     package: str | None = None
     source: str = "manual"
+    target_version: str | None = None
+    local_only: bool | None = None
 
 
 class RepoRequest(BaseModel):
@@ -887,15 +891,34 @@ async def save_owner_options(package: str, owner: str, req: dict[str, Any], chan
 
 
 
-async def _trigger_pipeline(package: str | None = None, source: str = "manual") -> dict[str, Any]:
+async def _trigger_pipeline(
+    package: str | None = None,
+    source: str = "manual",
+    target_version: str | None = None,
+    local_only: bool | None = None,
+) -> dict[str, Any]:
+    clean_pkg = _validate_package_name(package) if package else None
+    clean_ver: str | None = None
+    if target_version and target_version.strip():
+        if not clean_pkg:
+            raise HTTPException(status_code=400, detail="target_version requires a target package.")
+        clean_ver = _validate_version_name(target_version)
+    if local_only is not None and not clean_pkg:
+        raise HTTPException(status_code=400, detail="local_only requires a target package.")
+
     uncommented = False
-    if package:
+    if clean_pkg:
         try:
-            uncommented = config_manager.ensure_app_enabled(package)
+            uncommented = config_manager.ensure_app_enabled(clean_pkg)
         except Exception as e:
-            logger.warning(f"Failed to ensure app '{package}' is enabled in config: {e}")
+            logger.warning(f"Failed to ensure app '{clean_pkg}' is enabled in config: {e}")
     try:
-        res = await runner.trigger_run(source=source, package=package)
+        res = await runner.trigger_run(
+            source=source,
+            package=clean_pkg,
+            target_version=clean_ver,
+            local_only=local_only,
+        )
         if isinstance(res, dict):
             res["uncommented"] = uncommented
         return res
@@ -921,7 +944,9 @@ async def _trigger_pipeline(package: str | None = None, source: str = "manual") 
 async def trigger_run(req: RunRequest | None = None) -> dict[str, Any]:
     target_pkg = req.package if req else None
     src = req.source if req else "manual"
-    return await _trigger_pipeline(package=target_pkg, source=src)
+    target_ver = req.target_version if req else None
+    local_only = req.local_only if req else None
+    return await _trigger_pipeline(package=target_pkg, source=src, target_version=target_ver, local_only=local_only)
 
 
 @app.post("/api/run/stop")
@@ -938,8 +963,12 @@ async def stop_run() -> dict[str, Any]:
 
 
 @app.post("/api/run/{package}")
-async def trigger_single_package_run(package: str) -> dict[str, Any]:
-    return await _trigger_pipeline(package=package, source="manual")
+async def trigger_single_package_run(
+    package: str,
+    target_version: str | None = None,
+    local_only: bool | None = None,
+) -> dict[str, Any]:
+    return await _trigger_pipeline(package=package, source="manual", target_version=target_version, local_only=local_only)
 
 
 @app.get("/api/run/logs")
@@ -1462,7 +1491,12 @@ async def open_obtainium_redirect(request: Request):
 
 _PKG_NAME_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 _UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
-_catalog_compat_cache: dict[str, Any] = {"mtime": 0.0, "versions": {}}
+_catalog_compat_cache: dict[str, Any] = {
+    "mtime": 0.0,
+    "known_repos": set(),
+    "by_repo_pkg": {},
+    "by_pkg_unfiltered": {},
+}
 
 
 def _resolve_original_root() -> Path:
@@ -1494,7 +1528,7 @@ def _validate_version_name(version_name: str) -> str:
         or "/" in cleaned
         or "\\" in cleaned
         or ".." in cleaned
-        or cleaned in (".", "..")
+        or cleaned in (".", "..", ".staging")
     ):
         raise HTTPException(status_code=400, detail="Invalid version name.")
     return cleaned
@@ -1502,8 +1536,8 @@ def _validate_version_name(version_name: str) -> str:
 
 def _validate_package_ext(ext: str) -> str:
     cleaned = ext.strip().lower().lstrip(".")
-    if cleaned not in ("apk", "xapk"):
-        raise HTTPException(status_code=400, detail="Only .apk and .xapk files are supported.")
+    if cleaned not in ("apk", "xapk", "apkm", "apks"):
+        raise HTTPException(status_code=400, detail="Only .apk, .xapk, .apkm, and .apks files are supported.")
     return cleaned
 
 
@@ -1541,8 +1575,50 @@ def _cleanup_stale_upload_parts(version_dir: Path, max_age_seconds: int = 3600) 
                 pass
 
 
-def _get_catalog_compatible_versions(package_name: str) -> list[str]:
-    """Reads compatible version strings for a package from morphe_catalog.json (mtime-cached)."""
+def _version_number_sort_key(version_str: str) -> tuple[tuple[int, ...], str]:
+    cleaned = str(version_str or "").strip()
+    m = re.match(r"^[vV]?(\d+(?:[.-]\d+)*)", cleaned)
+    nums = tuple(int(d) for d in re.findall(r"\d+", m.group(1))) if m else ()
+    return (nums, cleaned.lower())
+
+
+def _extract_repo_slug(repo_url: str) -> str:
+    cleaned = str(repo_url or "").strip().rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    m = re.match(r"^https?://(?:www\.)?(?:github|gitlab)\.com/([^/]+/[^/]+)$", cleaned, re.IGNORECASE)
+    return m.group(1).lower() if m else ""
+
+
+def _collect_compat_entries(entry_val: Any, target_map: dict[str, list[str]]) -> None:
+    """Extracts package -> [versions] mappings from either dict or list compatibility entries."""
+    if isinstance(entry_val, dict):
+        for pkg_key, vers in entry_val.items():
+            pkg = str(pkg_key or "").strip()
+            if not pkg or pkg == "__universal__" or not isinstance(vers, list):
+                continue
+            bucket = target_map.setdefault(pkg, [])
+            for raw_ver in vers:
+                ver = str(raw_ver or "").strip()
+                if ver and ver not in bucket:
+                    bucket.append(ver)
+    elif isinstance(entry_val, list):
+        for entry in entry_val:
+            if not isinstance(entry, dict):
+                continue
+            pkg = str(entry.get("packageName") or entry.get("package") or "").strip()
+            if not pkg or pkg == "__universal__":
+                continue
+            bucket = target_map.setdefault(pkg, [])
+            for target in entry.get("targets") or []:
+                if isinstance(target, dict) and target.get("version"):
+                    ver = str(target["version"]).strip()
+                    if ver and ver not in bucket:
+                        bucket.append(ver)
+
+
+def _get_catalog_compatible_versions(package_name: str, configured_repos: list[str] | None = None) -> list[str]:
+    """Reads compatible version strings for a package from morphe_catalog.json, filtered by repo."""
     catalog_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "morphe_catalog.json"
     if not catalog_file.is_file():
         return []
@@ -1552,31 +1628,59 @@ def _get_catalog_compatible_versions(package_name: str) -> list[str]:
         if mtime != _catalog_compat_cache["mtime"]:
             with catalog_file.open("r", encoding="utf-8") as f:
                 raw = json.load(f) or {}
-            versions_by_pkg: dict[str, list[str]] = {}
-            for group in raw.get("compatibilities") or []:
-                if not isinstance(group, list):
+
+            compat_list = raw.get("compatibilities") or []
+            known_repos: set[str] = set()
+            by_repo_pkg: dict[tuple[str, str], list[str]] = {}
+            by_pkg_unfiltered: dict[str, list[str]] = {}
+
+            for entry_val in compat_list:
+                _collect_compat_entries(entry_val, by_pkg_unfiltered)
+
+            for bundle in raw.get("bundles") or []:
+                if not isinstance(bundle, dict):
                     continue
-                for entry in group:
-                    if not isinstance(entry, dict):
+                repo_slug = str(bundle.get("repo") or "").strip().lower()
+                if not repo_slug:
+                    continue
+                known_repos.add(repo_slug)
+
+                repo_pkg_map: dict[str, list[str]] = {}
+                for patch in bundle.get("patches") or []:
+                    if not isinstance(patch, dict):
                         continue
-                    pkg = str(entry.get("packageName") or entry.get("package") or "").strip()
-                    if not pkg or pkg == "__universal__":
-                        continue
-                    bucket = versions_by_pkg.setdefault(pkg, [])
-                    for target in entry.get("targets") or []:
-                        if isinstance(target, dict) and target.get("version"):
-                            ver = str(target["version"]).strip()
-                            if ver and ver not in bucket:
-                                bucket.append(ver)
+                    key_idx = patch.get("compatiblePackagesKey")
+                    if isinstance(key_idx, int) and 0 <= key_idx < len(compat_list):
+                        _collect_compat_entries(compat_list[key_idx], repo_pkg_map)
+
+                for pkg, vers in repo_pkg_map.items():
+                    by_repo_pkg[(repo_slug, pkg)] = vers
+
             _catalog_compat_cache["mtime"] = mtime
-            _catalog_compat_cache["versions"] = versions_by_pkg
-        return list(_catalog_compat_cache["versions"].get(package_name, []))
+            _catalog_compat_cache["known_repos"] = known_repos
+            _catalog_compat_cache["by_repo_pkg"] = by_repo_pkg
+            _catalog_compat_cache["by_pkg_unfiltered"] = by_pkg_unfiltered
+
+        repo_slugs = [r.strip().lower() for r in (configured_repos or []) if r and r.strip()]
+        cached_known = _catalog_compat_cache["known_repos"]
+        if repo_slugs and any(r in cached_known for r in repo_slugs):
+            matched: list[str] = []
+            for r in repo_slugs:
+                for ver in _catalog_compat_cache["by_repo_pkg"].get((r, package_name), []):
+                    if ver not in matched:
+                        matched.append(ver)
+            results = matched
+        else:
+            results = list(_catalog_compat_cache["by_pkg_unfiltered"].get(package_name, []))
+
+        results.sort(key=_version_number_sort_key, reverse=True)
+        return results
     except Exception:
         return []
 
 
 def _collect_suggested_versions(package_name: str) -> list[dict[str, str]]:
-    """Collects likely target versions from recent runs, pinned config, built registry, and catalog."""
+    """Collects likely target versions from config, repo-filtered catalog, built registry, and non-download attempts."""
     suggestions: list[dict[str, str]] = []
     seen: set[str] = set()
 
@@ -1587,19 +1691,61 @@ def _collect_suggested_versions(package_name: str) -> list[dict[str, str]]:
         seen.add(v)
         suggestions.append({"version": v, "label": label})
 
-    # 1. Recent run attempts / failures (highest relevance if a download failed)
+    # 1. Configured version and repo slugs in config.yaml
+    configured_repos: list[str] = []
+    try:
+        _, raw_cfg = config_manager.load_config_raw()
+        for item in (raw_cfg.get("packages") or raw_cfg.get("apps") or []):
+            if not isinstance(item, dict):
+                continue
+            pkg = str(item.get("package_name") or item.get("package") or "").strip()
+            if pkg != package_name:
+                continue
+            if item.get("version"):
+                add_suggestion(item.get("version"), "Configured version")
+            for repo_entry in item.get("repos") or []:
+                url = repo_entry.get("url") if isinstance(repo_entry, dict) else repo_entry
+                slug = _extract_repo_slug(str(url or ""))
+                if slug and slug not in configured_repos:
+                    configured_repos.append(slug)
+    except Exception:
+        pass
+
+    # 2. Repo-filtered catalog compatible versions (newest first, capped for UI clarity)
+    for ver in _get_catalog_compatible_versions(package_name, configured_repos)[:5]:
+        add_suggestion(ver, "Compatible")
+
+    # 3. Latest patched versions on record
+    try:
+        registry = config_manager.load_patched_registry()
+        pkg_entry = registry.get(package_name)
+        if isinstance(pkg_entry, dict):
+            built_vers = sorted(pkg_entry.keys(), key=_version_number_sort_key, reverse=True)
+            for ver_name in built_vers[:3]:
+                add_suggestion(ver_name, "Last built")
+    except Exception:
+        pass
+
+    # 4. Non-download-failure run records (skip bogus download targets like 899.9999.999)
+    def add_non_download_run_versions(entry: dict[str, Any], target_label: str, attempt_label: str) -> None:
+        attempts = [a for a in (entry.get("attempts") or []) if isinstance(a, dict)]
+        has_download_failure = any("download" in str(a.get("stage") or "").lower() for a in attempts)
+        if not has_download_failure:
+            for tv in entry.get("target_versions") or []:
+                add_suggestion(tv, target_label)
+        for att in attempts:
+            stage = str(att.get("stage") or "")
+            if "download" in stage.lower():
+                continue
+            add_suggestion(att.get("version") or att.get("target_version"), attempt_label)
+
     pkg_run_file = PROJECT_ROOT / "tools" / "automorph-data" / "state" / "package_runs" / f"{package_name}.json"
     if pkg_run_file.is_file():
         try:
             with pkg_run_file.open("r", encoding="utf-8") as f:
                 run_data = json.load(f) or {}
-            for tv in run_data.get("target_versions") or []:
-                add_suggestion(tv, "Target version")
-            for att in run_data.get("attempts") or []:
-                if isinstance(att, dict):
-                    stage = str(att.get("stage") or "")
-                    lbl = "Failed download" if "download" in stage.lower() else "Recent attempt"
-                    add_suggestion(att.get("version") or att.get("target_version"), lbl)
+            if isinstance(run_data, dict):
+                add_non_download_run_versions(run_data, "Target version", "Recent attempt")
         except Exception:
             pass
 
@@ -1610,43 +1756,156 @@ def _collect_suggested_versions(package_name: str) -> list[dict[str, str]]:
                 rep = json.load(f) or {}
             fail_entry = (rep.get("failures") or {}).get(package_name)
             if isinstance(fail_entry, dict):
-                for tv in fail_entry.get("target_versions") or []:
-                    add_suggestion(tv, "Failed target")
-                for att in fail_entry.get("attempts") or []:
-                    if isinstance(att, dict):
-                        stage = str(att.get("stage") or "")
-                        lbl = "Failed download" if "download" in stage.lower() else "Failed attempt"
-                        add_suggestion(att.get("version") or att.get("target_version"), lbl)
+                add_non_download_run_versions(fail_entry, "Failed target", "Failed attempt")
         except Exception:
             pass
 
-    # 2. Pinned version in config.yaml if present
+    return suggestions[:8]
+
+
+_ANDROID_XML_NS = "{http://schemas.android.com/apk/res/android}"
+
+
+def _get_configured_target_arch(package_name: str) -> str | None:
     try:
         _, raw_cfg = config_manager.load_config_raw()
+        global_arch = raw_cfg.get("architecture")
         for item in (raw_cfg.get("packages") or raw_cfg.get("apps") or []):
             if isinstance(item, dict):
                 pkg = str(item.get("package_name") or item.get("package") or "").strip()
-                if pkg == package_name and item.get("version"):
-                    add_suggestion(item.get("version"), "Configured version")
+                if pkg == package_name:
+                    return item.get("override_arch") or global_arch
+        return global_arch
     except Exception:
-        pass
+        return None
 
-    # 3. Catalog compatible versions (most recent first, capped for UI clarity)
-    catalog_vers = _get_catalog_compatible_versions(package_name)
-    for ver in reversed(catalog_vers[-5:]):
-        add_suggestion(ver, "Compatible")
 
-    # 4. Latest patched version on record
+def _extract_apk_metadata(apk_obj: APK) -> dict[str, Any]:
+    manifest = apk_obj.get_android_manifest_xml()
+    if manifest is None:
+        raise ValueError("Uploaded APK has an unparseable AndroidManifest.xml.")
+
+    split_name = manifest.attrib.get("split")
+    is_base = split_name is None
+    abis = {
+        f.split("/")[1]
+        for f in apk_obj.get_files()
+        if f.startswith("lib/") and f.endswith(".so") and len(f.split("/")) >= 3
+    }
+
+    required_splits: set[str] = set()
+    split_required = False
+    split_types: set[str] = set()
+
+    if is_base:
+        r_s_t = manifest.attrib.get(f"{_ANDROID_XML_NS}requiredSplitTypes")
+        if r_s_t:
+            required_splits = {s.strip() for s in r_s_t.split(",") if s.strip()}
+            split_required = True
+        else:
+            split_required = (
+                manifest.attrib.get(f"{_ANDROID_XML_NS}isSplitRequired") == "true"
+                or any(
+                    md.attrib.get(f"{_ANDROID_XML_NS}name") == "com.android.vending.splits.required"
+                    and md.attrib.get(f"{_ANDROID_XML_NS}value") == "true"
+                    for md in manifest.iter("meta-data")
+                )
+            )
+    else:
+        s_t = manifest.attrib.get(f"{_ANDROID_XML_NS}splitTypes")
+        if s_t:
+            split_types = {s.strip() for s in s_t.split(",") if s.strip()}
+
+    vc_raw = apk_obj.version_code
+    ver_code = int(vc_raw) if isinstance(vc_raw, int) or (isinstance(vc_raw, str) and vc_raw.isdigit()) else None
+
+    return {
+        "is_base": is_base,
+        "split_name": split_name,
+        "package": apk_obj.package,
+        "version_name": str(apk_obj.version_name).strip() if apk_obj.version_name else None,
+        "version_code": ver_code,
+        "abis": abis,
+        "split_required": split_required,
+        "required_splits": required_splits,
+        "split_types": split_types,
+    }
+
+
+def _inspect_uploaded_package(file_path: Path, expected_pkg: str, expected_ext: str = "xapk") -> dict[str, Any]:
+    """Validates an uploaded .apk/.xapk/.apkm/.apks using pyaxmlparser and extracts manifest metadata."""
     try:
-        registry = config_manager.load_patched_registry()
-        pkg_entry = registry.get(package_name)
-        if isinstance(pkg_entry, dict):
-            for ver_name in list(pkg_entry.keys())[-3:]:
-                add_suggestion(ver_name, "Last built")
-    except Exception:
-        pass
+        with ZipFile(file_path, "r") as zf:
+            names = zf.namelist()
+            has_root_manifest = "AndroidManifest.xml" in names
+            apk_members = [n for n in names if n.lower().endswith(".apk")]
 
-    return suggestions[:8]
+            warnings: list[str] = []
+            abis: set[str] = set()
+            base_info: dict[str, Any] | None = None
+
+            if has_root_manifest:
+                actual_ext = "apk"
+            elif apk_members:
+                actual_ext = expected_ext if expected_ext in ("xapk", "apkm", "apks") else "xapk"
+                found_split_types: set[str] = set()
+                for member in apk_members:
+                    inner_meta = _extract_apk_metadata(APK(zf.read(member), raw=True))
+                    abis.update(inner_meta["abis"])
+                    if inner_meta["is_base"]:
+                        base_info = inner_meta
+                    else:
+                        found_split_types.update(inner_meta["split_types"])
+                        if inner_meta["package"] and inner_meta["package"] != expected_pkg:
+                            raise ValueError(
+                                f"Split APK '{member}' belongs to '{inner_meta['package']}', expected '{expected_pkg}'."
+                            )
+
+                if base_info is None:
+                    raise ValueError(f"Uploaded .{actual_ext} bundle does not contain a base APK.")
+
+                if base_info["split_required"]:
+                    req = base_info["required_splits"]
+                    if req and not req.issubset(found_split_types):
+                        missing = ", ".join(sorted(req - found_split_types))
+                        raise ValueError(f"Uploaded .{actual_ext} bundle is missing required split APKs ({missing}).")
+                    if not req and len(apk_members) <= 1:
+                        raise ValueError(f"Uploaded .{actual_ext} bundle is missing required split APKs.")
+            else:
+                raise ValueError("Uploaded archive contains neither AndroidManifest.xml nor inner .apk files.")
+    except (BadZipFile, OSError):
+        raise ValueError("Uploaded file is not a valid ZIP/APK/bundle archive.")
+
+    if actual_ext == "apk":
+        base_info = _extract_apk_metadata(APK(str(file_path)))
+        abis.update(base_info["abis"])
+        if not base_info["is_base"]:
+            raise ValueError(
+                f"Uploaded file is a split APK ('{base_info['split_name']}'), not a standalone base APK. "
+                "Please upload a standalone .apk or full .xapk/.apkm/.apks bundle."
+            )
+        if base_info["split_required"]:
+            warnings.append("Base APK manifest marks splits as required; patching may fail without the full split bundle.")
+
+    assert base_info is not None
+    actual_pkg = base_info["package"]
+    if actual_pkg != expected_pkg:
+        raise ValueError(f"Uploaded package is '{actual_pkg or 'unknown'}', expected '{expected_pkg}'.")
+
+    target_arch = _get_configured_target_arch(expected_pkg)
+    if abis and target_arch and target_arch not in ("universal", "all") and target_arch not in abis:
+        warnings.append(
+            f"ABI mismatch: uploaded package has {', '.join(sorted(abis))}, while {expected_pkg} targets {target_arch}."
+        )
+
+    return {
+        "actual_ext": actual_ext,
+        "package_name": actual_pkg,
+        "version_name": base_info["version_name"],
+        "version_code": base_info["version_code"],
+        "abis": sorted(abis),
+        "warnings": warnings,
+    }
 
 
 @app.get("/api/original/{package_name}")
@@ -1661,11 +1920,11 @@ def get_original_package_info(package_name: str) -> dict[str, Any]:
 
     if pkg_dir.is_dir():
         for entry in pkg_dir.iterdir():
-            if not entry.is_dir():
+            if not entry.is_dir() or entry.name.startswith("."):
                 continue
             pkg_files = [
                 f for f in entry.iterdir()
-                if f.is_file() and f.suffix.lower() in (".apk", ".xapk")
+                if f.is_file() and f.suffix.lower() in (".apk", ".xapk", ".apkm", ".apks")
             ]
             if not pkg_files:
                 continue
@@ -1686,7 +1945,11 @@ def get_original_package_info(package_name: str) -> dict[str, Any]:
             except OSError:
                 pass
 
-    versions_on_disk.sort(key=lambda x: x.get("mtime_ts", 0), reverse=True)
+    def _version_sort_key(item: dict[str, Any]) -> tuple[tuple[int, ...], str, float]:
+        nums, ver_lower = _version_number_sort_key(str(item.get("version") or ""))
+        return (nums, ver_lower, float(item.get("mtime_ts", 0)))
+
+    versions_on_disk.sort(key=_version_sort_key, reverse=True)
     for item in versions_on_disk:
         item.pop("mtime_ts", None)
 
@@ -1707,18 +1970,19 @@ def get_original_package_info(package_name: str) -> dict[str, Any]:
 async def upload_original_package(
     request: Request,
     package_name: str,
-    version_name: str,
     ext: str,
+    version_name: str = "",
     upload_id: str = "",
     chunk_index: int = 0,
     total_chunks: int = 1,
 ) -> dict[str, Any]:
     """
-    Streams a raw (or chunked) .apk/.xapk upload directly into
+    Streams a raw (or chunked) .apk/.xapk upload into staging, inspects it with
+    pyaxmlparser on completion, and atomically places it into
     <original_root>/<package_name>/<version_name>/<package_name>.<ext>.
     """
     pkg = _validate_package_name(package_name)
-    ver = _validate_version_name(version_name)
+    ver = _validate_version_name(version_name) if version_name.strip() else ""
     clean_ext = _validate_package_ext(ext)
     uid = _validate_upload_id(upload_id) if upload_id else uuid.uuid4().hex[:16]
 
@@ -1726,12 +1990,12 @@ async def upload_original_package(
         raise HTTPException(status_code=400, detail="Invalid chunk_index or total_chunks.")
 
     original_root = _resolve_original_root()
-    version_dir = _safe_original_path(original_root, pkg, ver)
-    version_dir.mkdir(parents=True, exist_ok=True)
-    _cleanup_stale_upload_parts(version_dir)
+    staging_dir = _safe_original_path(original_root, pkg, ".staging")
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_upload_parts(staging_dir)
 
-    part_path = version_dir / f"{pkg}.{uid}.part"
-    chunk_path = version_dir / f"{pkg}.{uid}.chunk"
+    part_path = staging_dir / f"{pkg}.{uid}.part"
+    chunk_path = staging_dir / f"{pkg}.{uid}.chunk"
 
     if chunk_index > 0 and not part_path.is_file():
         raise HTTPException(
@@ -1748,7 +2012,7 @@ async def upload_original_package(
                     chunk_bytes += len(data)
     except Exception as e:
         chunk_path.unlink(missing_ok=True)
-        logger.warning(f"Upload stream interrupted for {pkg} v{ver} (chunk {chunk_index}): {e}")
+        logger.warning(f"Upload stream interrupted for {pkg} (chunk {chunk_index}): {e}")
         raise HTTPException(status_code=499, detail="Upload stream interrupted.")
 
     if chunk_bytes == 0:
@@ -1766,7 +2030,7 @@ async def upload_original_package(
             chunk_path.unlink(missing_ok=True)
     except Exception as e:
         chunk_path.unlink(missing_ok=True)
-        logger.error(f"Failed assembling upload for {pkg} v{ver}: {e}", exc_info=True)
+        logger.error(f"Failed assembling upload for {pkg}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed writing uploaded package to disk.")
 
     if chunk_index < total_chunks - 1:
@@ -1778,19 +2042,65 @@ async def upload_original_package(
             "bytes_written": part_path.stat().st_size,
         }
 
-    # Final chunk received: remove conflicting candidate package files and finalize atomically
-    dest_path = version_dir / f"{pkg}.{clean_ext}"
-    for old_name in (
-        f"{pkg}.apk",
-        f"{pkg}.xapk",
-        f"{pkg}-{ver}.apk",
-        f"{pkg}-{ver}.xapk",
-    ):
-        old_file = version_dir / old_name
-        if old_file.is_file() and old_file != dest_path:
-            old_file.unlink(missing_ok=True)
+    # Final chunk received: inspect with pyaxmlparser before finalizing
+    try:
+        inspection = await asyncio.to_thread(_inspect_uploaded_package, part_path, pkg, clean_ext)
+    except ValueError as ve:
+        part_path.unlink(missing_ok=True)
+        if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+            staging_dir.rmdir()
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        part_path.unlink(missing_ok=True)
+        if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+            staging_dir.rmdir()
+        logger.error(f"Unexpected error inspecting uploaded package for {pkg}: {e}", exc_info=True)
+        raise HTTPException(status_code=400, detail="Failed to inspect uploaded package.")
+
+    detected_ver = inspection.get("version_name") or ""
+    if ver:
+        final_ver = ver
+        if detected_ver and detected_ver != ver:
+            inspection["warnings"].append(
+                f"Uploaded file reports version '{detected_ver}', saved under target '{ver}'."
+            )
+    else:
+        if not detected_ver:
+            part_path.unlink(missing_ok=True)
+            if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+                staging_dir.rmdir()
+            raise HTTPException(
+                status_code=400,
+                detail="Could not detect versionName from uploaded file; please enter Target Version manually.",
+            )
+        try:
+            final_ver = _validate_version_name(detected_ver)
+        except HTTPException:
+            part_path.unlink(missing_ok=True)
+            if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+                staging_dir.rmdir()
+            raise
+
+    actual_ext = inspection.get("actual_ext") or clean_ext
+    if actual_ext != clean_ext:
+        inspection["warnings"].append(
+            f"Detected .{actual_ext} contents inside .{clean_ext} upload; saved as {pkg}.{actual_ext}."
+        )
+
+    version_dir = _safe_original_path(original_root, pkg, final_ver)
+    version_dir.mkdir(parents=True, exist_ok=True)
+
+    dest_path = version_dir / f"{pkg}.{actual_ext}"
+    for cand_ext in ("apk", "xapk", "apkm", "apks"):
+        for old_name in (f"{pkg}.{cand_ext}", f"{pkg}-{final_ver}.{cand_ext}"):
+            old_file = version_dir / old_name
+            if old_file.is_file() and old_file != dest_path:
+                old_file.unlink(missing_ok=True)
 
     part_path.replace(dest_path)
+    if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+        staging_dir.rmdir()
+
     final_size = dest_path.stat().st_size
 
     try:
@@ -1798,34 +2108,44 @@ async def upload_original_package(
     except ValueError:
         rel_dest = str(dest_path)
 
-    logger.info(f"[+] Uploaded base package for {pkg} v{ver}: {dest_path} ({format_bytes(final_size)})")
+    logger.info(f"[+] Uploaded base package for {pkg} v{final_ver}: {dest_path} ({format_bytes(final_size)})")
     return {
         "status": "completed",
         "package_name": pkg,
-        "version_name": ver,
+        "version_name": final_ver,
         "filename": dest_path.name,
         "relative_path": rel_dest,
         "size_bytes": final_size,
         "size": format_bytes(final_size),
+        "inspection": {
+            "package_name": inspection["package_name"],
+            "detected_version": detected_ver or None,
+            "version_code": inspection["version_code"],
+            "abis": inspection["abis"],
+            "warnings": inspection["warnings"],
+        },
     }
 
 
 @app.delete("/api/original/upload")
-def cancel_original_upload(package_name: str, version_name: str, upload_id: str) -> dict[str, Any]:
+def cancel_original_upload(package_name: str, upload_id: str, version_name: str = "") -> dict[str, Any]:
     """Cleans up temporary .part/.chunk files for a cancelled upload."""
     pkg = _validate_package_name(package_name)
-    ver = _validate_version_name(version_name)
     uid = _validate_upload_id(upload_id)
 
     original_root = _resolve_original_root()
-    version_dir = _safe_original_path(original_root, pkg, ver)
-    for suffix in ("part", "chunk"):
-        tmp = version_dir / f"{pkg}.{uid}.{suffix}"
-        if tmp.is_file():
-            tmp.unlink(missing_ok=True)
+    candidate_dirs = [_safe_original_path(original_root, pkg, ".staging")]
+    if version_name.strip():
+        ver = _validate_version_name(version_name)
+        candidate_dirs.append(_safe_original_path(original_root, pkg, ver))
 
-    if version_dir.is_dir() and not any(version_dir.iterdir()):
-        version_dir.rmdir()
+    for target_dir in candidate_dirs:
+        for suffix in ("part", "chunk"):
+            tmp = target_dir / f"{pkg}.{uid}.{suffix}"
+            if tmp.is_file():
+                tmp.unlink(missing_ok=True)
+        if target_dir.is_dir() and not any(target_dir.iterdir()):
+            target_dir.rmdir()
 
     return {"status": "cleaned", "upload_id": uid}
 
