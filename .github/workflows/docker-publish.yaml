@@ -54,8 +54,8 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            # Only direct pushes to 'main' update :latest
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            # Update :latest on pushes to 'main' and release tags
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
             # Only direct pushes to 'dev' update :dev
             type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
             # Git releases get tagged with their version numbers (e.g., :0.2.4, :0.2.4-beta-2)
