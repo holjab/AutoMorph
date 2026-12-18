@@ -232,6 +232,23 @@ def load_patched_registry(state_dir: Path) -> dict[str, Any]:
         return {}
 
 
+def _extract_applied_repos(raw_repos: Any) -> list[str]:
+    """Returns applied repository URLs from either a nested repo-channel dict or a legacy list."""
+    if not isinstance(raw_repos, dict):
+        return list(raw_repos)
+
+    applied: list[str] = []
+    for repo, channels in raw_repos.items():
+        if not isinstance(channels, dict):
+            applied.append(repo)
+            continue
+        for details in channels.values():
+            if not isinstance(details, dict) or details.get("applied", True):
+                applied.append(repo)
+                break
+    return applied
+
+
 def build_app_success_record(
     pkg_name: str,
     raw_val: Any,
@@ -283,7 +300,8 @@ def build_app_success_record(
     checksum_str = file_meta.get("sha256") or reg_ver_info.get("sha256") or raw_dict.get("sha256")
 
     # Repositories & Patches
-    repos = patch_meta.get("repos") or reg_ver_info.get("repos") or raw_dict.get("applied_repos") or raw_dict.get("scanned_repos") or []
+    raw_repos = patch_meta.get("repos") or reg_ver_info.get("repos") or raw_dict.get("applied_repos") or raw_dict.get("scanned_repos") or []
+    repos = _extract_applied_repos(raw_repos)
     applied_patches_raw = patch_meta.get("applied_patches") or reg_ver_info.get("applied_patches") or {}
     applied_patches = []
     if isinstance(applied_patches_raw, dict):
@@ -314,9 +332,9 @@ def build_app_success_record(
                 continue
             try:
                 rel_apk = resolved_apk.relative_to(patched_dir)
-                d_url = f"{b_url.rstrip('/')}/files/{rel_apk.as_posix()}"
+                d_url = f"{b_url.rstrip('/')}/repo/files/{rel_apk.as_posix()}"
             except Exception:
-                d_url = f"{b_url.rstrip('/')}/files/{resolved_apk.name}"
+                d_url = f"{b_url.rstrip('/')}/repo/files/{resolved_apk.name}"
             download_urls[ep["id"]] = {
                 **ep,
                 "url": d_url,
@@ -700,7 +718,7 @@ def main(
             if isinstance(obj, Path):
                 return str(obj)
             if isinstance(obj, dict):
-                return {k: _clean_for_json(v) for k, v in obj.items()}
+                return {str(k): _clean_for_json(v) for k, v in obj.items()}
             if isinstance(obj, (list, tuple, set)):
                 return [_clean_for_json(x) for x in obj]
             return obj

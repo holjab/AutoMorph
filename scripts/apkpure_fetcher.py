@@ -1526,19 +1526,149 @@ def query_aptoide(
 # STEP 0: SOURCES
 # ==========================================================================
 
-def check_sources_yaml(package_name: str, target_version: str, sources_file: Path) -> dict | bool:
-    if not sources_file.is_file():
-        return False
-    
-    with open(sources_file, "r", encoding="utf-8") as f:
-        sources = yaml.safe_load(f) or {}
+def load_app_sources(sources_path: Path | str | None = None, project_root: Path | None = None) -> dict:
+    """
+    Loads upstream built-in defaults and overlays user/host customizations on top.
+    Prevents configuration drift in containerized environments (Docker bind mounts).
+    """
+    if project_root is None:
+        project_root = Path(__file__).resolve().parent.parent
 
-    if package_name not in sources:
+    combined_sources: dict = {}
+
+    # 1. Base Layer: Built-in defaults shipped inside the repository/image
+    defaults_file = project_root / "defaults" / "app_sources.yaml"
+    if defaults_file.is_file():
+        try:
+            with open(defaults_file, "r", encoding="utf-8") as f:
+                combined_sources.update(yaml.safe_load(f) or {})
+        except Exception as e:
+            logger.warning(f"Failed to read default app sources from {defaults_file}: {e}")
+
+    # 2. User Layer: Host customizations / overrides
+    user_candidates: list[Path] = []
+    if sources_path:
+        user_candidates.append(Path(sources_path))
+    user_candidates.extend([
+        project_root / "tools" / "automorph-data" / "custom_sources.yaml",
+        project_root / "tools" / "automorph-data" / "app_sources.yaml",
+        project_root / "tools" / "custom_sources.yaml",
+        project_root / "tools" / "app_sources.yaml",
+    ])
+
+    user_file = next((p for p in user_candidates if p and p.is_file() and p.resolve() != defaults_file.resolve()), None)
+    if user_file:
+        try:
+            with open(user_file, "r", encoding="utf-8") as f:
+                user_sources = yaml.safe_load(f) or {}
+                combined_sources.update(user_sources)
+        except Exception as e:
+            logger.warning(f"Failed to read user app sources from {user_file}: {e}")
+
+    return combined_sources
+
+
+def check_sources_yaml(package_name: str, target_version: str, sources_file: Path | dict | None = None) -> dict | bool:
+    if isinstance(sources_file, dict):
+        sources = sources_file
+    else:
+        sources = load_app_sources(sources_file)
+
+    if not sources or package_name not in sources:
         return False
 
     logger.info(f"{package_name} exists in custom sources!")
     return sources
 
+def html_scrape(target_url: str) -> list | None:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+
+    try:
+        response = requests.get(target_url, headers=headers, timeout=15)
+        response.raise_for_status()
+    except Exception as e:
+        logger.warning(f"Failed to fetch directory {target_url}: {e}")
+        return None
+    
+    soup = BeautifulSoup(response.text, "html.parser")
+    all_links = [a["href"] for a in soup.find_all("a", href=True)]
+    return all_links
+
+
+def make_html_index_dl_link(
+    package_name: str,
+    target_version: str,
+    target_url: str,
+    pattern: str,
+    arch: str,
+    sources_file: Path | None,
+    pkg_conf: dict | None = None
+) -> tuple[str | None, str]:
+    if not target_url:
+        logger.warning(f"No url provided for HTML source for package {package_name}")
+        return None, target_version
+
+    all_links = html_scrape(target_url)
+    if not all_links:
+        logger.warning(f"No links found on HTML source for package {package_name}")
+        return None, target_version
+
+    if pkg_conf is None:
+        srcs = sources_file if isinstance(sources_file, dict) else load_app_sources(sources_file)
+        pkg_conf = srcs.get(package_name, {}) if isinstance(srcs, dict) else {}
+
+    is_most_recent = (
+        str(target_version).strip().lower() in ("0.0.0", "latest", "any", "any / latest")
+        or str(pkg_conf.get("version", "")).strip().lower() in ("most_recent", "latest", "any")
+    )
+
+    try:
+        regex = re.compile(pattern)
+    except re.error as e:
+        logger.error(f"Invalid regex pattern '{pattern}' for {package_name}: {e}")
+        return None, target_version
+
+    candidates: list[tuple[str, str]] = []
+
+    for link in all_links:
+        filename = link.split("?")[0].split("/")[-1]
+        match = regex.match(filename)
+        if match:
+            if "version" in match.groupdict():
+                extracted_version = match.group("version")
+            elif match.groups():
+                extracted_version = match.group(1)
+            else:
+                extracted_version = filename
+            candidates.append((extracted_version, link))
+
+    if not candidates:
+        logger.warning(f"No APK matching pattern '{pattern}' found at {target_url}")
+        return None, target_version
+
+    if is_most_recent:
+        def version_key(cand: tuple[str, str]) -> tuple[int, ...]:
+            digits = [int(n) for n in re.findall(r"\d+", cand[0])]
+            return tuple(digits) if digits else (0,)
+
+        best_cand = max(candidates, key=version_key)
+        best_ver, best_link = best_cand
+        resolved_url = urllib.parse.urljoin(target_url, best_link)
+        logger.info(f" └── [✓] Found latest HTML asset: {best_link.split('/')[-1]} (v{best_ver})")
+        return resolved_url, best_ver
+
+    clean_target = str(target_version).strip().lstrip("vV")
+    for ver_str, link in candidates:
+        clean_cand = str(ver_str).strip().lstrip("vV")
+        if clean_cand == clean_target or re.match(rf"^{re.escape(clean_target)}[a-zA-Z]+$", clean_cand):
+            resolved_url = urllib.parse.urljoin(target_url, link)
+            logger.info(f" └── [✓] Found matching HTML asset: {link.split('/')[-1]} (v{ver_str})")
+            return resolved_url, ver_str
+
+    logger.warning(f"Failed: No HTML asset matched version '{target_version}' at {target_url}")
+    return None, target_version
 
 def make_github_dl_link(package_name: str, target_version: str, repo: str, pattern: str, arch: str, sources_file: Path | None, pkg_conf: dict | None = None) -> tuple[str | None, str]:
     headers = {
@@ -1553,15 +1683,9 @@ def make_github_dl_link(package_name: str, target_version: str, repo: str, patte
         log("GitHub", f"No repository configured for {package_name}.")
         return None, target_version
 
-    if pkg_conf is None and sources_file and Path(sources_file).is_file():
-        try:
-            with open(sources_file, "r", encoding="utf-8") as f:
-                srcs = yaml.safe_load(f) or {}
-                pkg_conf = srcs.get(package_name, {})
-        except Exception:
-            pkg_conf = {}
-    elif pkg_conf is None:
-        pkg_conf = {}
+    if pkg_conf is None:
+        srcs = sources_file if isinstance(sources_file, dict) else load_app_sources(sources_file)
+        pkg_conf = srcs.get(package_name, {}) if isinstance(srcs, dict) else {}
 
     is_most_recent = (
         str(target_version).strip().lower() in ("0.0.0", "latest", "any", "any / latest")
@@ -2175,44 +2299,6 @@ def _probe_apkpure_latest(package_name: str, arch: str, allow_betas: bool, timeo
         return None
 
 
-def _probe_aptoide_latest(package_name: str, arch: str, allow_betas: bool, timeout: int) -> dict | None:
-    try:
-        params = {"package_name": package_name}
-        for base_url in APTOIDE_BASE_URLS:
-            try:
-                resp = requests.get(
-                    f"{base_url}/app/getMeta",
-                    params=params,
-                    headers=APTOIDE_HEADERS,
-                    timeout=timeout,
-                )
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    data = payload.get("data") or payload.get("nodes", {}).get("meta", {}).get("data")
-                    if not data:
-                        continue
-                    file_info = data.get("file", {})
-                    raw_ver = file_info.get("vername", "")
-                    clean_ver = normalise_version(raw_ver)
-                    if not clean_ver:
-                        return None
-                    if not allow_betas and is_beta_version(raw_ver):
-                        return None
-                    vc = str(file_info.get("vercode")) if file_info.get("vercode") is not None else None
-                    return {
-                        "source": "aptoide",
-                        "version": clean_ver,
-                        "version_code": vc,
-                        "raw_version": raw_ver,
-                    }
-            except Exception:
-                continue
-        return None
-    except Exception as e:
-        log("Aptoide", f"Latest version probe failed for {package_name}: {e}")
-        return None
-
-
 def _probe_google_play_latest(package_name: str, arch: str, allow_betas: bool, timeout: int) -> dict | None:
     try:
         goopdl_bin = "goopdl"
@@ -2338,65 +2424,83 @@ def get_latest_version(
     source_labels = {
         "google_play": "Google Play",
         "uptodown": "Uptodown",
-        "aptoide": "Aptoide",
         "apkcombo": "APKCombo",
         "apkpure": "APKPure",
         "github": "GitHub",
+        "html": "HTML",
     }
 
-    # Step 1: Check Custom Mappings First (e.g. GitHub releases in app_sources.yaml)
-    if sources_file is None:
-        default_sources = Path(__file__).resolve().parent.parent / "tools" / "automorph-data" / "app_sources.yaml"
-        if not default_sources.is_file():
-            default_sources = Path(__file__).resolve().parent.parent / "tools" / "app_sources.yaml"
-        if default_sources.is_file():
-            sources_file = default_sources
-
-    if sources_file and Path(sources_file).is_file():
-        try:
-            with open(sources_file, "r", encoding="utf-8") as f:
-                sources = yaml.safe_load(f) or {}
-            if package_name in sources:
-                src_conf = sources[package_name]
-                if isinstance(src_conf, dict) and src_conf.get("type") == "github":
-                    repo = src_conf.get("repo")
+    # Step 1: Check Custom Mappings First (e.g. GitHub releases or HTML indices in app_sources.yaml)
+    try:
+        sources = sources_file if isinstance(sources_file, dict) else load_app_sources(sources_file)
+        if package_name in sources:
+            src_conf = sources[package_name]
+            if isinstance(src_conf, dict):
+                    src_type = src_conf.get("type")
                     pattern = src_conf.get("asset_pattern", r"\.apk$")
                     target_arch = src_conf.get("arch") or arch
-                    git_link, git_ver = make_github_dl_link(
-                        package_name=package_name,
-                        target_version="0.0.0",
-                        repo=repo,
-                        pattern=pattern,
-                        arch=target_arch,
-                        sources_file=sources_file,
-                    )
-                    git_clean_ver = normalise_version(git_ver) or git_ver
-                    if git_clean_ver and git_clean_ver != "0.0.0":
-                        logger.info(f" └── [✓] Resolved latest GitHub release: v{git_clean_ver} ({repo})")
-                        return {
-                            "package_name": package_name,
-                            "version": git_clean_ver,
-                            "version_code": None,
-                            "winning_source": "github",
-                            "arch": arch,
-                            "sources_checked": {
-                                "github": git_clean_ver,
-                            },
-                        }
-        except Exception as e:
-            log("GitHub", f"Custom sources lookup failed for {package_name}: {e}")
+
+                    if src_type == "github":
+                        repo = src_conf.get("repo")
+                        git_link, git_ver = make_github_dl_link(
+                            package_name=package_name,
+                            target_version="0.0.0",
+                            repo=repo,
+                            pattern=pattern,
+                            arch=target_arch,
+                            sources_file=sources_file,
+                        )
+                        git_clean_ver = normalise_version(git_ver) or git_ver
+                        if git_clean_ver and git_clean_ver != "0.0.0":
+                            logger.info(f" └── [✓] Resolved latest GitHub release: v{git_clean_ver} ({repo})")
+                            return {
+                                "package_name": package_name,
+                                "version": git_clean_ver,
+                                "version_code": None,
+                                "winning_source": "github",
+                                "arch": arch,
+                                "sources_checked": {
+                                    "github": git_clean_ver,
+                                },
+                            }
+
+                    elif src_type == "html":
+                        target_url = src_conf.get("target_url") or src_conf.get("url")
+                        html_link, html_ver = make_html_index_dl_link(
+                            package_name=package_name,
+                            target_version="0.0.0",
+                            target_url=target_url,
+                            pattern=pattern,
+                            arch=target_arch,
+                            sources_file=sources_file,
+                            pkg_conf=src_conf,
+                        )
+                        html_clean_ver = normalise_version(html_ver) or html_ver
+                        if html_clean_ver and html_clean_ver != "0.0.0":
+                            logger.info(f" └── [✓] Resolved latest HTML release: v{html_clean_ver} ({target_url})")
+                            return {
+                                "package_name": package_name,
+                                "version": html_clean_ver,
+                                "version_code": None,
+                                "winning_source": "html",
+                                "arch": arch,
+                                "sources_checked": {
+                                    "html": html_clean_ver,
+                                },
+                            }
+    except Exception as e:
+        logger.warning(f"Custom sources lookup failed for {package_name}: {e}")
 
     # Step 2: Concurrent Multi-Source Probing
     logger.info(f" ├── Probing sources for latest {package_name} ({arch})...")
     candidates: list[dict] = []
     sources_checked: dict[str, str] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         future_to_source = {
             executor.submit(_probe_uptodown_latest, package_name, arch, allow_betas, timeout): "uptodown",
             executor.submit(_probe_apkcombo_latest, package_name, arch, allow_betas, timeout): "apkcombo",
             executor.submit(_probe_apkpure_latest, package_name, arch, allow_betas, timeout): "apkpure",
-            executor.submit(_probe_aptoide_latest, package_name, arch, allow_betas, timeout): "aptoide",
             executor.submit(_probe_google_play_latest, package_name, arch, allow_betas, max(timeout, 25)): "google_play",
         }
         for future in concurrent.futures.as_completed(future_to_source):
@@ -2436,8 +2540,8 @@ def get_latest_version(
         c["padded_tuple"] = pad_version_tuple(c["tuple"], max_len)
 
     # Source tie-breaking priority when version is identical:
-    # Google Play > Uptodown > Aptoide > APKCombo > APKPure
-    source_priority = {"google_play": 5, "uptodown": 4, "aptoide": 3, "apkcombo": 2, "apkpure": 1}
+    # Google Play > Uptodown > APKCombo > APKPure
+    source_priority = {"google_play": 4, "uptodown": 3, "apkcombo": 2, "apkpure": 1}
 
     def sort_key(cand: dict) -> tuple[tuple[int, ...], int]:
         src_rank = source_priority.get(cand["source"], 0)
@@ -2493,6 +2597,7 @@ def process_package(
     static_sources = check_sources_yaml(package_name, target_version, sources_file)
 
     git_dl_link = None
+    html_dl_link = None
     resolved_version_name = None
     version_code = None
     apkpure_dl_link = None
@@ -2506,18 +2611,36 @@ def process_package(
 
     if static_sources:
         pkg_conf = static_sources[package_name]
-        repo = pkg_conf.get("repo")
+        src_type = pkg_conf.get('type')
         pattern = pkg_conf.get("asset_pattern", r"\.apk$")
         arch = pkg_conf.get("arch") or arch
-        git_dl_link, resolved_target_version = make_github_dl_link(
-            package_name, target_version, repo, pattern, arch, sources_file, pkg_conf=pkg_conf
-        )
-        if git_dl_link:
-            resolved_version_name = normalise_version(resolved_target_version) or resolved_target_version
-        else:
-            log("GitHub", f"Custom source lookup failed for {package_name}. Falling back to other sources...")
 
-    if not git_dl_link:
+        if src_type == 'github':
+            repo = pkg_conf.get("repo")
+            git_dl_link, resolved_target_version = make_github_dl_link(
+                package_name, target_version, repo, pattern, arch, sources_file, pkg_conf=pkg_conf
+            )
+            if git_dl_link:
+                resolved_version_name = normalise_version(resolved_target_version) or resolved_target_version
+            else:
+                log("GitHub", f"Custom source lookup failed for {package_name}. Falling back to other sources...")
+
+        elif src_type == 'html':
+            target_url = pkg_conf.get('target_url') or pkg_conf.get('url')
+            html_dl_link, resolved_target_version = make_html_index_dl_link(
+                package_name, target_version, target_url, pattern, arch, sources_file, pkg_conf=pkg_conf
+            )
+            if html_dl_link:
+                resolved_version_name = normalise_version(resolved_target_version) or resolved_target_version
+            else:
+                logger.warning(f"HTML source lookup failed for {package_name}. Falling back to other sources...")
+
+        else:
+            logger.warning(f"Unknown type '{src_type}' discovered in app_sources.yaml for {package_name}")
+
+    custom_dl_link = git_dl_link or html_dl_link
+
+    if not custom_dl_link:
         if target_version.lower() in ("latest", "any", "any / latest", "0.0.0"):
             logger.info(f"[*] Resolving latest version for {package_name} across sources...")
             latest_res = get_latest_version(package_name, arch=arch, sources_file=sources_file)
@@ -2706,6 +2829,7 @@ def process_package(
     # ==========================================================================
 
     sources = {
+        "html": html_dl_link,
         "GitHub": git_dl_link,
         "gplay": None,
         "uptodown": uptodown_dl_link,
@@ -2720,6 +2844,7 @@ def process_package(
         "versioncode": version_code,
         "arch": arch,
         "sources": sources,
+        "html_dl_link": html_dl_link,
         "apkpure_dl_link": apkpure_dl_link,
         "apkcombo_dl_link": apkcombo_dl_link,
         "uptodown_dl_link": uptodown_dl_link,
@@ -2740,25 +2865,14 @@ if __name__ == "__main__":
     import argparse
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    default_sources = Path(__file__).resolve().parent.parent / "tools/automorph-data/app_sources.yaml"
-
-    parser = argparse.ArgumentParser(description="Fetch APK metadata and download links across scrapers.")
-    parser.add_argument("package", nargs="?", help="Android package name (e.g. epixler.de.hypnobox_android)")
-    parser.add_argument("version", nargs="?", help="Target version or constraint (e.g. 4.2.81, 'v>=4.2.81', latest)")
-    parser.add_argument("arch", nargs="?", default="arm64-v8a", help="Target architecture (default: arm64-v8a)")
-    parser.add_argument("-p", "--package-name", dest="flag_pkg", help="Alternative flag for package name")
-    parser.add_argument("-v", "--version-name", dest="flag_ver", help="Alternative flag for target version")
-    parser.add_argument("-a", "--arch", dest="flag_arch", default="arm64-v8a", help="Alternative flag for architecture")
-    parser.add_argument("-l", "--latest", action="store_true", help="Resolve latest available version across sources")
-    parser.add_argument("--allow-betas", action="store_true", help="Allow beta/prerelease versions during latest resolution")
-    parser.add_argument("--sources", default=str(default_sources), help="Path to app_sources.yaml")
+    parser.add_argument("--sources", default=None, help="Optional path to custom app sources YAML (defaults to layered merge)")
     parser.add_argument("--check-apkmirror", action="store_true", help="Proactively check APKMirror")
 
     args = parser.parse_args()
     pkg = args.package or args.flag_pkg
     ver = args.version or args.flag_ver
     arch = args.flag_arch if args.flag_pkg else args.arch
-    sources_path = Path(args.sources)
+    sources_path = Path(args.sources) if args.sources else None
 
     if pkg:
         if args.latest or ver in ("latest", "resolve-latest", "0.0.0"):

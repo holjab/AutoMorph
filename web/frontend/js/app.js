@@ -25,6 +25,12 @@ const state = {
   streamStartTime: null,
   streamTimerInterval: null,
   updateInfo: null,
+  morpheUpdateInfo: null,
+  morpheUpdating: false,
+  repoVersions: null,
+  repoVersionsLoading: false,
+  downloadingRepoKeys: new Set(),
+  updatingAllRepos: false,
 
   wizard: {
     step: 1,
@@ -34,11 +40,12 @@ const state = {
     isCustomPackage: false,
     suggestedRepos: [],
     repos: new Set(),
+    repoChannels: {},
     aliases: [],
   },
 
   wizardPatches: {
-    repoPatches: {}, // owner -> { repoUrl, owner, patches: [] }
+    repoPatches: {}, // owner -> { repoUrl, owner, channel, patches: [] }
     selectedRepoOwner: 'all',
     patchFilter: 'all',
     scopeFilter: 'all',
@@ -50,9 +57,10 @@ const state = {
     appName: '',
     iconUrl: '',
     repos: new Set(),
+    repoChannels: {},
     aliases: [],
     activeTab: 'repos',
-    repoPatches: {}, // owner -> { repoUrl, owner, patches: [] }
+    repoPatches: {}, // owner -> { repoUrl, owner, channel, patches: [] }
     selectedRepoOwner: 'all',
     patchFilter: 'all',
     scopeFilter: 'all',
@@ -99,6 +107,12 @@ document.addEventListener('DOMContentLoaded', () => {
   // Background update check on startup and every 30 minutes
   checkAppUpdates(false);
   setInterval(() => checkAppUpdates(false), 30 * 60 * 1000);
+  checkMorpheUpdates(false);
+  setInterval(() => checkMorpheUpdates(false), 30 * 60 * 1000);
+
+  // Background patch repo version check on startup and every 30 minutes
+  checkRepoVersions(false);
+  setInterval(() => checkRepoVersions(false), 30 * 60 * 1000);
 
   // Hash routing for deep links (e.g., #/files or #/files/pkg)
   handleHashRouting();
@@ -147,8 +161,14 @@ function setupEventListeners() {
   document.getElementById('btn-obtainium-copy-json')?.addEventListener('click', copyObtainiumJson);
   document.getElementById('btn-obtainium-copy-repo')?.addEventListener('click', copyFdroidRepoUrl);
 
+  // Manual Base Package Upload Modal & Delete Modals Controls
+  initUploadPackageModalListeners();
+  initCustomPatchModalListeners();
+  initDeleteAppModalListeners();
+  initDeleteFileModalListeners();
+  initCardMoreMenuListeners();
+
   // Docker Image Update Modal Controls
-  document.getElementById('site-update-btn')?.addEventListener('click', openUpdateModal);
   document.getElementById('site-version-tag')?.addEventListener('click', openUpdateModal);
   document.getElementById('btn-update-modal-close')?.addEventListener('click', closeUpdateModal);
   document.getElementById('btn-update-modal-done')?.addEventListener('click', closeUpdateModal);
@@ -160,12 +180,20 @@ function setupEventListeners() {
   });
   document.getElementById('btn-update-copy-cmd')?.addEventListener('click', () => {
     const cmd = document.getElementById('update-modal-cmd')?.textContent || 'docker compose pull && docker compose up -d';
-    navigator.clipboard.writeText(cmd.trim()).then(() => {
-      showToast('Upgrade command copied to clipboard!', 'success');
-    }).catch(() => {
-      showToast('Failed to copy command', 'error');
-    });
+    copyToClipboard(cmd.trim(), 'Upgrade command copied to clipboard!', 'Failed to copy command');
   });
+
+  // Morphe Desktop Update Modal Controls
+  document.getElementById('morphe-version-tag')?.addEventListener('click', openMorpheUpdateModal);
+  document.getElementById('btn-morphe-modal-close')?.addEventListener('click', closeMorpheUpdateModal);
+  document.getElementById('btn-morphe-modal-done')?.addEventListener('click', closeMorpheUpdateModal);
+  document.getElementById('modal-morphe-update')?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-morphe-update') closeMorpheUpdateModal();
+  });
+  document.getElementById('btn-morphe-check-again')?.addEventListener('click', () => {
+    checkMorpheUpdates(true);
+  });
+  document.getElementById('btn-morphe-install-update')?.addEventListener('click', installMorpheUpdate);
 
   // Tabs Switching
   document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -213,11 +241,7 @@ function setupEventListeners() {
   document.getElementById('btn-res-modal-copy')?.addEventListener('click', () => {
     if (!state.currentResultJson) return;
     const jsonStr = JSON.stringify(state.currentResultJson, null, 2);
-    navigator.clipboard.writeText(jsonStr).then(() => {
-      showToast('result.json copied to clipboard!', 'success');
-    }).catch(() => {
-      showToast('Failed to copy to clipboard', 'error');
-    });
+    copyToClipboard(jsonStr, 'result.json copied to clipboard!', 'Failed to copy to clipboard');
   });
 
   // App Search Input
@@ -262,7 +286,28 @@ function setupEventListeners() {
   // Terminal Modal Actions
   document.getElementById('btn-term-close')?.addEventListener('click', closeTerminalModal);
   document.getElementById('btn-term-copy')?.addEventListener('click', copyTerminalOutput);
+  document.getElementById('btn-term-copy-debug')?.addEventListener('click', copyDebugLog);
   document.getElementById('btn-term-stop')?.addEventListener('click', () => stopRunningPipeline());
+
+  // Last Run Summary Modal Actions
+  document.querySelectorAll('#modal-last-run-summary .modal-tab-item').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.lrsTab;
+      if (tab) switchLastRunSummaryTab(tab);
+    });
+  });
+  document.getElementById('btn-lrs-close')?.addEventListener('click', closeLastRunSummaryModal);
+  document.getElementById('btn-lrs-close-x')?.addEventListener('click', closeLastRunSummaryModal);
+  document.getElementById('modal-last-run-summary')?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-last-run-summary') closeLastRunSummaryModal();
+  });
+  document.getElementById('btn-lrs-copy-log')?.addEventListener('click', () => {
+    const text = document.getElementById('lrs-terminal-output')?.innerText || '';
+    copyToClipboard(text, 'Console log copied to clipboard', 'Failed to copy logs');
+  });
+  document.getElementById('btn-lrs-copy-debug-log')?.addEventListener('click', copyDebugLog);
+  document.getElementById('btn-lrs-expand-all')?.addEventListener('click', () => setAllLastRunAppsExpanded(true));
+  document.getElementById('btn-lrs-collapse-all')?.addEventListener('click', () => setAllLastRunAppsExpanded(false));
 
   // Wizard Launch & Nav
   document.getElementById('btn-add-app-nav')?.addEventListener('click', openAddPackageWizard);
@@ -346,6 +391,35 @@ function setupEventListeners() {
     } finally {
       if (icon) icon.style.animation = '';
       if (btn) btn.disabled = false;
+    }
+  });
+
+  // Architecture Selection Change Listeners
+  document.getElementById('wiz-app-arch')?.addEventListener('change', (e) => {
+    const badge = document.getElementById('wiz-arch-badge');
+    const sysArch = state.systemArch || 'arm64-v8a';
+    if (badge) {
+      if (e.target.value === sysArch) {
+        badge.className = 'badge';
+        badge.textContent = 'System Default';
+      } else {
+        badge.className = 'badge badge-info';
+        badge.textContent = 'Custom';
+      }
+    }
+  });
+
+  document.getElementById('edit-app-arch')?.addEventListener('change', (e) => {
+    const badge = document.getElementById('edit-arch-badge');
+    const sysArch = state.systemArch || 'arm64-v8a';
+    if (badge) {
+      if (e.target.value === sysArch) {
+        badge.className = 'badge';
+        badge.textContent = 'System Default';
+      } else {
+        badge.className = 'badge badge-info';
+        badge.textContent = 'Custom';
+      }
     }
   });
 
@@ -495,6 +569,8 @@ function setupEventListeners() {
 
   // Repos Tab Actions
   document.getElementById('btn-add-repo')?.addEventListener('click', promptAddGlobalRepo);
+  document.getElementById('btn-check-repo-updates')?.addEventListener('click', () => checkRepoVersions(true));
+  document.getElementById('btn-update-all-repos')?.addEventListener('click', downloadAllRepoUpdates);
 
   // Discover Available Patches Modal Actions
   document.getElementById('btn-patch-fetch-close')?.addEventListener('click', closePatchFetchModal);
@@ -628,6 +704,7 @@ async function loadAllData(isManualClick = false) {
     });
 
     if (isManualClick) {
+      checkRepoVersions(false);
       showToast('Dashboard refreshed', 'success');
     }
   } catch (err) {
@@ -668,6 +745,7 @@ async function loadStatus() {
 
     if (runJustFinished) {
       loadConfig();
+      checkRepoVersions(false);
     }
   } catch (err) {
     console.warn('Could not load status:', err);
@@ -681,6 +759,7 @@ async function loadConfig() {
     if (!res.ok) throw new Error('Config load failed');
     const data = await res.json();
     state.config = data;
+    state.systemArch = data.architecture || data.system?.architecture || state.systemArch || 'arm64-v8a';
     const packages = data.packages || data.apps || [];
     state.configuredApps = packages;
 
@@ -738,6 +817,18 @@ function renderStatus(data) {
   const lastStatusEl = document.getElementById('stat-last-status');
   const lastSubEl = document.getElementById('stat-last-sub');
   const lastIconWrap = document.getElementById('stat-last-icon-wrap');
+  const lastRunCardEl = document.getElementById('stat-card-last-run');
+  const lastActionHintEl = document.getElementById('stat-last-action-hint');
+
+  if (lastRunCardEl) {
+    lastRunCardEl.title = data.is_running
+      ? 'Click to open live execution console'
+      : 'Click to view summary of the last run';
+  }
+  if (lastActionHintEl) {
+    lastActionHintEl.textContent = data.is_running ? 'terminal' : 'summarize';
+    lastActionHintEl.title = data.is_running ? 'Live console available' : 'Click to view run summary';
+  }
 
   if (lastRun) {
     const isSuccess = lastRun.status === 'success';
@@ -765,21 +856,46 @@ function renderStatus(data) {
     document.getElementById('stat-repos-count').textContent = `${stats.connected_repos} Active Repos`;
   }
 
-  // 6. Version Info
+  // 6. Version Info (AutoMorph + Morphe Desktop)
   const version = data.version;
   const versionValEl = document.getElementById('site-version-val');
   if (version && versionValEl) {
     versionValEl.textContent = `v${version.version || '0.01'}`;
     const versionTagEl = document.getElementById('site-version-tag');
-    if (versionTagEl && version.branch) {
+    if (versionTagEl && version.branch && !versionTagEl.classList.contains('has-update')) {
       versionTagEl.title = `AutoMorph v${version.version} (${version.branch}) — Click to view update details`;
     }
+  }
+
+  const morpheVersion = data.morphe_version;
+  const morpheValEl = document.getElementById('morphe-version-val');
+  if (morpheVersion && morpheValEl) {
+    morpheValEl.textContent = morpheVersion.tag && morpheVersion.tag !== 'unknown'
+      ? morpheVersion.tag
+      : (morpheVersion.version && morpheVersion.version !== 'unknown' ? `v${morpheVersion.version}` : 'unknown');
   }
 }
 
 // ---------------------------------------------------------------------------
-// Docker Image Update Management
+// Footer Pill & Update Management (AutoMorph + Morphe Desktop)
 // ---------------------------------------------------------------------------
+function applyFooterPillUpdateState(pillId, iconId, valId, currentLabel, hasUpdate, tooltipText) {
+  const pill = document.getElementById(pillId);
+  const icon = document.getElementById(iconId);
+  const valEl = document.getElementById(valId);
+
+  if (valEl && currentLabel) {
+    valEl.textContent = currentLabel;
+  }
+  if (pill) {
+    pill.classList.toggle('has-update', hasUpdate);
+    if (tooltipText) pill.title = tooltipText;
+  }
+  if (icon) {
+    icon.textContent = hasUpdate ? 'arrow_circle_up' : 'tag';
+  }
+}
+
 async function checkAppUpdates(force = false) {
   const checkBtn = document.getElementById('btn-update-check-again');
   const checkIcon = document.getElementById('icon-update-check-again');
@@ -797,24 +913,21 @@ async function checkAppUpdates(force = false) {
     const data = await res.json();
     state.updateInfo = data;
 
-    // Update Footer Badge
-    const updateBtn = document.getElementById('site-update-btn');
-    const updateBtnText = document.getElementById('site-update-btn-text');
-    if (updateBtn) {
-      if (data.update_available === true) {
-        updateBtn.classList.remove('hidden');
-        updateBtn.style.display = 'inline-flex';
-        if (updateBtnText) {
-          const verLabel = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : '');
-          updateBtnText.textContent = data.is_prerelease
-            ? `Update: ${verLabel} (pre-release)`
-            : `Update: ${verLabel}`;
-        }
-      } else {
-        updateBtn.classList.add('hidden');
-        updateBtn.style.display = 'none';
-      }
-    }
+    const currentLabel = data.current_version ? `v${data.current_version}` : null;
+    const latestLabel = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : 'newer release');
+    const hasUpdate = data.update_available === true;
+    const tooltip = hasUpdate
+      ? `AutoMorph update available (${latestLabel}) — Click to view update details`
+      : `AutoMorph ${currentLabel || ''} (${data.branch || 'dev'}) — Click to view update details`;
+
+    applyFooterPillUpdateState(
+      'site-version-tag',
+      'site-version-icon',
+      'site-version-val',
+      currentLabel,
+      hasUpdate,
+      tooltip
+    );
 
     // Render modal if currently open
     const modal = document.getElementById('modal-docker-update');
@@ -983,6 +1096,271 @@ function renderUpdateModal(data) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Morphe Desktop Update Management
+// ---------------------------------------------------------------------------
+async function checkMorpheUpdates(force = false) {
+  const checkBtn = document.getElementById('btn-morphe-check-again');
+  const checkIcon = document.getElementById('icon-morphe-check-again');
+  const errorBox = document.getElementById('morphe-modal-error-box');
+  const errorText = document.getElementById('morphe-modal-error-text');
+
+  if (force && checkBtn) {
+    checkBtn.disabled = true;
+    if (checkIcon) checkIcon.style.animation = 'spin 0.8s linear infinite';
+  }
+
+  try {
+    const res = await fetch(`/api/morphe/check?force=${force}&_t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+    const data = await res.json();
+    state.morpheUpdateInfo = data;
+
+    const currentLabel = data.current_tag && data.current_tag !== 'unknown'
+      ? data.current_tag
+      : (data.current_version && data.current_version !== 'unknown' ? `v${data.current_version}` : null);
+    const latestLabel = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : 'newer release');
+    const hasUpdate = data.update_available === true;
+    const tooltip = hasUpdate
+      ? `Morphe Desktop update available (${latestLabel}) — Click to view update details`
+      : `Morphe Desktop ${currentLabel || ''} — Click to view update details`;
+
+    applyFooterPillUpdateState(
+      'morphe-version-tag',
+      'morphe-version-icon',
+      'morphe-version-val',
+      currentLabel,
+      hasUpdate,
+      tooltip
+    );
+
+    const modal = document.getElementById('modal-morphe-update');
+    if (modal && modal.classList.contains('open')) {
+      renderMorpheUpdateModal(data);
+    }
+
+    return data;
+  } catch (err) {
+    console.warn('Failed to check Morphe Desktop updates:', err);
+    if (errorBox && errorText) {
+      errorText.textContent = `Couldn't reach GitHub: ${err.message || 'Network error'}`;
+      errorBox.style.display = 'block';
+    }
+  } finally {
+    if (force && checkBtn) {
+      setTimeout(() => {
+        checkBtn.disabled = false;
+        if (checkIcon) checkIcon.style.animation = '';
+      }, 500);
+    }
+  }
+}
+
+function openMorpheUpdateModal() {
+  const modal = document.getElementById('modal-morphe-update');
+  if (!modal) return;
+  modal.classList.add('open');
+
+  if (state.morpheUpdateInfo) {
+    renderMorpheUpdateModal(state.morpheUpdateInfo);
+  } else {
+    checkMorpheUpdates(false);
+  }
+}
+
+function closeMorpheUpdateModal() {
+  const modal = document.getElementById('modal-morphe-update');
+  if (modal) modal.classList.remove('open');
+}
+
+function formatByteSize(bytes) {
+  if (!bytes || isNaN(bytes)) return '';
+  const mb = Number(bytes) / (1024 * 1024);
+  return `${mb.toFixed(1)} MB`;
+}
+
+function renderMorpheUpdateModal(data) {
+  if (!data) return;
+
+  const banner = document.getElementById('morphe-modal-banner');
+  const bannerIcon = document.getElementById('morphe-modal-banner-icon');
+  const bannerText = document.getElementById('morphe-modal-banner-text');
+
+  const currentVer = document.getElementById('morphe-modal-current-ver');
+  const currentFile = document.getElementById('morphe-modal-current-file');
+  const latestVer = document.getElementById('morphe-modal-latest-ver');
+  const latestAsset = document.getElementById('morphe-modal-latest-asset');
+
+  const releaseTitle = document.getElementById('morphe-modal-release-title');
+  const releaseNotes = document.getElementById('morphe-modal-release-notes');
+  const releaseLink = document.getElementById('morphe-modal-release-link');
+  const publishedAt = document.getElementById('morphe-modal-published-at');
+  const checkedAt = document.getElementById('morphe-modal-checked-at');
+
+  const installBtn = document.getElementById('btn-morphe-install-update');
+  const installText = document.getElementById('text-morphe-install');
+  const errorBox = document.getElementById('morphe-modal-error-box');
+  const errorText = document.getElementById('morphe-modal-error-text');
+
+  if (currentVer) {
+    currentVer.textContent = data.current_tag || (data.current_version ? `v${data.current_version}` : '—');
+  }
+  if (currentFile) {
+    currentFile.textContent = data.current_filename || 'tools/morphe.jar';
+  }
+  if (latestVer) {
+    latestVer.textContent = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : '—');
+  }
+  if (latestAsset) {
+    const sizeText = data.asset_size ? ` (${formatByteSize(data.asset_size)})` : '';
+    latestAsset.textContent = data.asset_name ? `${data.asset_name}${sizeText}` : 'Stable Channel';
+  }
+
+  if (releaseTitle) releaseTitle.textContent = data.release_name || 'Release Overview';
+  if (releaseNotes) releaseNotes.textContent = data.release_notes || 'No release notes provided.';
+
+  if (releaseLink) {
+    const relUrl = data.release_url;
+    if (typeof relUrl === 'string' && relUrl.startsWith('https://github.com/')) {
+      releaseLink.href = relUrl;
+      releaseLink.style.display = 'inline-flex';
+    } else {
+      releaseLink.removeAttribute('href');
+      releaseLink.style.display = 'none';
+    }
+  }
+
+  if (publishedAt) {
+    publishedAt.textContent = data.published_at ? `Published: ${new Date(data.published_at).toLocaleString()}` : '';
+  }
+  if (checkedAt) {
+    checkedAt.textContent = data.checked_at ? `Checked: ${new Date(data.checked_at).toLocaleTimeString()}` : 'Checked: Just now';
+  }
+
+  if (banner && bannerText && bannerIcon) {
+    if (data.update_available === true) {
+      banner.style.background = 'rgba(245, 158, 11, 0.1)';
+      banner.style.borderColor = 'rgba(245, 158, 11, 0.3)';
+      banner.style.color = 'var(--color-warning)';
+      bannerIcon.textContent = 'new_releases';
+      const label = data.latest_tag || data.latest_version || 'new';
+      bannerText.textContent = `A newer stable Morphe Desktop release (${label}) is available.`;
+    } else if (data.update_available === false) {
+      banner.style.background = 'rgba(16, 185, 129, 0.1)';
+      banner.style.borderColor = 'rgba(16, 185, 129, 0.3)';
+      banner.style.color = 'var(--color-success)';
+      bannerIcon.textContent = 'check_circle';
+      bannerText.textContent = 'Morphe Desktop is running the latest stable release.';
+    } else {
+      banner.style.background = 'rgba(56, 189, 248, 0.1)';
+      banner.style.borderColor = 'rgba(56, 189, 248, 0.3)';
+      banner.style.color = 'var(--primary-cyan)';
+      bannerIcon.textContent = 'info';
+      bannerText.textContent = data.error ? 'Unable to verify latest Morphe Desktop release.' : 'No Morphe Desktop release info found.';
+    }
+  }
+
+  const canInstall = data.update_available === true && Boolean(data.asset_url);
+  if (installBtn && installText && !state.morpheUpdating) {
+    const targetTag = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : 'Latest');
+    installText.textContent = `Update to ${targetTag}`;
+    installBtn.disabled = !canInstall;
+    if (canInstall) {
+      installBtn.classList.remove('hidden');
+      installBtn.style.display = 'inline-flex';
+    } else {
+      installBtn.classList.add('hidden');
+      installBtn.style.display = 'none';
+    }
+  }
+
+  if (errorBox && errorText) {
+    if (data.cooldown) {
+      errorText.textContent = `Checked recently. Please wait ${data.cooldown_remaining || 60}s before checking again.`;
+      errorBox.style.background = 'rgba(245, 158, 11, 0.1)';
+      errorBox.style.borderColor = 'rgba(245, 158, 11, 0.3)';
+      errorBox.style.color = 'var(--color-warning)';
+      errorBox.style.display = 'block';
+    } else if (data.error) {
+      errorText.textContent = data.error;
+      errorBox.style.background = 'rgba(239, 68, 68, 0.1)';
+      errorBox.style.borderColor = 'rgba(239, 68, 68, 0.3)';
+      errorBox.style.color = 'var(--color-danger)';
+      errorBox.style.display = 'block';
+    } else {
+      errorBox.style.display = 'none';
+    }
+  }
+}
+
+async function installMorpheUpdate() {
+  if (state.morpheUpdating) return;
+
+  const installBtn = document.getElementById('btn-morphe-install-update');
+  const installIcon = document.getElementById('icon-morphe-install');
+  const installText = document.getElementById('text-morphe-install');
+  const checkAgainBtn = document.getElementById('btn-morphe-check-again');
+  const errorBox = document.getElementById('morphe-modal-error-box');
+  const errorText = document.getElementById('morphe-modal-error-text');
+
+  state.morpheUpdating = true;
+  if (installBtn) installBtn.disabled = true;
+  if (checkAgainBtn) checkAgainBtn.disabled = true;
+  if (installIcon) {
+    installIcon.textContent = 'sync';
+    installIcon.style.animation = 'spin 0.8s linear infinite';
+  }
+  if (installText) installText.textContent = 'Downloading & verifying...';
+  if (errorBox) errorBox.style.display = 'none';
+
+  try {
+    const res = await fetch('/api/morphe/update', { method: 'POST' });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(payload.detail || `Server returned HTTP ${res.status}`);
+    }
+
+    if (payload.version_info) {
+      state.morpheUpdateInfo = payload.version_info;
+      const currentLabel = payload.version_info.current_tag || null;
+      applyFooterPillUpdateState(
+        'morphe-version-tag',
+        'morphe-version-icon',
+        'morphe-version-val',
+        currentLabel,
+        payload.version_info.update_available === true,
+        `Morphe Desktop ${currentLabel || ''} — Click to view update details`
+      );
+      renderMorpheUpdateModal(payload.version_info);
+    } else {
+      await checkMorpheUpdates(false);
+    }
+
+    await loadStatus();
+    showToast(payload.message || 'Morphe Desktop updated successfully.', 'success');
+  } catch (err) {
+    const msg = err.message || 'Failed to update Morphe Desktop.';
+    if (errorBox && errorText) {
+      errorText.textContent = msg;
+      errorBox.style.background = 'rgba(239, 68, 68, 0.1)';
+      errorBox.style.borderColor = 'rgba(239, 68, 68, 0.3)';
+      errorBox.style.color = 'var(--color-danger)';
+      errorBox.style.display = 'block';
+    }
+    showToast(msg, 'error');
+  } finally {
+    state.morpheUpdating = false;
+    if (checkAgainBtn) checkAgainBtn.disabled = false;
+    if (installIcon) {
+      installIcon.textContent = 'download';
+      installIcon.style.animation = '';
+    }
+    if (state.morpheUpdateInfo) {
+      renderMorpheUpdateModal(state.morpheUpdateInfo);
+    }
+  }
+}
+
 function updateStatusBadge(text, className) {
   const badge = document.getElementById('status-badge');
   const badgeText = document.getElementById('status-badge-text');
@@ -1012,6 +1390,9 @@ function switchTab(tabName, targetPath = null) {
     const pathToLoad = targetPath !== null ? targetPath : '';
     loadFiles(pathToLoad);
   } else {
+    if (tabName === 'repos' && !state.repoVersions && !state.repoVersionsLoading) {
+      checkRepoVersions(false);
+    }
     if (window.location.hash.startsWith('#files') || window.location.hash.startsWith('#/files')) {
       history.replaceState(null, '', window.location.pathname + window.location.search);
     }
@@ -1381,25 +1762,37 @@ function renderConfiguredApps() {
       : `<span class="material-symbols-rounded" style="font-size: 26px;">android</span>`;
 
     // 1. Clean Front Summary Chips for Repositories (Clickable links to repositories)
+    const repoChannels = app.repo_channels || {};
+    const renderRepoChip = (r) => {
+      const rUrl = formatRepoUrl(r);
+      const isPre = repoChannels[r] === 'pre-release';
+      const preTag = isPre ? `<span style="font-size: 0.65rem; font-weight: 700; opacity: 0.85; margin-left: 2px;">(pre)</span>` : '';
+      return `<a href="${escapeHtml(rUrl)}" target="_blank" rel="noopener noreferrer" class="meta-chip repo clickable" title="Open repository: ${escapeHtml(rUrl)}${isPre ? ' (pre-release)' : ''}" onclick="event.stopPropagation()"><span class="material-symbols-rounded" style="font-size: 13px;">source</span> ${escapeHtml(cleanRepoSlug(r))}${preTag}</a>`;
+    };
     let repoSummaryChip = '';
     if (repos.length === 0) {
       repoSummaryChip = `<span class="meta-chip" title="Uses no configured patch repositories"><span class="material-symbols-rounded" style="font-size: 13px;">public_off</span> No Repos</span>`;
     } else if (repos.length <= 2) {
-      repoSummaryChip = repos.map(r => {
-        const rUrl = formatRepoUrl(r);
-        return `<a href="${escapeHtml(rUrl)}" target="_blank" rel="noopener noreferrer" class="meta-chip repo clickable" title="Open repository: ${escapeHtml(rUrl)}" onclick="event.stopPropagation()"><span class="material-symbols-rounded" style="font-size: 13px;">source</span> ${escapeHtml(cleanRepoSlug(r))}</a>`;
-      }).join('');
+      repoSummaryChip = repos.map(renderRepoChip).join('');
     } else {
-      const firstTwo = repos.slice(0, 2).map(r => {
-        const rUrl = formatRepoUrl(r);
-        return `<a href="${escapeHtml(rUrl)}" target="_blank" rel="noopener noreferrer" class="meta-chip repo clickable" title="Open repository: ${escapeHtml(rUrl)}" onclick="event.stopPropagation()"><span class="material-symbols-rounded" style="font-size: 13px;">source</span> ${escapeHtml(cleanRepoSlug(r))}</a>`;
-      }).join('');
+      const firstTwo = repos.slice(0, 2).map(renderRepoChip).join('');
       repoSummaryChip = `${firstTwo}<span class="meta-chip clickable" style="cursor: pointer;" title="View all ${repos.length} repositories in details drawer" onclick="event.stopPropagation(); togglePatchDrawer('${pkg}')">+${repos.length - 2} more</span>`;
     }
 
     const aliasChip = aliases.length > 0
-      ? `<span class="meta-chip alias" title="Configured patch aliases"><span class="material-symbols-rounded" style="font-size: 13px;">alt_route</span> ${aliases.length} Aliases</span>`
+      ? `<span class="meta-chip alias" title="Configured patch aliases"><span class="material-symbols-rounded" style="font-size: 13px;">alt_route</span> ${aliases.length} ${aliases.length === 1 ? 'Alias' : 'Aliases'}</span>`
       : '';
+
+    const sysArch = state.systemArch || 'arm64-v8a';
+    const appArch = app.override_arch || app.architecture || sysArch;
+    const isCustomArch = Boolean(app.override_arch && app.override_arch !== sysArch);
+
+    const archChip = `
+      <span class="meta-chip global" title="${isCustomArch ? 'Custom architecture for this package: ' + escapeHtml(appArch) : 'Inherits system architecture: ' + escapeHtml(appArch)}">
+        <span class="material-symbols-rounded" style="font-size: 13px;">memory</span>
+        <span>${escapeHtml(appArch)}</span>
+      </span>
+    `;
 
     // 2. Status Row & Drawer Content
     let statusRowHtml = '';
@@ -1622,28 +2015,48 @@ function renderConfiguredApps() {
         <div class="app-meta-tags">
           ${repoSummaryChip}
           ${aliasChip}
+          ${archChip}
         </div>
 
         <div class="app-card-footer">
-          <button onclick="runSingleAppPatch('${pkg}')" class="btn btn-sm btn-patch-now" title="Patch only ${pkg} right now">
-            <span class="material-symbols-rounded" style="font-size: 15px;">play_arrow</span>
-            <span>Patch Now</span>
-          </button>
+          <div class="patch-split-group">
+            <button onclick="runSingleAppPatch('${pkg}')" class="btn btn-sm btn-patch-now" title="Patch only ${pkg} right now">
+              <span class="material-symbols-rounded" style="font-size: 15px;">play_arrow</span>
+              <span>Patch Now</span>
+            </button>
+            <button type="button" onclick="openCustomPatchModal('${pkg}')" class="btn btn-sm btn-patch-now btn-patch-options" title="Choose target version or local-only mode for ${pkg}" aria-label="Patch options for ${pkg}">
+              <span class="material-symbols-rounded" style="font-size: 16px;">expand_more</span>
+            </button>
+          </div>
           <div class="card-actions-group">
             ${lastRes?.download_url ? `
               <a href="${escapeHtml(lastRes.download_url)}" download="${escapeHtml(lastRes.apk_name || (pkg + '.apk'))}" class="btn btn-primary btn-sm" title="Direct download patched APK (v${escapeHtml(lastRes.version || '')})" onclick="event.stopPropagation()">
                 <span class="material-symbols-rounded" style="font-size: 16px;">download</span>
               </a>
             ` : ''}
-            <button onclick="navigateToPackageFiles('${pkg}')" class="btn btn-secondary btn-sm" title="Browse files for ${pkg}">
-              <span class="material-symbols-rounded" style="font-size: 16px;">folder_open</span>
-            </button>
             <button onclick="openEditAppModal('${pkg}')" class="btn btn-secondary btn-sm" title="Configure App & Patches">
               <span class="material-symbols-rounded" style="font-size: 16px;">tune</span>
             </button>
-            <button onclick="deleteConfigApp('${pkg}')" class="btn btn-danger btn-sm btn-icon-only" title="Remove from config.yaml">
-              <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
-            </button>
+            <div class="card-more-wrap">
+              <button type="button" id="more-btn-${pkg}" onclick="toggleCardMoreMenu('${pkg}', event)" class="btn btn-secondary btn-sm btn-icon-only" title="More actions for ${pkg}" aria-haspopup="true" aria-expanded="false">
+                <span class="material-symbols-rounded" style="font-size: 16px;">more_vert</span>
+              </button>
+              <div id="more-menu-${pkg}" class="card-more-menu" role="menu" onclick="event.stopPropagation()">
+                <button type="button" class="card-more-item" role="menuitem" onclick="closeAllCardMoreMenus(); openUploadPackageModal('${pkg}')">
+                  <span class="material-symbols-rounded">upload</span>
+                  <span>Upload Base Package</span>
+                </button>
+                <button type="button" class="card-more-item" role="menuitem" onclick="closeAllCardMoreMenus(); navigateToPackageFiles('${pkg}')">
+                  <span class="material-symbols-rounded">folder_open</span>
+                  <span>Browse Files</span>
+                </button>
+                <div class="card-more-divider"></div>
+                <button type="button" class="card-more-item danger" role="menuitem" onclick="closeAllCardMoreMenus(); deleteConfigApp('${pkg}')">
+                  <span class="material-symbols-rounded">delete</span>
+                  <span>Remove App</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -1678,23 +2091,33 @@ async function toggleAppActive(pkg, isChecked) {
   }
 }
 
-async function runSingleAppPatch(pkg) {
+async function runSingleAppPatch(pkg, targetVersion = null, localOnly = null) {
   try {
-    const res = await fetch(`/api/run/${encodeURIComponent(pkg)}`, { method: 'POST' });
+    const cleanVer = targetVersion ? String(targetVersion).trim() : '';
+    const params = new URLSearchParams();
+    if (cleanVer) params.set('target_version', cleanVer);
+    if (localOnly === true || localOnly === false) params.set('local_only', String(localOnly));
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await fetch(`/api/run/${encodeURIComponent(pkg)}${qs}`, { method: 'POST' });
     if (res.status === 409) {
       showToast('A pipeline run is already in progress! Enabled app for future runs.', 'warning');
       openTerminalAndConnect();
       await loadConfig();
       return;
     }
-    if (!res.ok) throw new Error(`Run trigger returned ${res.status}`);
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.detail || `Run trigger returned ${res.status}`);
+    }
 
     const data = await res.json().catch(() => ({}));
     const appName = getAppDisplayName(pkg);
+    const flags = [cleanVer ? `v${cleanVer}` : '', localOnly === true ? 'local-only' : ''].filter(Boolean);
+    const verLabel = flags.length ? ` (${flags.join(', ')})` : '';
     if (data && data.uncommented) {
-      showToast(`Enabled ${appName || pkg} in config & initiated patching pipeline!`, 'success');
+      showToast(`Enabled ${appName || pkg} in config & initiated patching pipeline${verLabel}!`, 'success');
     } else {
-      showToast(`Patching pipeline initiated for ${appName || pkg}!`, 'success');
+      showToast(`Patching pipeline initiated for ${appName || pkg}${verLabel}!`, 'success');
     }
     state.status = {
       ...state.status,
@@ -1791,8 +2214,298 @@ function extractRepoOwner(repoUrl) {
 }
 
 // ---------------------------------------------------------------------------
-// Global Patch Repositories View
+// Global Patch Repositories View & Version Tracking
 // ---------------------------------------------------------------------------
+function updateRepoUpdateControls(data) {
+  const badgeEl = document.getElementById('repos-update-badge');
+  const updatesCount = data?.summary?.updates_available || 0;
+  if (badgeEl) {
+    if (updatesCount > 0) {
+      badgeEl.textContent = String(updatesCount);
+      badgeEl.title = `${updatesCount} patch repositor${updatesCount === 1 ? 'y has' : 'ies have'} an update available`;
+      badgeEl.classList.remove('hidden');
+    } else {
+      badgeEl.classList.add('hidden');
+    }
+  }
+
+  let updatableChannels = data?.summary?.updatable_channels;
+  if (typeof updatableChannels !== 'number') {
+    updatableChannels = 0;
+    Object.values(data?.repos || {}).forEach(repoInfo => {
+      Object.values(repoInfo?.channels || {}).forEach(ch => {
+        if (ch?.update_available === true) updatableChannels += 1;
+      });
+    });
+  }
+
+  const updateAllBtn = document.getElementById('btn-update-all-repos');
+  const updateAllLabel = document.getElementById('label-update-all-repos');
+  const updateAllIcon = document.getElementById('icon-update-all-repos');
+  if (updateAllBtn) {
+    if (state.updatingAllRepos) {
+      updateAllBtn.classList.remove('hidden');
+      updateAllBtn.disabled = true;
+      if (updateAllIcon) {
+        updateAllIcon.textContent = 'sync';
+        updateAllIcon.style.animation = 'spin 0.8s linear infinite';
+      }
+      if (updateAllLabel) updateAllLabel.textContent = 'Updating All...';
+    } else if (updatableChannels > 0) {
+      updateAllBtn.classList.remove('hidden');
+      updateAllBtn.disabled = false;
+      if (updateAllIcon) {
+        updateAllIcon.textContent = 'download';
+        updateAllIcon.style.animation = '';
+      }
+      if (updateAllLabel) updateAllLabel.textContent = `Update All Repos (${updatableChannels})`;
+    } else {
+      updateAllBtn.classList.add('hidden');
+      updateAllBtn.disabled = false;
+      if (updateAllIcon) {
+        updateAllIcon.textContent = 'download';
+        updateAllIcon.style.animation = '';
+      }
+    }
+  }
+}
+
+async function checkRepoVersions(force = false) {
+  const checkBtn = document.getElementById('btn-check-repo-updates');
+  const checkIcon = document.getElementById('icon-check-repo-updates');
+  const lastCheckedEl = document.getElementById('repos-last-checked');
+
+  state.repoVersionsLoading = true;
+  if (force && checkBtn) {
+    checkBtn.disabled = true;
+    if (checkIcon) checkIcon.style.animation = 'spin 0.8s linear infinite';
+  }
+  if (!state.repoVersions && state.activeTab === 'repos') {
+    renderGlobalRepos();
+  }
+
+  try {
+    const res = await fetch(`/api/repos/versions?force=${force}&_t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+    const data = await res.json();
+    state.repoVersions = data;
+
+    const updatesCount = data?.summary?.updates_available || 0;
+    updateRepoUpdateControls(data);
+
+    if (lastCheckedEl) {
+      const checkedStr = data.checked_at ? new Date(data.checked_at).toLocaleTimeString() : 'Just now';
+      if (data.cooldown) {
+        lastCheckedEl.textContent = `Checked at ${checkedStr} • Cooldown active (${data.cooldown_remaining || 60}s)`;
+      } else if (data.cached) {
+        lastCheckedEl.textContent = `Last checked: ${checkedStr} (cached)`;
+      } else {
+        lastCheckedEl.textContent = `Last checked: ${checkedStr}`;
+      }
+    }
+
+    renderGlobalRepos();
+
+    if (force) {
+      if (data.cooldown) {
+        showToast(`Checked recently. Please wait ${data.cooldown_remaining || 60}s before checking again.`, 'warning');
+      } else if (data.summary?.errors > 0 && data.summary?.total_repos === data.summary?.errors) {
+        showToast('Could not reach GitHub/GitLab for patch repo updates.', 'error');
+      } else if (updatesCount > 0) {
+        showToast(`${updatesCount} patch repositor${updatesCount === 1 ? 'y has' : 'ies have'} an update available.`, 'info');
+      } else {
+        showToast('All patch repositories are up to date.', 'success');
+      }
+    }
+
+    return data;
+  } catch (err) {
+    console.warn('Failed to check patch repo versions:', err);
+    if (lastCheckedEl) {
+      lastCheckedEl.textContent = `Upstream check failed: ${err.message || 'Network error'}`;
+    }
+    if (force) {
+      showToast(`Failed to check repo versions: ${err.message || 'Network error'}`, 'error');
+    }
+  } finally {
+    state.repoVersionsLoading = false;
+    if (force && checkBtn) {
+      setTimeout(() => {
+        checkBtn.disabled = false;
+        if (checkIcon) checkIcon.style.animation = '';
+      }, 500);
+    } else if (state.activeTab === 'repos') {
+      renderGlobalRepos();
+    }
+  }
+}
+
+async function downloadSingleRepoUpdate(repoUrl, channel) {
+  if (!repoUrl || !channel) return;
+  const key = `${repoUrl}::${channel}`;
+  if (state.downloadingRepoKeys.has(key) || state.updatingAllRepos) return;
+
+  state.downloadingRepoKeys.add(key);
+  renderGlobalRepos();
+
+  try {
+    const res = await fetch('/api/repos/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo_url: repoUrl, channel })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Download failed (HTTP ${res.status})`);
+    }
+    if (data.versions) {
+      state.repoVersions = data.versions;
+      updateRepoUpdateControls(data.versions);
+    }
+    const slug = cleanRepoSlug(repoUrl);
+    showToast(`Updated ${slug} (${channel}) to v${data.version}`, 'success');
+  } catch (err) {
+    showToast(err.message || 'Failed to download repository update', 'error');
+  } finally {
+    state.downloadingRepoKeys.delete(key);
+    renderGlobalRepos();
+  }
+}
+
+async function downloadAllRepoUpdates() {
+  if (state.updatingAllRepos) return;
+  state.updatingAllRepos = true;
+  updateRepoUpdateControls(state.repoVersions);
+  renderGlobalRepos();
+
+  try {
+    const res = await fetch('/api/repos/download-all', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Batch update failed (HTTP ${res.status})`);
+    }
+    if (data.versions) {
+      state.repoVersions = data.versions;
+    }
+    const updatedCount = Array.isArray(data.updated) ? data.updated.length : 0;
+    const failedCount = Array.isArray(data.failed) ? data.failed.length : 0;
+    if (failedCount > 0 && updatedCount > 0) {
+      showToast(`Updated ${updatedCount} repo bundle(s); ${failedCount} failed.`, 'warning');
+    } else if (failedCount > 0) {
+      showToast(`Failed to update ${failedCount} repo bundle(s).`, 'error');
+    } else if (updatedCount > 0) {
+      showToast(`Successfully updated ${updatedCount} patch repo bundle(s).`, 'success');
+    } else {
+      showToast('All cached patch repositories are already up to date.', 'info');
+    }
+  } catch (err) {
+    showToast(err.message || 'Failed to update repositories', 'error');
+  } finally {
+    state.updatingAllRepos = false;
+    updateRepoUpdateControls(state.repoVersions);
+    renderGlobalRepos();
+  }
+}
+
+function findRepoVersionInfo(repoUrl) {
+  const reposMap = state.repoVersions?.repos;
+  if (!reposMap || typeof reposMap !== 'object') return null;
+
+  if (reposMap[repoUrl]) return reposMap[repoUrl];
+  const targetSlug = cleanRepoSlug(repoUrl).toLowerCase();
+
+  for (const entry of Object.values(reposMap)) {
+    if (Array.isArray(entry.raw_urls) && entry.raw_urls.includes(repoUrl)) {
+      return entry;
+    }
+    if (entry.slug && entry.slug.toLowerCase() === targetSlug) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function formatRepoUpstreamDisplay(chData) {
+  if (!chData) return '';
+  if (chData.upstream_tag) return chData.upstream_tag;
+  if (chData.upstream_version) return `v${chData.upstream_version}`;
+  return '';
+}
+
+function renderRepoChannelRow(repoUrl, channelKey, label, chData, isActive, activeApps, hostLabel, repoError) {
+  const isLoading = !state.repoVersions && state.repoVersionsLoading;
+  const isDownloading = state.downloadingRepoKeys.has(`${repoUrl}::${channelKey}`) || (state.updatingAllRepos && chData?.status === 'update_available');
+  const diskVer = chData?.disk_version || null;
+  const diskText = diskVer ? `v${diskVer}` : 'Not cached';
+  const diskClass = diskVer ? 'repo-version-pill' : 'repo-version-pill is-muted';
+  const diskTitle = chData?.disk_filename
+    ? `Cached file: ${chData.disk_filename}`
+    : `No ${channelKey} bundle cached on disk yet`;
+
+  const upDisplay = formatRepoUpstreamDisplay(chData);
+  const relUrl = chData?.release_url;
+  const isSafeRelUrl = typeof relUrl === 'string' && (relUrl.startsWith('https://github.com/') || relUrl.startsWith('https://gitlab.com/'));
+
+  let upstreamHtml = '';
+  if (isLoading && !chData) {
+    upstreamHtml = `<span class="repo-version-pill is-muted">Checking...</span>`;
+  } else if (upDisplay) {
+    const sameNote = channelKey === 'pre-release' && chData?.is_prerelease === false ? ' (latest release)' : '';
+    const pubDate = chData?.published_at ? ` • Published ${new Date(chData.published_at).toLocaleDateString()}` : '';
+    const upTitle = `${hostLabel} release: ${upDisplay}${sameNote}${pubDate}`;
+    if (isSafeRelUrl) {
+      upstreamHtml = `<a href="${escapeHtml(relUrl)}" target="_blank" rel="noopener noreferrer" class="repo-version-pill" title="${escapeHtml(upTitle)}" onclick="event.stopPropagation()"><span>${escapeHtml(upDisplay)}</span><span class="material-symbols-rounded" style="font-size: 11px; opacity: 0.75;">open_in_new</span></a>`;
+    } else {
+      upstreamHtml = `<span class="repo-version-pill" title="${escapeHtml(upTitle)}">${escapeHtml(upDisplay)}</span>`;
+    }
+  } else if (repoError) {
+    upstreamHtml = `<span class="repo-version-pill is-muted" title="${escapeHtml(repoError)}">Unavailable</span>`;
+  } else {
+    upstreamHtml = `<span class="repo-version-pill is-muted">None</span>`;
+  }
+
+  let statusHtml = '';
+  const status = chData?.status;
+  if (status === 'update_available') {
+    if (isDownloading) {
+      statusHtml = `<button type="button" class="badge badge-warning repo-status-pill btn-repo-update" disabled title="Downloading ${escapeHtml(channelKey)} update..."><span class="material-symbols-rounded" style="font-size: 12px; animation: spin 0.8s linear infinite;">sync</span> Updating...</button>`;
+    } else {
+      statusHtml = `<button type="button" class="badge badge-warning repo-status-pill btn-repo-update" data-repo-url="${escapeHtml(repoUrl)}" data-repo-channel="${escapeHtml(channelKey)}" onclick="downloadSingleRepoUpdate(this.dataset.repoUrl, this.dataset.repoChannel)" title="Download latest ${escapeHtml(channelKey)} bundle from ${escapeHtml(hostLabel)}"><span class="material-symbols-rounded" style="font-size: 12px;">arrow_upward</span> Update</button>`;
+    }
+  } else if (status === 'up_to_date') {
+    statusHtml = `<span class="badge badge-success repo-status-pill" title="On-disk bundle matches latest ${escapeHtml(hostLabel)} release"><span class="material-symbols-rounded" style="font-size: 12px;">check</span> Up to date</span>`;
+  } else if (status === 'not_cached') {
+    statusHtml = `<span class="badge badge-neutral repo-status-pill" title="Not downloaded to local patch cache yet">Not cached</span>`;
+  } else if (status === 'error') {
+    statusHtml = `<span class="badge badge-danger repo-status-pill" title="${escapeHtml(repoError || 'Check failed')}">Error</span>`;
+  }
+
+  const appsTitle = activeApps.length > 0 ? `Used by: ${activeApps.join(', ')}` : '';
+  const inUseBadge = isActive
+    ? `<span class="repo-channel-inuse" title="${escapeHtml(appsTitle)}">In use${activeApps.length > 1 ? ` (${activeApps.length})` : ''}</span>`
+    : '';
+
+  return `
+    <div class="repo-channel-row ${isActive ? 'is-active-channel' : ''}">
+      <div class="repo-channel-label-group">
+        <span class="repo-channel-name">${escapeHtml(label)}</span>
+        ${inUseBadge}
+      </div>
+      <div class="repo-versions-compare">
+        <span class="repo-ver-pair">
+          <span class="repo-ver-label">Disk:</span>
+          <span class="${diskClass}" title="${escapeHtml(diskTitle)}">${escapeHtml(diskText)}</span>
+        </span>
+        <span class="repo-ver-pair">
+          <span class="repo-ver-label">${escapeHtml(hostLabel)}:</span>
+          ${upstreamHtml}
+        </span>
+        ${statusHtml}
+      </div>
+    </div>
+  `;
+}
+
 function renderGlobalRepos() {
   const container = document.getElementById('repos-container');
   if (!container) return;
@@ -1806,23 +2519,62 @@ function renderGlobalRepos() {
   container.innerHTML = repos.map(repo => {
     const slug = cleanRepoSlug(repo);
     const isGitLab = repo.includes('gitlab.com');
+    const hostLabel = isGitLab ? 'GitLab' : 'GitHub';
     const repoUrl = formatRepoUrl(isGitLab ? 'gitlab' : 'github', repo);
+    const versionInfo = findRepoVersionInfo(repo);
+    const activeChannels = versionInfo?.active_channels || [];
+    const appsByChannel = versionInfo?.apps_by_channel || {};
+    const channelsMap = versionInfo?.channels || {};
+    const repoErr = versionInfo?.error || null;
+    const downloadRepoUrl = versionInfo?.url || repo;
+
+    const latestRow = renderRepoChannelRow(
+      downloadRepoUrl,
+      'latest',
+      'Stable',
+      channelsMap['latest'],
+      activeChannels.includes('latest'),
+      appsByChannel['latest'] || [],
+      hostLabel,
+      repoErr
+    );
+    const preRow = renderRepoChannelRow(
+      downloadRepoUrl,
+      'pre-release',
+      'Pre-release',
+      channelsMap['pre-release'],
+      activeChannels.includes('pre-release'),
+      appsByChannel['pre-release'] || [],
+      hostLabel,
+      repoErr
+    );
+
+    const errorBanner = repoErr
+      ? `<div class="repo-card-error"><span class="material-symbols-rounded" style="font-size: 14px; flex-shrink: 0; margin-top: 1px;">warning</span><span>${escapeHtml(repoErr)}</span></div>`
+      : '';
 
     return `
-      <div class="stat-card" style="padding: 16px; align-items: center;">
-        <div class="stat-icon-wrap" style="width: 38px; height: 38px;">
-          <span class="material-symbols-rounded">${isGitLab ? 'code' : 'hub'}</span>
+      <div class="stat-card repo-card">
+        <div class="repo-card-header">
+          <div class="stat-icon-wrap" style="width: 38px; height: 38px;">
+            <span class="material-symbols-rounded">${isGitLab ? 'code' : 'hub'}</span>
+          </div>
+          <div class="stat-info" style="min-width: 0;">
+            <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" class="repo-card-title-link" title="${escapeHtml(repoUrl)}" onclick="event.stopPropagation()">
+              <span>${escapeHtml(slug)}</span>
+              <span class="material-symbols-rounded" style="font-size: 14px; opacity: 0.7;">open_in_new</span>
+            </a>
+            <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" class="repo-card-url-link" title="${escapeHtml(repoUrl)}" onclick="event.stopPropagation()">${escapeHtml(repo)}</a>
+          </div>
+          <button onclick="deleteGlobalRepo('${escapeHtml(repo)}')" class="btn btn-danger btn-sm btn-icon-only" title="Delete repository">
+            <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+          </button>
         </div>
-        <div class="stat-info" style="min-width: 0;">
-          <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" style="font-weight: 600; font-size: 0.9375rem; color: var(--text-main); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px;" title="${escapeHtml(repoUrl)}" onclick="event.stopPropagation()">
-            <span>${escapeHtml(slug)}</span>
-            <span class="material-symbols-rounded" style="font-size: 14px; opacity: 0.7;">open_in_new</span>
-          </a>
-          <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" style="font-size: 0.75rem; color: var(--text-dim); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block;" title="${escapeHtml(repoUrl)}" onclick="event.stopPropagation()">${escapeHtml(repo)}</a>
+        <div class="repo-channels-list">
+          ${latestRow}
+          ${preRow}
         </div>
-        <button onclick="deleteGlobalRepo('${escapeHtml(repo)}')" class="btn btn-danger btn-sm btn-icon-only" title="Delete repository">
-          <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
-        </button>
+        ${errorBanner}
       </div>
     `;
   }).join('');
@@ -1843,14 +2595,30 @@ async function promptAddGlobalRepo() {
       throw new Error(err.detail || 'Failed to add repo');
     }
     showToast('Repository added to config.yaml', 'success');
-    loadConfig();
+    await loadConfig();
+    checkRepoVersions(false);
   } catch (e) {
     showToast(e.message, 'error');
   }
 }
 
 async function deleteGlobalRepo(repoUrl) {
-  if (!confirm(`Are you sure you want to remove repository:\n${repoUrl}?`)) return;
+  const normalizeUrl = (u) => String(u || '').trim().replace(/\/+$/, '');
+  const target = normalizeUrl(repoUrl);
+  const affectedApps = (state.configuredApps || []).filter(pkg =>
+    (pkg.repos || []).some(r => normalizeUrl(r) === target)
+  );
+
+  let confirmMsg = `Are you sure you want to remove repository:\n${repoUrl}?`;
+  if (affectedApps.length > 0) {
+    const appLines = affectedApps.map(pkg => {
+      const name = pkg.package_name || pkg.package;
+      return pkg.enabled === false ? `• ${name} (disabled)` : `• ${name}`;
+    });
+    confirmMsg += `\n\nThis will also remove it from ${affectedApps.length} configured app(s):\n${appLines.join('\n')}`;
+  }
+
+  if (!confirm(confirmMsg)) return;
 
   try {
     const res = await fetch('/api/config/repos', {
@@ -1858,9 +2626,17 @@ async function deleteGlobalRepo(repoUrl) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ repo_url: repoUrl })
     });
-    if (!res.ok) throw new Error('Failed to delete repo');
+    if (!res.ok) {
+      let detail = 'Failed to delete repo';
+      try {
+        const err = await res.json();
+        if (err && err.detail) detail = err.detail;
+      } catch (_) {}
+      throw new Error(detail);
+    }
     showToast('Repository removed', 'success');
-    loadConfig();
+    await loadConfig();
+    checkRepoVersions(false);
   } catch (e) {
     showToast(e.message, 'error');
   }
@@ -1908,7 +2684,10 @@ function renderSettings(settings) {
 
   // 1. System & Build Configuration
   const selArch = document.getElementById('setting-arch');
-  if (selArch && sys.architecture) selArch.value = sys.architecture;
+  if (selArch && sys.architecture) {
+    selArch.value = sys.architecture;
+    state.systemArch = sys.architecture;
+  }
 
   const inpTz = document.getElementById('setting-timezone');
   if (inpTz && sys.timezone !== undefined) inpTz.value = sys.timezone || 'UTC';
@@ -2535,22 +3314,254 @@ async function saveEmailWizard() {
 }
 
 // ---------------------------------------------------------------------------
-// App Deletion
+// App Deletion Modal & Selective Artifact Cleanup
 // ---------------------------------------------------------------------------
-async function deleteConfigApp(pkg) {
-  if (!confirm(`Remove ${pkg} from config.yaml?`)) return;
+const deleteAppModalState = {
+  pkg: '',
+  isDeleting: false,
+  pipelineRunning: false,
+};
+
+function initDeleteAppModalListeners() {
+  const modal = document.getElementById('modal-delete-app');
+  document.getElementById('btn-delete-modal-close-x')?.addEventListener('click', closeDeleteAppModal);
+  document.getElementById('btn-delete-cancel')?.addEventListener('click', closeDeleteAppModal);
+  document.getElementById('btn-delete-confirm')?.addEventListener('click', confirmDeleteApp);
+  ['del-opt-config', 'del-opt-patched', 'del-opt-original', 'del-opt-options'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', () => {
+      setDeleteControlsLocked(deleteAppModalState.isDeleting);
+    });
+  });
+  modal?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-delete-app' && !deleteAppModalState.isDeleting) {
+      closeDeleteAppModal();
+    }
+  });
+}
+
+function hasAnyDeleteTargetSelected() {
+  return ['del-opt-config', 'del-opt-patched', 'del-opt-original', 'del-opt-options'].some((id) => {
+    const cb = document.getElementById(id);
+    return Boolean(cb && !cb.disabled && cb.checked);
+  });
+}
+
+function setDeleteConfigOptionState(configSection) {
+  const cb = document.getElementById('del-opt-config');
+  const meta = document.getElementById('del-meta-config');
+  const row = document.getElementById('del-row-config');
+  if (!cb || !meta) return;
+
+  const isConfigured = configSection ? Boolean(configSection.exists) : true;
+  const hasRunState = Boolean(configSection?.has_run_state);
+
+  cb.disabled = !isConfigured;
+  cb.checked = isConfigured;
+  if (row) {
+    row.style.opacity = isConfigured ? '1' : '0.55';
+    row.style.cursor = isConfigured ? 'pointer' : 'not-allowed';
+  }
+
+  if (!isConfigured) {
+    meta.textContent = 'Not in config';
+  } else if (hasRunState) {
+    meta.textContent = 'Configured + logs';
+  } else {
+    meta.textContent = 'Configured';
+  }
+}
+
+function setDeleteOptionState(checkboxId, metaId, rowId, section, defaultChecked) {
+  const cb = document.getElementById(checkboxId);
+  const meta = document.getElementById(metaId);
+  const row = document.getElementById(rowId);
+  if (!cb || !meta) return;
+
+  const exists = Boolean(section && section.exists);
+  const count = Number(section?.file_count || 0);
+  const inRegistry = Boolean(section?.in_registry);
+  const hasContent = exists || inRegistry;
+
+  cb.disabled = !hasContent;
+  cb.checked = hasContent ? defaultChecked : false;
+  if (row) {
+    row.style.opacity = hasContent ? '1' : '0.55';
+    row.style.cursor = hasContent ? 'pointer' : 'not-allowed';
+  }
+
+  if (!hasContent) {
+    meta.textContent = 'None on disk';
+  } else if (count === 0 && inRegistry) {
+    meta.textContent = 'In feed only';
+  } else if (count === 0) {
+    meta.textContent = 'Empty folder';
+  } else {
+    meta.textContent = `${count} file${count === 1 ? '' : 's'} · ${section.formatted_size || '0 B'}`;
+  }
+}
+
+function showDeleteError(msg) {
+  const box = document.getElementById('delete-error-box');
+  const text = document.getElementById('delete-error-text');
+  if (!box || !text) return;
+  if (!msg) {
+    box.classList.add('hidden');
+    text.textContent = '';
+  } else {
+    text.textContent = msg;
+    box.classList.remove('hidden');
+  }
+}
+
+function setDeleteControlsLocked(locked) {
+  deleteAppModalState.isDeleting = locked;
+  const closeX = document.getElementById('btn-delete-modal-close-x');
+  const cancelBtn = document.getElementById('btn-delete-cancel');
+  const confirmBtn = document.getElementById('btn-delete-confirm');
+  if (closeX) closeX.disabled = locked;
+  if (cancelBtn) cancelBtn.disabled = locked;
+  if (confirmBtn) {
+    confirmBtn.disabled = locked || deleteAppModalState.pipelineRunning || !hasAnyDeleteTargetSelected();
+    confirmBtn.innerHTML = locked
+      ? `<span class="material-symbols-rounded" style="font-size: 16px; animation: spin 1s infinite linear;">sync</span><span>Deleting...</span>`
+      : `<span class="material-symbols-rounded" style="font-size: 16px;">delete</span><span>Delete Selected</span>`;
+  }
+}
+
+function closeDeleteAppModal() {
+  if (deleteAppModalState.isDeleting) return;
+  document.getElementById('modal-delete-app')?.classList.remove('open');
+}
+
+async function openDeleteAppModal(pkg) {
+  const modal = document.getElementById('modal-delete-app');
+  if (!modal) return;
+
+  const catalogItem = (typeof morpheCatalogData !== 'undefined' && morpheCatalogData && morpheCatalogData[pkg])
+    ? morpheCatalogData[pkg]
+    : null;
+  const friendlyName = catalogItem?.name || getFallbackAppName(pkg);
+
+  deleteAppModalState.pkg = pkg;
+  deleteAppModalState.isDeleting = false;
+  deleteAppModalState.pipelineRunning = false;
+
+  const titleEl = document.getElementById('delete-modal-app-name');
+  const pkgEl = document.getElementById('delete-modal-pkg-name');
+  const inlineEl = document.getElementById('delete-modal-pkg-inline');
+  const warnEl = document.getElementById('delete-pipeline-warning');
+
+  if (titleEl) titleEl.textContent = `Remove ${friendlyName}`;
+  if (pkgEl) pkgEl.textContent = pkg;
+  if (inlineEl) inlineEl.textContent = friendlyName || pkg;
+  if (warnEl) warnEl.classList.add('hidden');
+  showDeleteError('');
+
+  // Reset placeholders while loading artifact sizes
+  [
+    ['del-opt-config', 'del-meta-config', 'del-row-config', true],
+    ['del-opt-patched', 'del-meta-patched', 'del-row-patched', true],
+    ['del-opt-original', 'del-meta-original', 'del-row-original', true],
+    ['del-opt-options', 'del-meta-options', 'del-row-options', false],
+  ].forEach(([cbId, metaId, rowId, checked]) => {
+    const cb = document.getElementById(cbId);
+    const meta = document.getElementById(metaId);
+    const row = document.getElementById(rowId);
+    if (cb) {
+      cb.disabled = true;
+      cb.checked = checked;
+    }
+    if (meta) meta.textContent = 'Checking...';
+    if (row) {
+      row.style.opacity = '1';
+      row.style.cursor = 'pointer';
+    }
+  });
+
+  setDeleteControlsLocked(false);
+  modal.classList.add('open');
+
+  try {
+    const res = await fetch(`/api/config/app/${encodeURIComponent(pkg)}/artifacts`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (deleteAppModalState.pkg !== pkg) return;
+
+    deleteAppModalState.pipelineRunning = Boolean(data.pipeline_running);
+    if (warnEl) warnEl.classList.toggle('hidden', !deleteAppModalState.pipelineRunning);
+
+    setDeleteConfigOptionState(data.config);
+    setDeleteOptionState('del-opt-patched', 'del-meta-patched', 'del-row-patched', data.patched, true);
+    setDeleteOptionState('del-opt-original', 'del-meta-original', 'del-row-original', data.original, true);
+    setDeleteOptionState('del-opt-options', 'del-meta-options', 'del-row-options', data.options, false);
+    setDeleteControlsLocked(false);
+  } catch (e) {
+    if (deleteAppModalState.pkg !== pkg) return;
+    ['del-meta-config', 'del-meta-patched', 'del-meta-original', 'del-meta-options'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = 'Unknown';
+    });
+    ['del-opt-config', 'del-opt-patched', 'del-opt-original', 'del-opt-options'].forEach((id) => {
+      const cb = document.getElementById(id);
+      if (cb) cb.disabled = false;
+    });
+    setDeleteControlsLocked(false);
+  }
+}
+
+async function confirmDeleteApp() {
+  const pkg = deleteAppModalState.pkg;
+  if (!pkg || deleteAppModalState.isDeleting || deleteAppModalState.pipelineRunning) return;
+
+  const deleteConfig = Boolean(document.getElementById('del-opt-config')?.checked);
+  const deletePatched = Boolean(document.getElementById('del-opt-patched')?.checked);
+  const deleteOriginal = Boolean(document.getElementById('del-opt-original')?.checked);
+  const deleteOptions = Boolean(document.getElementById('del-opt-options')?.checked);
+
+  if (!deleteConfig && !deletePatched && !deleteOriginal && !deleteOptions) return;
+
+  showDeleteError('');
+  setDeleteControlsLocked(true);
 
   try {
     const res = await fetch(`/api/config/app/${encodeURIComponent(pkg)}`, {
       method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        delete_config: deleteConfig,
+        delete_patched: deletePatched,
+        delete_original: deleteOriginal,
+        delete_options: deleteOptions,
+      }),
     });
-    if (!res.ok) throw new Error('Deletion failed');
-    showToast(`Removed ${pkg}`, 'success');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Deletion failed (HTTP ${res.status})`);
+    }
+
+    setDeleteControlsLocked(false);
+    closeDeleteAppModal();
+
+    const freedMsg = data.freed_bytes > 0 ? ` (freed ${data.formatted_freed})` : '';
+    const actionPrefix = deleteConfig ? `Removed ${pkg}` : `Deleted selected data for ${pkg}`;
+    showToast(`${actionPrefix}${freedMsg}`, 'success');
+
     loadConfig();
     loadStatus();
+    if (deletePatched && state.activeTab === 'files') {
+      const currentPath = (state.currentFilesPath || '').replace(/^\/+|\/+$/g, '');
+      const insideDeleted = currentPath === pkg || currentPath.startsWith(`${pkg}/`);
+      loadFiles(insideDeleted ? '' : currentPath);
+    }
   } catch (e) {
+    setDeleteControlsLocked(false);
+    showDeleteError(e.message);
     showToast(`Error deleting app: ${e.message}`, 'error');
   }
+}
+
+async function deleteConfigApp(pkg) {
+  await openDeleteAppModal(pkg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2736,8 +3747,8 @@ async function stopRunningPipeline() {
   }
 }
 
-function appendTerminalLine(text) {
-  const output = document.getElementById('terminal-output');
+function appendTerminalLine(text, targetId = 'terminal-output') {
+  const output = document.getElementById(targetId);
   if (!output) return;
 
   const div = document.createElement('div');
@@ -2762,6 +3773,14 @@ function appendTerminalLine(text) {
     div.classList.add('log-warning');
   } else if (text.includes('[*]')) {
     div.classList.add('log-info');
+  } else if (/\b\[(ERROR|CRITICAL)\]/i.test(text)) {
+    div.classList.add('log-error');
+  } else if (/\b\[WARNING\]/i.test(text)) {
+    div.classList.add('log-warning');
+  } else if (/\b\[INFO\]/i.test(text)) {
+    div.classList.add('log-info');
+  } else if (/\b\[DEBUG\]/i.test(text)) {
+    div.classList.add('log-debug');
   }
 
   // Prominently highlight core patch milestones
@@ -2775,18 +3794,38 @@ function appendTerminalLine(text) {
   div.textContent = text;
   output.appendChild(div);
 
-  const autoScroll = document.getElementById('term-autoscroll')?.checked;
-  if (autoScroll) {
-    output.scrollTop = output.scrollHeight;
+  if (targetId === 'terminal-output') {
+    const autoScroll = document.getElementById('term-autoscroll')?.checked;
+    if (autoScroll) {
+      output.scrollTop = output.scrollHeight;
+    }
   }
 }
 
 function copyTerminalOutput() {
   const text = document.getElementById('terminal-output')?.innerText || '';
-  navigator.clipboard.writeText(text).then(() => {
-    showToast('Logs copied to clipboard');
-  });
+  copyToClipboard(text, 'Logs copied to clipboard', 'Failed to copy logs');
 }
+
+async function copyDebugLog() {
+  try {
+    const res = await fetch('/api/run/debug-log');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data.available || !data.content) {
+      showToast('No debug log file found on disk yet.', 'warning');
+      return;
+    }
+    const label = data.filename ? `Copied debug log (${data.filename}, ${data.line_count} lines)` : 'Debug log copied to clipboard';
+    copyToClipboard(data.content, label, 'Failed to copy debug log');
+  } catch (err) {
+    showToast(`Could not load debug log: ${err.message}`, 'error');
+  }
+}
+
+let lastRunLogLoaded = false;
+let lastRunHasDebugLog = false;
+let lastRunDebugLogFile = null;
 
 async function openLastRunLogModal() {
   // If pipeline is actively running, open live terminal and connect SSE
@@ -2795,95 +3834,499 @@ async function openLastRunLogModal() {
     return;
   }
 
-  openTerminalModal();
-  const stopBtn = document.getElementById('btn-term-stop');
-  if (stopBtn) {
-    stopBtn.style.display = 'none';
-  }
-  setTerminalReportVisible(true);
-  const triggerBadge = document.getElementById('term-trigger-badge');
-  if (triggerBadge) {
-    triggerBadge.style.display = 'none';
-  }
-  const output = document.getElementById('terminal-output');
-  const badge = document.getElementById('term-status-badge');
-  const elapsedEl = document.getElementById('term-time-elapsed');
-  clearInterval(state.streamTimerInterval);
+  await openLastRunSummaryModal();
+}
 
-  if (badge) {
-    badge.className = 'badge badge-pulse badge-info';
-    badge.textContent = 'Loading Log...';
+function closeLastRunSummaryModal() {
+  document.getElementById('modal-last-run-summary')?.classList.remove('open');
+}
+
+function updateLastRunLogActionButtons(tabName) {
+  const isLogs = tabName === 'logs';
+  document.getElementById('btn-lrs-copy-log')?.classList.toggle('hidden', !isLogs);
+  const debugBtn = document.getElementById('btn-lrs-copy-debug-log');
+  if (debugBtn) {
+    debugBtn.classList.toggle('hidden', !(isLogs && lastRunHasDebugLog));
+    if (lastRunDebugLogFile) {
+      debugBtn.title = `Copy detailed debug log (${lastRunDebugLogFile})`;
+    }
   }
-  if (output) {
-    output.innerHTML = '<div class="terminal-line log-info">[*] Fetching execution log of the last run...</div>';
+}
+
+function switchLastRunSummaryTab(tabName) {
+  document.querySelectorAll('#modal-last-run-summary .modal-tab-item').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.lrsTab === tabName);
+  });
+  document.getElementById('lrs-tab-content-summary')?.classList.toggle('hidden', tabName !== 'summary');
+  document.getElementById('lrs-tab-content-logs')?.classList.toggle('hidden', tabName !== 'logs');
+  updateLastRunLogActionButtons(tabName);
+
+  if (tabName === 'logs' && !lastRunLogLoaded) {
+    loadLastRunRawLogsIntoSummaryModal();
   }
+}
+
+function toggleLastRunAppCard(btnOrEl) {
+  const card = btnOrEl?.closest?.('.lrs-app-card');
+  if (!card) return;
+  const isOpen = card.classList.toggle('open');
+  const summaryBtn = card.querySelector('.lrs-app-summary');
+  if (summaryBtn) summaryBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+}
+
+function setAllLastRunAppsExpanded(expand) {
+  document.querySelectorAll('#modal-last-run-summary .lrs-app-card').forEach(card => {
+    card.classList.toggle('open', expand);
+    const summaryBtn = card.querySelector('.lrs-app-summary');
+    if (summaryBtn) summaryBtn.setAttribute('aria-expanded', expand ? 'true' : 'false');
+    card.querySelectorAll('.lrs-sub-dropdown').forEach(det => {
+      det.open = expand;
+    });
+  });
+}
+
+function renderLastRunAppIcon(pkg, cleanName, iconUrl) {
+  const resolvedIcon = iconUrl || (typeof morpheCatalogData !== 'undefined' && morpheCatalogData?.[pkg]?.icon_url) || '';
+  const displayName = cleanName || getAppDisplayName(pkg);
+  if (resolvedIcon) {
+    return `<img src="${escapeHtml(resolvedIcon)}" alt="" class="lrs-app-icon" loading="lazy" onerror="this.style.display='none'">`;
+  }
+  const letter = (displayName || pkg || '?').charAt(0).toUpperCase();
+  return `<div class="lrs-app-icon-fallback">${escapeHtml(letter)}</div>`;
+}
+
+function renderLastRunReposDropdown(repos, openByDefault = true) {
+  const list = Array.isArray(repos) ? repos : [];
+  const appliedCount = list.filter(r => r.applied).length;
+  const label = appliedCount > 0 && appliedCount < list.length
+    ? `Repositories (${appliedCount} Applied / ${list.length} Scanned)`
+    : `Repositories (${list.length})`;
+
+  const rowsHtml = list.length === 0
+    ? `<div style="font-size: 0.78rem; color: var(--text-dim);">No repository details recorded.</div>`
+    : list.map(r => {
+        const repoUrl = formatRepoUrl(r.url || r.slug);
+        const slug = r.slug || cleanRepoSlug(r.url) || 'Repository';
+        const channel = r.channel || 'latest';
+        const verTag = r.version
+          ? `<span class="badge badge-secondary lrs-repo-ver" title="Patch bundle v${escapeHtml(r.version)}">v${escapeHtml(r.version)}</span>`
+          : `<span class="lrs-repo-ver-empty">—</span>`;
+        const chTag = `<span class="badge ${channel === 'pre-release' ? 'badge-warning' : 'badge-info'} lrs-repo-ch">${escapeHtml(channel)}</span>`;
+        const statusTag = r.applied
+          ? `<span class="badge badge-success lrs-repo-status"><span class="material-symbols-rounded" style="font-size: 12px;">check_circle</span> Applied</span>`
+          : `<span class="badge badge-secondary lrs-repo-status" title="Scanned during this run, not applied in final build"><span class="material-symbols-rounded" style="font-size: 12px;">remove_circle_outline</span> Not Applied</span>`;
+        return `
+          <div class="lrs-repo-row">
+            <a href="${escapeHtml(repoUrl)}" target="_blank" rel="noopener noreferrer" class="lrs-repo-link" onclick="event.stopPropagation()">
+              <span class="material-symbols-rounded" style="font-size: 15px; flex-shrink: 0;">source</span>
+              <span class="lrs-repo-slug">${escapeHtml(slug)}</span>
+            </a>
+            <div class="lrs-repo-meta">
+              ${verTag}
+              ${chTag}
+              ${statusTag}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+  return `
+    <details class="lrs-sub-dropdown"${openByDefault ? ' open' : ''}>
+      <summary>
+        <span>${escapeHtml(label)}</span>
+        <span class="material-symbols-rounded lrs-sub-chevron">expand_more</span>
+      </summary>
+      <div class="lrs-sub-body">${rowsHtml}</div>
+    </details>
+  `;
+}
+
+function renderLastRunPatchesDropdown(patches, openByDefault = true) {
+  const list = Array.isArray(patches) ? patches : [];
+  const rowsHtml = list.length === 0
+    ? `<div style="font-size: 0.78rem; color: var(--text-dim);">No applied patch names recorded in patched.json or result.json.</div>`
+    : list.map(p => {
+        const name = p.name || 'Patch';
+        const ownerChip = p.owner ? formatPatchOwnerChip(p.owner) : '';
+        const aliasHtml = p.alias && p.alias.toLowerCase() !== name.toLowerCase()
+          ? `<span style="font-size: 0.72rem; color: var(--text-dim);">(alias: ${escapeHtml(p.alias)})</span>`
+          : '';
+        let optsHtml = '';
+        if (Array.isArray(p.options) && p.options.length > 0) {
+          optsHtml = formatPatchOptions(p.options);
+        } else if (p.options && typeof p.options === 'object') {
+          const pairs = Object.entries(p.options).map(([k, v]) => ({ key: k, value: v }));
+          optsHtml = formatPatchOptions(pairs);
+        }
+        return `
+          <div class="lrs-patch-row">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <span class="material-symbols-rounded" style="font-size: 14px; color: var(--color-success); flex-shrink: 0;">check</span>
+              <span style="font-weight: 500; color: var(--text-main);">${escapeHtml(name)}</span>
+              ${aliasHtml}
+              ${optsHtml}
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              ${ownerChip}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+  return `
+    <details class="lrs-sub-dropdown"${openByDefault ? ' open' : ''}>
+      <summary>
+        <span>Applied Patches (${list.length})</span>
+        <span class="material-symbols-rounded lrs-sub-chevron">expand_more</span>
+      </summary>
+      <div class="lrs-sub-body">${rowsHtml}</div>
+    </details>
+  `;
+}
+
+function renderLastRunAttemptsDropdown(attempts, openByDefault = false) {
+  const list = Array.isArray(attempts) ? attempts : [];
+  if (list.length === 0) return '';
+  const cardsHtml = list.map((att, idx) => renderAttemptCard(att, idx, list.length, null)).join('');
+  return `
+    <details class="lrs-sub-dropdown"${openByDefault ? ' open' : ''}>
+      <summary>
+        <span>Attempt History (${list.length})</span>
+        <span class="material-symbols-rounded lrs-sub-chevron">expand_more</span>
+      </summary>
+      <div class="lrs-sub-body">${cardsHtml}</div>
+    </details>
+  `;
+}
+
+function renderLastRunPatchedCard(app, expandedByDefault = false) {
+  const displayName = app.clean_name || getAppDisplayName(app.package);
+  const iconHtml = renderLastRunAppIcon(app.package, displayName, app.icon_url);
+  const appliedRepoCount = (app.repos || []).filter(r => r.applied).length;
+  const totalRepoCount = (app.repos || []).length;
+  const patchCount = (app.applied_patches || []).length;
+  const stratPill = `Strategy ${app.strategy || 1} • Attempt ${app.attempt || 1}`;
+  const repoSummary = totalRepoCount > 0 ? `${appliedRepoCount}/${totalRepoCount} repos` : '0 repos';
+  const openClass = expandedByDefault ? ' open' : '';
+
+  const shaShort = app.sha256 ? `${app.sha256.slice(0, 12)}…` : null;
+  const downloadBtn = app.download_url
+    ? `<a href="${escapeHtml(app.download_url)}" download class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 3px 9px;" onclick="event.stopPropagation()"><span class="material-symbols-rounded" style="font-size: 14px;">download</span><span>Download APK</span></a>`
+    : '';
+  const resultBtn = app.result_json_url
+    ? `<button type="button" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 3px 9px;" onclick="event.stopPropagation(); viewResultJson('${escapeHtml(app.result_json_url)}', 'result.json', '${escapeHtml(`${app.package}/${app.version}`)}')"><span class="material-symbols-rounded" style="font-size: 14px;">data_object</span><span>result.json</span></button>`
+    : '';
+
+  return `
+    <div class="lrs-app-card lrs-app-success${openClass}">
+      <button type="button" class="lrs-app-summary" aria-expanded="${expandedByDefault ? 'true' : 'false'}" onclick="toggleLastRunAppCard(this)">
+        <div class="lrs-app-identity">
+          ${iconHtml}
+          <div class="lrs-app-titles">
+            <div class="lrs-app-name-row">
+              <span class="lrs-app-name">${escapeHtml(displayName)}</span>
+              <span class="badge-version">v${escapeHtml(app.version || 'latest')}</span>
+              <span class="badge badge-secondary" style="font-size: 0.6875rem;">${escapeHtml(app.arch || 'arm64-v8a')}</span>
+            </div>
+            <div class="lrs-app-pkg">${escapeHtml(app.package)}</div>
+          </div>
+        </div>
+        <div class="lrs-app-right">
+          <span class="badge-attempt-count">${escapeHtml(stratPill)}</span>
+          <span class="badge badge-success" style="font-size: 0.72rem;">✓ ${patchCount} ${patchCount === 1 ? 'patch' : 'patches'} • ${escapeHtml(repoSummary)}</span>
+          <span class="material-symbols-rounded lrs-app-chevron">expand_more</span>
+        </div>
+      </button>
+      <div class="lrs-app-body">
+        ${renderLastRunReposDropdown(app.repos, true)}
+        ${renderLastRunPatchesDropdown(app.applied_patches, true)}
+        ${renderLastRunAttemptsDropdown(app.attempts, (app.attempts || []).length > 1)}
+        <div class="lrs-artifact-bar">
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-family: var(--font-mono);">
+            ${app.file_size ? `<span>Size: <strong style="color: var(--text-main);">${escapeHtml(app.file_size)}</strong></span>` : ''}
+            ${shaShort ? `<span title="${escapeHtml(app.sha256)}">SHA-256: <strong style="color: var(--text-main);">${escapeHtml(shaShort)}</strong></span>` : ''}
+            ${app.morphe_desktop_version ? `<span>Morphe: <strong style="color: var(--text-main);">v${escapeHtml(app.morphe_desktop_version)}</strong></span>` : ''}
+          </div>
+          <div style="display: flex; gap: 6px; align-items: center;">
+            ${resultBtn}
+            ${downloadBtn}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderLastRunFailedCard(app, expandedByDefault = false) {
+  const displayName = app.clean_name || getAppDisplayName(app.package);
+  const iconHtml = renderLastRunAppIcon(app.package, displayName, app.icon_url);
+  const attCount = (app.attempts || []).length;
+  const targets = (app.target_versions || []).map(v => `v${escapeHtml(v)}`).join(', ');
+  const openClass = expandedByDefault ? ' open' : '';
+
+  return `
+    <div class="lrs-app-card lrs-app-failed${openClass}">
+      <button type="button" class="lrs-app-summary" aria-expanded="${expandedByDefault ? 'true' : 'false'}" onclick="toggleLastRunAppCard(this)">
+        <div class="lrs-app-identity">
+          ${iconHtml}
+          <div class="lrs-app-titles">
+            <div class="lrs-app-name-row">
+              <span class="lrs-app-name">${escapeHtml(displayName)}</span>
+              ${targets ? `<span class="badge-version" title="Target version(s)">${targets}</span>` : ''}
+              <span class="badge badge-secondary" style="font-size: 0.6875rem;">${escapeHtml(app.arch || 'arm64-v8a')}</span>
+            </div>
+            <div class="lrs-app-pkg">${escapeHtml(app.package)}</div>
+          </div>
+        </div>
+        <div class="lrs-app-right">
+          <span class="badge badge-danger" style="font-size: 0.72rem;">Failed • ${attCount} ${attCount === 1 ? 'attempt' : 'attempts'}</span>
+          <span class="material-symbols-rounded lrs-app-chevron">expand_more</span>
+        </div>
+      </button>
+      <div class="lrs-app-body">
+        ${renderLastRunReposDropdown(app.repos, false)}
+        ${renderLastRunAttemptsDropdown(app.attempts, true)}
+      </div>
+    </div>
+  `;
+}
+
+async function openLastRunSummaryModal() {
+  const modal = document.getElementById('modal-last-run-summary');
+  if (!modal) return;
+
+  lastRunLogLoaded = false;
+  const logContainer = document.getElementById('lrs-terminal-output');
+  if (logContainer) {
+    logContainer.innerHTML = '<div class="terminal-line log-info">[*] Fetching execution log...</div>';
+  }
+
+  modal.classList.add('open');
+  switchLastRunSummaryTab('summary');
+
+  const statusBadge = document.getElementById('lrs-status-badge');
+  const triggerBadge = document.getElementById('lrs-trigger-badge');
+  const htmlReportBtn = document.getElementById('btn-lrs-html-report');
+  const noticeBanner = document.getElementById('lrs-notice-banner');
+  const controlsBar = document.getElementById('lrs-controls-bar');
+  const failedSection = document.getElementById('lrs-failed-section');
+  const patchedSection = document.getElementById('lrs-patched-section');
+  const footerMeta = document.getElementById('lrs-footer-meta');
+
+  if (statusBadge) {
+    statusBadge.className = 'badge badge-pulse badge-info';
+    statusBadge.textContent = 'Loading...';
+  }
+  if (triggerBadge) triggerBadge.style.display = 'none';
+  if (htmlReportBtn) htmlReportBtn.style.display = 'none';
+  if (noticeBanner) {
+    noticeBanner.className = 'hidden lrs-notice-banner';
+    noticeBanner.innerHTML = '';
+  }
+  if (controlsBar) controlsBar.classList.add('hidden');
+  if (failedSection) failedSection.classList.add('hidden');
+  if (patchedSection) patchedSection.classList.add('hidden');
+
+  try {
+    const res = await fetch('/api/run/summary');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+
+    const runInfo = data.run_info || state.status?.last_run || {};
+    const outcome = runInfo.outcome || runInfo.status || 'unknown';
+    const counts = data.counts || { patched: 0, failed: 0, total_attempts: 0 };
+
+    if (statusBadge) {
+      if (outcome === 'success') {
+        statusBadge.className = 'badge badge-success';
+        statusBadge.textContent = 'Completed';
+      } else if (outcome === 'partial') {
+        statusBadge.className = 'badge badge-warning';
+        statusBadge.textContent = 'Partial Pass';
+      } else if (outcome === 'up_to_date') {
+        statusBadge.className = 'badge badge-success';
+        statusBadge.textContent = 'Up to Date';
+      } else if (outcome === 'stopped') {
+        statusBadge.className = 'badge badge-warning';
+        statusBadge.textContent = 'Stopped';
+      } else if (outcome === 'failed') {
+        statusBadge.className = 'badge badge-danger';
+        statusBadge.textContent = 'Failed';
+      } else {
+        statusBadge.className = 'badge badge-secondary';
+        statusBadge.textContent = data.has_run ? String(outcome) : 'No Runs';
+      }
+    }
+
+    if (triggerBadge && data.has_run && (runInfo.source || runInfo.package)) {
+      const triggerInfo = getRunTriggerInfo(runInfo);
+      triggerBadge.className = 'badge badge-warning';
+      triggerBadge.textContent = runInfo.source === 'cli' ? 'Trigger: CLI' : triggerInfo.consoleBadgeText;
+      triggerBadge.style.display = 'inline-flex';
+    }
+
+    if (htmlReportBtn) {
+      htmlReportBtn.style.display = data.has_html_report ? 'inline-flex' : 'none';
+    }
+    lastRunHasDebugLog = Boolean(data.has_debug_log);
+    lastRunDebugLogFile = data.debug_log_file || null;
+    const activeTab = document.querySelector('#modal-last-run-summary .modal-tab-item.active')?.dataset?.lrsTab || 'summary';
+    updateLastRunLogActionButtons(activeTab);
+
+    const patchedEl = document.getElementById('lrs-count-patched');
+    const failedEl = document.getElementById('lrs-count-failed');
+    const attemptsEl = document.getElementById('lrs-count-attempts');
+    const durationEl = document.getElementById('lrs-duration-val');
+    const finishedSubEl = document.getElementById('lrs-finished-sub');
+
+    if (patchedEl) patchedEl.textContent = data.report_available ? String(counts.patched ?? 0) : '—';
+    if (failedEl) {
+      failedEl.textContent = data.report_available ? String(counts.failed ?? 0) : '—';
+      failedEl.style.color = (counts.failed > 0) ? 'var(--color-danger)' : 'var(--text-dim)';
+    }
+    if (attemptsEl) attemptsEl.textContent = data.report_available ? String(counts.total_attempts ?? 0) : '—';
+    if (durationEl) {
+      durationEl.textContent = runInfo.duration_formatted || formatDuration(runInfo.duration_seconds);
+    }
+    if (finishedSubEl) {
+      finishedSubEl.textContent = runInfo.finished_at_formatted || (runInfo.source ? `Source: ${runInfo.source}` : '');
+    }
+    if (footerMeta) {
+      footerMeta.textContent = runInfo.run_id ? `Run ID: ${runInfo.run_id}` : 'Last run summary';
+    }
+
+    if (!data.has_run) {
+      if (noticeBanner) {
+        noticeBanner.className = 'lrs-notice-banner';
+        noticeBanner.innerHTML = `
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span class="material-symbols-rounded" style="color: var(--primary-cyan);">info</span>
+            <span>No previous pipeline execution has been recorded yet. Click <strong>Run Now</strong> to start your first build.</span>
+          </div>
+        `;
+      }
+      return;
+    }
+
+    if (!data.report_available) {
+      if (noticeBanner) {
+        noticeBanner.className = 'lrs-notice-banner lrs-notice-warn';
+        noticeBanner.innerHTML = `
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span class="material-symbols-rounded" style="color: var(--color-warning);">warning</span>
+            <span>${escapeHtml(data.report_unavailable_reason || 'No structured build report was generated for this run.')}</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchLastRunSummaryTab('logs')">
+            <span class="material-symbols-rounded" style="font-size: 15px;">terminal</span>
+            <span>View Console Log</span>
+          </button>
+        `;
+      }
+      return;
+    }
+
+    const failedApps = data.failed_apps || [];
+    const patchedApps = data.patched_apps || [];
+
+    if (failedApps.length === 0 && patchedApps.length === 0) {
+      if (noticeBanner) {
+        noticeBanner.className = 'lrs-notice-banner';
+        noticeBanner.innerHTML = `
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span class="material-symbols-rounded" style="color: var(--color-success);">check_circle</span>
+            <span>All configured packages were already up to date — no new builds or patch attempts were needed.</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchLastRunSummaryTab('logs')">
+            <span class="material-symbols-rounded" style="font-size: 15px;">terminal</span>
+            <span>View Console Log</span>
+          </button>
+        `;
+      }
+      return;
+    }
+
+    if (controlsBar) {
+      controlsBar.classList.remove('hidden');
+    }
+
+    if (failedApps.length > 0 && failedSection) {
+      failedSection.classList.remove('hidden');
+      const fCountEl = document.getElementById('lrs-failed-section-count');
+      if (fCountEl) fCountEl.textContent = String(failedApps.length);
+      const fListEl = document.getElementById('lrs-failed-list');
+      if (fListEl) {
+        fListEl.innerHTML = failedApps.map(app => renderLastRunFailedCard(app, false)).join('');
+      }
+    }
+
+    if (patchedApps.length > 0 && patchedSection) {
+      patchedSection.classList.remove('hidden');
+      const pCountEl = document.getElementById('lrs-patched-section-count');
+      if (pCountEl) pCountEl.textContent = String(patchedApps.length);
+      const pListEl = document.getElementById('lrs-patched-list');
+      if (pListEl) {
+        pListEl.innerHTML = patchedApps.map(app => renderLastRunPatchedCard(app, false)).join('');
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load last run summary:', err);
+    if (statusBadge) {
+      statusBadge.className = 'badge badge-danger';
+      statusBadge.textContent = 'Error';
+    }
+    if (noticeBanner) {
+      noticeBanner.className = 'lrs-notice-banner lrs-notice-warn';
+      noticeBanner.innerHTML = `
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span class="material-symbols-rounded" style="color: var(--color-danger);">error</span>
+          <span>Could not load last run summary: ${escapeHtml(err.message)}</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="switchLastRunSummaryTab('logs')">
+          <span class="material-symbols-rounded" style="font-size: 15px;">terminal</span>
+          <span>View Console Log</span>
+        </button>
+      `;
+    }
+  }
+}
+
+async function loadLastRunRawLogsIntoSummaryModal() {
+  const output = document.getElementById('lrs-terminal-output');
+  if (!output) return;
+  output.innerHTML = '<div class="terminal-line log-info">[*] Fetching execution log of the last run...</div>';
 
   try {
     const res = await fetch('/api/run/logs');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    output.innerHTML = '';
 
-    if (output) output.innerHTML = '';
+    if (typeof data.has_debug_log === 'boolean') {
+      lastRunHasDebugLog = data.has_debug_log;
+      lastRunDebugLogFile = data.debug_log_file || lastRunDebugLogFile;
+      updateLastRunLogActionButtons('logs');
+    }
 
     const lastRun = data.run_info || state.status?.last_run;
-    const isSuccess = (lastRun?.status === 'success') || (data.status === 'success');
-    const isFailed = (lastRun?.status === 'failed') || (data.status === 'failed');
-
-    if (badge) {
-      if (isSuccess) {
-        badge.className = 'badge badge-success';
-        badge.textContent = 'Completed';
-      } else if (isFailed) {
-        badge.className = 'badge badge-danger';
-        badge.textContent = 'Failed';
-      } else if (lastRun?.status) {
-        badge.className = 'badge badge-secondary';
-        badge.textContent = lastRun.status;
-      } else {
-        badge.className = 'badge badge-secondary';
-        badge.textContent = 'Log View';
-      }
-    }
-
-    if (triggerBadge && lastRun && (lastRun.source || lastRun.package)) {
-      const triggerInfo = getRunTriggerInfo(lastRun);
-      triggerBadge.className = 'badge badge-warning';
-      triggerBadge.textContent = triggerInfo.consoleBadgeText;
-      triggerBadge.style.display = 'inline-flex';
-    }
-
-    if (elapsedEl && lastRun) {
-      const dur = lastRun.duration_formatted || formatDuration(lastRun.duration_seconds || lastRun.duration);
-      elapsedEl.textContent = `Duration: ${dur}`;
-    } else if (elapsedEl) {
-      elapsedEl.textContent = 'Duration: --';
-    }
-
     const lines = data.lines || [];
     if (lines.length === 0) {
       if (lastRun) {
-        appendTerminalLine(`[*] AutoMorph Last Pipeline Run (${lastRun.source || 'pipeline'})`);
-        appendTerminalLine(`[*] Status: ${lastRun.status || 'unknown'}`);
-        appendTerminalLine(`[*] Duration: ${lastRun.duration_formatted || formatDuration(lastRun.duration_seconds || lastRun.duration)}`);
-        appendTerminalLine(`[*] No verbose console log file is currently saved on disk for this run.`);
+        appendTerminalLine(`[*] AutoMorph Last Pipeline Run (${lastRun.source || 'pipeline'})`, 'lrs-terminal-output');
+        appendTerminalLine(`[*] Status: ${lastRun.status || 'unknown'}`, 'lrs-terminal-output');
+        appendTerminalLine(`[*] Duration: ${lastRun.duration_formatted || formatDuration(lastRun.duration_seconds || lastRun.duration)}`, 'lrs-terminal-output');
+        appendTerminalLine(`[*] No verbose console log file is currently saved on disk for this run.`, 'lrs-terminal-output');
       } else {
-        appendTerminalLine('[*] No previous pipeline execution logs found.');
-        appendTerminalLine('[*] Click "Run Pipeline" to trigger a build and stream live execution logs.');
+        appendTerminalLine('[*] No previous pipeline execution logs found.', 'lrs-terminal-output');
       }
     } else {
       for (const line of lines) {
-        appendTerminalLine(typeof line === 'string' ? line : (line.line || ''));
+        appendTerminalLine(typeof line === 'string' ? line : (line.line || ''), 'lrs-terminal-output');
       }
     }
+    lastRunLogLoaded = true;
   } catch (err) {
-    console.error('Failed to load last run log:', err);
-    if (badge) {
-      badge.className = 'badge badge-danger';
-      badge.textContent = 'Error';
-    }
-    if (output) {
-      appendTerminalLine(`[✗] Could not load last execution log: ${err.message}`);
-    }
+    output.innerHTML = '';
+    appendTerminalLine(`[✗] Could not load last execution log: ${err.message}`, 'lrs-terminal-output');
   }
 }
 
@@ -2899,6 +4342,7 @@ function openAddPackageWizard() {
     isCustomPackage: false,
     suggestedRepos: [],
     repos: new Set(),
+    repoChannels: {},
     aliases: [],
     lastLoadedPackage: '',
   };
@@ -2912,6 +4356,15 @@ function openAddPackageWizard() {
 
   const aliasesList = document.getElementById('wiz-aliases-list');
   if (aliasesList) aliasesList.innerHTML = '';
+
+  const wizArchSel = document.getElementById('wiz-app-arch');
+  const wizArchBadge = document.getElementById('wiz-arch-badge');
+  const sysArch = state.systemArch || 'arm64-v8a';
+  if (wizArchSel) wizArchSel.value = sysArch;
+  if (wizArchBadge) {
+    wizArchBadge.className = 'badge';
+    wizArchBadge.textContent = 'System Default';
+  }
 
   updateWizardStepView(1);
   document.getElementById('modal-wizard')?.classList.add('open');
@@ -3006,14 +4459,20 @@ async function wizardNextStep() {
     updateWizardStepView(2);
 
   } else if (step === 2) {
-    // Step 2 -> Step 3: Explicitly sync state.wizard.repos from the checked checkboxes in the DOM
-    const checkedInputs = Array.from(document.querySelectorAll('#wiz-suggested-repos-list input[type="checkbox"]:checked'));
+    // Step 2 -> Step 3: Explicitly sync state.wizard.repos and repoChannels from the DOM
+    const checkedInputs = Array.from(document.querySelectorAll('#wiz-suggested-repos-list .repo-select-checkbox:checked'));
     const checkedUrls = checkedInputs.map(input => input.value).filter(Boolean);
     if (checkedUrls.length === 0) {
       showToast('Please select at least one repository.', 'warning');
       return;
     }
     state.wizard.repos = new Set(checkedUrls);
+    state.wizard.repoChannels = state.wizard.repoChannels || {};
+    document.querySelectorAll('#wiz-suggested-repos-list .repo-prerelease-checkbox').forEach(cb => {
+      if (cb.value) {
+        state.wizard.repoChannels[cb.value] = cb.checked ? 'pre-release' : 'latest';
+      }
+    });
 
     const btnNext = document.getElementById('btn-wiz-next');
     const originalNextHtml = btnNext ? btnNext.innerHTML : '';
@@ -3058,6 +4517,10 @@ function setTerminalReportVisible(visible) {
   const reportBtn = document.getElementById('btn-term-report');
   if (reportBtn) {
     reportBtn.style.display = visible ? 'inline-flex' : 'none';
+  }
+  const debugBtn = document.getElementById('btn-term-copy-debug');
+  if (debugBtn) {
+    debugBtn.style.display = visible ? 'inline-flex' : 'none';
   }
 }
 
@@ -3488,7 +4951,7 @@ async function loadSuggestedReposForPackage(pkg) {
       const el = createRepoCheckboxElement(repo.repo_url, cleanRepoSlug(repo.repo_url), badgeText, isChecked, () => {
         updateWizMasterCheckboxes();
       });
-      suggestedInputs.push(el.querySelector('input'));
+      suggestedInputs.push(el.querySelector('.repo-select-checkbox'));
       suggestedWrap.appendChild(el);
     });
   }
@@ -3522,7 +4985,7 @@ async function loadSuggestedReposForPackage(pkg) {
     const item = createRepoCheckboxElement(gUrl, cleanRepoSlug(gUrl), 'Repository', isChecked, () => {
       updateWizMasterCheckboxes();
     });
-    globalInputs.push(item.querySelector('input'));
+    globalInputs.push(item.querySelector('.repo-select-checkbox'));
     globalWrap.appendChild(item);
   });
   globalSection.appendChild(globalWrap);
@@ -3597,76 +5060,90 @@ function addSuggestedRepoItem(repo, isChecked = true) {
   if (isChecked) state.wizard.repos.add(repo.repo_url);
 }
 
-function createRepoCheckboxElement(url, label, badgeText, isChecked = false, onToggleChange = null) {
-  const div = document.createElement('label');
-  div.style.cssText = 'display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer; gap: 8px;';
+function buildRepoRowElement(targetState, url, label, badgeText, isChecked = false, onToggleChange = null) {
+  const isPre = (targetState.repoChannels || {})[url] === 'pre-release';
+  const div = document.createElement('div');
+  div.className = 'repo-select-row';
+  div.style.cssText = 'display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); gap: 10px;';
 
   div.innerHTML = `
-    <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
-      <input type="checkbox" value="${url}" ${isChecked ? 'checked' : ''} style="flex-shrink: 0;">
+    <label style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; cursor: pointer;">
+      <input type="checkbox" class="repo-select-checkbox" value="${escapeHtml(url)}" ${isChecked ? 'checked' : ''} style="flex-shrink: 0;">
       <span class="repo-row-label" style="font-weight: 600; font-size: 0.875rem;">${escapeHtml(label)}</span>
       <a href="${escapeHtml(formatRepoUrl(url))}" target="_blank" rel="noopener noreferrer" class="repo-row-link" title="Open repository in new tab" onclick="event.stopPropagation()" style="flex-shrink: 0; display: inline-flex; align-items: center;">
         <span class="material-symbols-rounded" style="font-size: 14px;">open_in_new</span>
       </a>
+    </label>
+    <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+      <label title="Use pre-release patches from this repository" onclick="event.stopPropagation()" style="display: inline-flex; align-items: center; gap: 4px; font-size: 0.75rem; color: var(--text-dim); cursor: pointer; user-select: none;">
+        <input type="checkbox" class="repo-prerelease-checkbox" value="${escapeHtml(url)}" ${isPre ? 'checked' : ''}>
+        <span>Pre-release</span>
+      </label>
+      <span class="badge badge-info" style="flex-shrink: 0;">${badgeText}</span>
     </div>
-    <span class="badge badge-info" style="flex-shrink: 0;">${badgeText}</span>
   `;
 
-  div.querySelector('input').addEventListener('change', (e) => {
+  div.querySelector('.repo-select-checkbox').addEventListener('change', (e) => {
     if (e.target.checked) {
-      state.wizard.repos.add(url);
+      targetState.repos.add(url);
     } else {
-      state.wizard.repos.delete(url);
+      targetState.repos.delete(url);
     }
     if (typeof onToggleChange === 'function') onToggleChange();
   });
 
+  div.querySelector('.repo-prerelease-checkbox').addEventListener('change', (e) => {
+    targetState.repoChannels = targetState.repoChannels || {};
+    targetState.repoChannels[url] = e.target.checked ? 'pre-release' : 'latest';
+  });
+
   return div;
+}
+
+function createRepoCheckboxElement(url, label, badgeText, isChecked = false, onToggleChange = null) {
+  return buildRepoRowElement(state.wizard, url, label, badgeText, isChecked, onToggleChange);
 }
 
 function refreshWizardAliases() {
   const container = document.getElementById('wiz-aliases-list');
   if (!container) return;
 
-  const rows = container.querySelectorAll('.alias-mapping-row');
-  if (rows.length === 0) return;
-
-  const preserved = [];
-  rows.forEach(row => {
-    const name = (row.querySelector('.alias-name')?.value || '').trim();
-    const selectedPatches = [];
-    row.querySelectorAll('.alias-repo-col').forEach(col => {
-      const select = col.querySelector('.alias-repo-select');
-      const custom = col.querySelector('.alias-repo-custom');
-      let val = select ? select.value : '';
-      if (val === '__custom__') val = (custom?.value || '').trim();
-      if (val && !selectedPatches.includes(val)) selectedPatches.push(val);
-    });
-    if (name || selectedPatches.length > 0) {
-      preserved.push({ name, aliases: selectedPatches });
-    }
-  });
+  const existingRows = container.querySelectorAll('.alias-mapping-row');
+  if (existingRows.length > 0) {
+    state.wizard.aliases = readAliasRowsFromDom(container, true);
+  }
+  const items = Array.isArray(state.wizard?.aliases) ? state.wizard.aliases : [];
 
   container.innerHTML = '';
-  preserved.forEach(item => {
+  items.forEach(item => {
     renderAliasRow(true, item);
   });
 }
 
 function addAliasRow(aliasItem = null) {
   renderAliasRow(true, aliasItem);
+  syncAliasDomToState(true);
 }
 
 function generateYamlPreview() {
   const pkg = state.wizard.selectedPackage;
   const repos = Array.from(state.wizard.repos);
+  const sysArch = state.systemArch || 'arm64-v8a';
+  const selectedArch = document.getElementById('wiz-app-arch')?.value || sysArch;
 
   let yaml = `  - package_name: ${pkg}\n`;
 
+  if (selectedArch && selectedArch !== sysArch) {
+    yaml += `    override_arch: ${selectedArch}\n`;
+  }
+
   if (repos.length > 0) {
+    const repoChannels = state.wizard.repoChannels || {};
     yaml += `    repos:\n`;
     repos.forEach(r => {
-      yaml += `      - ${r}\n`;
+      const isPre = repoChannels[r] === 'pre-release' ? 'True' : 'False';
+      yaml += `      - url: ${r}\n`;
+      yaml += `        pre-release: ${isPre}\n`;
     });
   }
 
@@ -3700,13 +5177,19 @@ async function fetchAppOptions(pkg) {
 
 async function wizardSubmitApp() {
   const pkg = state.wizard.selectedPackage;
-  const repos = Array.from(state.wizard.repos);
+  const repoUrls = Array.from(state.wizard.repos);
+  const repoChannels = state.wizard.repoChannels || {};
+  const repos = repoUrls.map(u => ({ url: u, 'pre-release': repoChannels[u] === 'pre-release' }));
   const aliases = collectAliasData(true);
+  const sysArch = state.systemArch || 'arm64-v8a';
+  const selectedArch = document.getElementById('wiz-app-arch')?.value || sysArch;
 
   const payload = {
     package: pkg,
     repos: repos,
+    repo_channels: repoChannels,
     patch_aliases: aliases,
+    override_arch: selectedArch,
   };
 
   const btnSave = document.getElementById('btn-wiz-save');
@@ -3742,7 +5225,8 @@ async function wizardSubmitApp() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          meta: { package: pkg, repo: repoData.repoUrl },
+          channel: repoData.channel || 'latest',
+          meta: { package: pkg, repo: repoData.repoUrl, channel: repoData.channel || 'latest' },
           patches: patchesPayload
         })
       });
@@ -4262,52 +5746,78 @@ function getFilteredPatches(isWizard) {
   };
 }
 
-function collectAliasData(isWizard) {
-  const container = document.getElementById(isWizard ? 'wiz-aliases-list' : 'edit-aliases-list');
+function readAliasRowsFromDom(container, includeIncomplete = false) {
   if (!container) return [];
   const aliases = [];
   container.querySelectorAll('.alias-mapping-row').forEach(row => {
     const name = (row.querySelector('.alias-name')?.value || '').trim();
-    if (!name) return;
     const selectedPatches = [];
+    const customByOwner = {};
     row.querySelectorAll('.alias-repo-col').forEach(col => {
+      const owner = col.dataset.owner || '';
       const select = col.querySelector('.alias-repo-select');
       const custom = col.querySelector('.alias-repo-custom');
       let val = select ? select.value : '';
       if (val === '__custom__') {
         val = (custom?.value || '').trim();
+        if (val && owner) {
+          customByOwner[owner] = val;
+        }
       }
       if (val && !selectedPatches.includes(val)) {
         selectedPatches.push(val);
       }
     });
-    if (selectedPatches.length > 0) {
-      aliases.push({
-        name: name,
-        aliases: selectedPatches
-      });
+
+    if (includeIncomplete) {
+      const hasCustomDraft = Object.keys(customByOwner).length > 0;
+      if (name || selectedPatches.length > 0 || hasCustomDraft) {
+        const entry = { name, aliases: selectedPatches };
+        if (hasCustomDraft) entry._customByOwner = customByOwner;
+        aliases.push(entry);
+      }
+    } else if (name && selectedPatches.length > 0) {
+      aliases.push({ name, aliases: selectedPatches });
     }
   });
   return aliases;
+}
+
+function syncAliasDomToState(isWizard) {
+  const container = document.getElementById(isWizard ? 'wiz-aliases-list' : 'edit-aliases-list');
+  if (!container) return;
+  if (!isWizard && (state.editApp?.aliasesLoading || container.querySelector('.alias-loading-placeholder'))) {
+    return;
+  }
+  const items = readAliasRowsFromDom(container, true);
+  if (isWizard && state.wizard) {
+    state.wizard.aliases = items;
+  } else if (!isWizard && state.editApp) {
+    state.editApp.aliases = items;
+  }
+}
+
+function collectAliasData(isWizard) {
+  const container = document.getElementById(isWizard ? 'wiz-aliases-list' : 'edit-aliases-list');
+  return readAliasRowsFromDom(container, false);
 }
 
 function renderAliasRow(isWizard, aliasItem = null) {
   const container = document.getElementById(isWizard ? 'wiz-aliases-list' : 'edit-aliases-list');
   if (!container) return;
 
+  // Remove any placeholder banner before adding an actual alias row
+  container.querySelectorAll('.alias-loading-placeholder').forEach(el => el.remove());
+
   const repoPatches = isWizard ? state.wizardPatches.repoPatches : state.editApp.repoPatches;
-  let activeRepos = [];
-  if (isWizard) {
-    const selected = Array.from(state.wizard.repos);
-    activeRepos = selected.length > 0 ? selected : state.globalRepos;
-  } else {
-    activeRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos;
-  }
+  const activeRepos = isWizard
+    ? Array.from(state.wizard.repos || [])
+    : Array.from(state.editApp.repos || []);
 
   let owners = activeRepos.map(extractRepoOwner).filter(Boolean);
   owners = [...new Set(owners)];
   if (owners.length === 0) {
-    owners = Object.keys(repoPatches);
+    owners = Object.keys(repoPatches || {});
   }
   if (owners.length === 0) {
     owners = ['Repo 1', 'Repo 2'];
@@ -4315,49 +5825,52 @@ function renderAliasRow(isWizard, aliasItem = null) {
 
   const row = document.createElement('div');
   row.className = 'alias-mapping-row';
-  row.style.cssText = 'display: flex; gap: 10px; align-items: flex-start; margin-bottom: 10px; flex-wrap: wrap; background: rgba(0,0,0,0.22); padding: 12px 14px; border-radius: var(--radius-md); border: 1px solid var(--border-subtle);';
 
   const nameVal = aliasItem?.name || '';
+  const customByOwner = (aliasItem && typeof aliasItem._customByOwner === 'object') ? aliasItem._customByOwner : {};
+  const hasLoadedRepoPatches = Object.keys(repoPatches || {}).length > 0;
   let repoColsHtml = '';
   const assignedAliases = new Set();
 
   owners.forEach(owner => {
-    const rData = repoPatches[owner];
+    const rData = repoPatches?.[owner];
     const patches = rData?.patches || [];
+    const explicitCustom = customByOwner[owner] || '';
 
     let optionsHtml = '<option value="">-- None / Skip --</option>';
     let matchedPatch = '';
 
-    if (aliasItem && Array.isArray(aliasItem.aliases)) {
+    if (!explicitCustom && aliasItem && Array.isArray(aliasItem.aliases)) {
       for (const al of aliasItem.aliases) {
-        if (!assignedAliases.has(al)) {
-          const found = patches.find(p => p.name.toLowerCase() === al.toLowerCase());
-          if (found) {
-            matchedPatch = found.name;
-            assignedAliases.add(al);
-            break;
-          }
+        const normAl = String(al || '').trim().toLowerCase();
+        if (!normAl) continue;
+        const found = patches.find(p => p.name.trim().toLowerCase() === normAl);
+        if (found) {
+          matchedPatch = found.name;
+          assignedAliases.add(al);
+          break;
         }
       }
     }
 
-    // Only show patches that are enabled (or explicitly matched for an existing alias configuration)
-    const enabledPatches = patches.filter(p => p.enabled || (matchedPatch && p.name === matchedPatch));
+    // Show enabled patches plus any disabled patch that is already mapped in this alias
+    const visiblePatches = patches.filter(p => p.enabled || (matchedPatch && p.name === matchedPatch));
 
-    if (enabledPatches.length === 0) {
+    if (visiblePatches.length === 0) {
       optionsHtml += '<option value="" disabled>(No enabled patches)</option>';
     } else {
-      enabledPatches.forEach(p => {
+      visiblePatches.forEach(p => {
         const isSel = (p.name === matchedPatch);
-        optionsHtml += `<option value="${escapeHtml(p.name)}" ${isSel ? 'selected' : ''}>${escapeHtml(p.name)}</option>`;
+        const label = p.enabled ? p.name : `${p.name} (disabled)`;
+        optionsHtml += `<option value="${escapeHtml(p.name)}" ${isSel ? 'selected' : ''}>${escapeHtml(label)}</option>`;
       });
     }
 
     optionsHtml += `<option value="__custom__">-- Custom / Unlisted --</option>`;
 
     repoColsHtml += `
-      <div style="flex: 1; min-width: 170px; display: flex; flex-direction: column; gap: 4px;" class="alias-repo-col" data-owner="${escapeHtml(owner)}">
-        <label style="font-size: 0.75rem; color: var(--text-muted); font-weight: 600; text-transform: uppercase;">[${escapeHtml(owner)}] PATCH</label>
+      <div class="alias-repo-col" data-owner="${escapeHtml(owner)}">
+        <label class="alias-col-label" title="[${escapeHtml(owner)}] Patch">[${escapeHtml(owner)}] PATCH</label>
         <select class="form-control alias-repo-select" style="font-size: 0.8125rem;">
           ${optionsHtml}
         </select>
@@ -4367,44 +5880,38 @@ function renderAliasRow(isWizard, aliasItem = null) {
   });
 
   row.innerHTML = `
-    <div class="alias-name-col" style="flex: 1.2; min-width: 180px; display: flex; flex-direction: column; gap: 4px;">
-      <label style="font-size: 0.75rem; color: var(--text-muted); font-weight: 600; text-transform: uppercase;">ALIAS NAME</label>
-      <input type="text" class="form-control alias-name" placeholder="e.g. Unlock Premium" value="${escapeHtml(nameVal)}" style="font-size: 0.8125rem;">
+    <div class="alias-row-header">
+      <div class="alias-name-col">
+        <label class="alias-col-label">ALIAS NAME</label>
+        <input type="text" class="form-control alias-name" placeholder="e.g. Unlock Premium" value="${escapeHtml(nameVal)}" style="font-size: 0.8125rem;">
+      </div>
+      <div class="alias-remove-col">
+        <button class="btn btn-danger btn-sm btn-icon-only" type="button" title="Remove alias"><span class="material-symbols-rounded">close</span></button>
+      </div>
     </div>
-    ${repoColsHtml}
-    <div style="padding-top: 22px;">
-      <button class="btn btn-danger btn-sm btn-icon-only" type="button" title="Remove alias"><span class="material-symbols-rounded">close</span></button>
+    <div class="alias-repos-grid">
+      ${repoColsHtml}
     </div>
   `;
 
-  // Attach event handlers
-  row.querySelector('.alias-name')?.addEventListener('input', () => {
-    if (isWizard) generateYamlPreview();
-  });
-
+  // Restore explicit per-owner custom inputs first
   row.querySelectorAll('.alias-repo-col').forEach(col => {
-    const sel = col.querySelector('.alias-repo-select');
-    const custom = col.querySelector('.alias-repo-custom');
-    if (!sel || !custom) return;
-
-    sel.addEventListener('change', (e) => {
-      if (e.target.value === '__custom__') {
+    const owner = col.dataset.owner || '';
+    const customVal = customByOwner[owner];
+    if (customVal) {
+      const sel = col.querySelector('.alias-repo-select');
+      const custom = col.querySelector('.alias-repo-custom');
+      if (sel && custom) {
+        sel.value = '__custom__';
         custom.classList.remove('hidden');
-        custom.focus();
-      } else {
-        custom.classList.add('hidden');
-        custom.value = '';
+        custom.value = customVal;
+        assignedAliases.add(customVal);
       }
-      if (isWizard) generateYamlPreview();
-    });
-
-    custom.addEventListener('input', () => {
-      if (isWizard) generateYamlPreview();
-    });
+    }
   });
 
-  // Assign leftover aliases in aliasItem.aliases that did not match patch names by exact string
-  if (aliasItem && Array.isArray(aliasItem.aliases)) {
+  // Preserve leftover unmatched aliases from config.yaml only after patches have loaded
+  if (hasLoadedRepoPatches && aliasItem && Array.isArray(aliasItem.aliases)) {
     const unassigned = aliasItem.aliases.filter(al => !assignedAliases.has(al));
     if (unassigned.length > 0) {
       const cols = row.querySelectorAll('.alias-repo-col');
@@ -4421,8 +5928,38 @@ function renderAliasRow(isWizard, aliasItem = null) {
     }
   }
 
+  // Attach event handlers & sync edits back to state
+  row.querySelector('.alias-name')?.addEventListener('input', () => {
+    syncAliasDomToState(isWizard);
+    if (isWizard) generateYamlPreview();
+  });
+
+  row.querySelectorAll('.alias-repo-col').forEach(col => {
+    const sel = col.querySelector('.alias-repo-select');
+    const custom = col.querySelector('.alias-repo-custom');
+    if (!sel || !custom) return;
+
+    sel.addEventListener('change', (e) => {
+      if (e.target.value === '__custom__') {
+        custom.classList.remove('hidden');
+        custom.focus();
+      } else {
+        custom.classList.add('hidden');
+        custom.value = '';
+      }
+      syncAliasDomToState(isWizard);
+      if (isWizard) generateYamlPreview();
+    });
+
+    custom.addEventListener('input', () => {
+      syncAliasDomToState(isWizard);
+      if (isWizard) generateYamlPreview();
+    });
+  });
+
   row.querySelector('.btn-danger')?.addEventListener('click', () => {
     row.remove();
+    syncAliasDomToState(isWizard);
     if (isWizard) generateYamlPreview();
   });
 
@@ -4509,9 +6046,7 @@ function clearPatchFetchLogs() {
 function copyPatchFetchLogs() {
   const consoleEl = document.getElementById('patch-fetch-log-console');
   if (!consoleEl) return;
-  navigator.clipboard.writeText(consoleEl.textContent || '')
-    .then(() => showToast('Execution log copied to clipboard', 'info'))
-    .catch(() => showToast('Failed to copy log', 'warning'));
+  copyToClipboard(consoleEl.textContent || '', 'Execution log copied to clipboard', 'Failed to copy log', 'info');
 }
 
 async function handleSeeAvailablePatches(isWizard, force = false) {
@@ -4523,10 +6058,14 @@ async function handleSeeAvailablePatches(isWizard, force = false) {
 
   state.lastPatchFetchContext = { isWizard, pkg };
 
-  const selectedRepos = isWizard
-    ? Array.from(state.wizard.repos)
-    : (state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos);
-  const activeRepos = selectedRepos.length > 0 ? selectedRepos : state.globalRepos;
+  const activeRepos = isWizard
+    ? Array.from(state.wizard.repos || [])
+    : Array.from(state.editApp.repos || []);
+
+  if (activeRepos.length === 0) {
+    showToast('Please select at least one repository first.', 'warning');
+    return;
+  }
 
   // Open the centered verbose progress & log modal
   openPatchFetchModal(pkg);
@@ -4663,19 +6202,32 @@ async function loadWizardPatches() {
     listEl.innerHTML = `<div style="text-align: center; padding: 28px; color: var(--text-dim);"><span class="material-symbols-rounded" style="animation: spin 1s infinite linear;">sync</span> Loading patch catalog...</div>`;
   }
 
-  const selectedRepos = Array.from(state.wizard.repos);
-  const activeRepos = selectedRepos.length > 0 ? selectedRepos : state.globalRepos;
+  const activeRepos = Array.from(state.wizard.repos || []);
+  if (activeRepos.length === 0) {
+    state.wizardPatches.repoPatches = {};
+    const repoSelect = document.getElementById('wiz-patch-repo-filter');
+    if (repoSelect) {
+      repoSelect.innerHTML = `<option value="all">All Repositories (0)</option>`;
+      state.wizardPatches.selectedRepoOwner = 'all';
+      repoSelect.value = 'all';
+    }
+    renderWizardPatchesList();
+    return;
+  }
 
   let [existingOptions, catalog] = await Promise.all([
     fetchAppOptions(pkg),
     fetchMorpheCatalog()
   ]);
 
-  // Only trigger backend CLI/download options-fetch if a repo is missing BOTH options file AND catalog patch definitions
+  // Only trigger backend CLI/download options-fetch if a repo is missing matching channel options AND (for latest) catalog patch definitions
+  const wizChannels = state.wizard.repoChannels || {};
   const missingRepos = activeRepos.filter(repoUrl => {
     const owner = extractRepoOwner(repoUrl);
-    const hasOptions = Boolean(existingOptions.files && existingOptions.files[owner]);
-    const hasCatalogPatches = Boolean(catalog?.[pkg]?.patches_by_repo?.[repoUrl]?.length > 0);
+    const desiredChannel = wizChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
+    const loadedFile = existingOptions.files?.[owner];
+    const hasOptions = Boolean(loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel));
+    const hasCatalogPatches = desiredChannel === 'latest' && Boolean(catalog?.[pkg]?.patches_by_repo?.[repoUrl]?.length > 0);
     return !hasOptions && !hasCatalogPatches;
   });
 
@@ -4689,10 +6241,11 @@ async function loadWizardPatches() {
       const fetchRes = await fetch(`/api/options-fetch/${encodeURIComponent(pkg)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repos: missingRepos, force: false })
+        body: JSON.stringify({ repos: missingRepos, repo_channels: wizChannels, force: false })
       });
       if (fetchRes.ok) {
-        existingOptions = await fetchAppOptions(pkg);
+        const fetchedData = await fetchRes.json();
+        existingOptions.files = { ...(existingOptions.files || {}), ...(fetchedData.files || {}) };
       }
     } catch (e) {
       console.warn('Auto options-fetch failed, proceeding with catalog fallback:', e);
@@ -4703,8 +6256,10 @@ async function loadWizardPatches() {
 
   activeRepos.forEach(repoUrl => {
     const owner = extractRepoOwner(repoUrl);
-    const savedPatches = existingOptions.files?.[owner]?.patches || {};
-    const catPatches = catalog?.[pkg]?.patches_by_repo?.[repoUrl] || [];
+    const desiredChannel = wizChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
+    const loadedFile = existingOptions.files?.[owner];
+    const savedPatches = (loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel)) ? (loadedFile.patches || {}) : {};
+    const catPatches = desiredChannel === 'latest' ? (catalog?.[pkg]?.patches_by_repo?.[repoUrl] || []) : [];
 
     const patchList = [];
     const seenNames = new Set();
@@ -4766,6 +6321,7 @@ async function loadWizardPatches() {
     state.wizardPatches.repoPatches[owner] = {
       repoUrl: repoUrl,
       owner: owner,
+      channel: desiredChannel,
       patches: patchList
     };
   });
@@ -4794,7 +6350,9 @@ function renderWizardPatchesList() {
   const { patches, totalCount, enabledCount } = getFilteredPatches(true);
 
   if (totalCount === 0) {
-    container.innerHTML = `
+    const hasRepos = (state.wizard?.repos?.size || 0) > 0;
+    container.innerHTML = hasRepos
+      ? `
       <div style="text-align: center; padding: 28px; background: var(--bg-surface-elevated); border-radius: var(--radius-md); border: 1px dashed var(--border-subtle);">
         <span class="material-symbols-rounded" style="font-size: 36px; color: var(--text-dim);">tune</span>
         <div style="font-weight: 600; margin-top: 8px;">No Patches Loaded Yet</div>
@@ -4805,6 +6363,15 @@ function renderWizardPatchesList() {
           <span class="material-symbols-rounded">visibility</span>
           <span>See Available Patches</span>
         </button>
+      </div>
+    `
+      : `
+      <div style="text-align: center; padding: 28px; background: var(--bg-surface-elevated); border-radius: var(--radius-md); border: 1px dashed var(--border-subtle);">
+        <span class="material-symbols-rounded" style="font-size: 36px; color: var(--text-dim);">source</span>
+        <div style="font-weight: 600; margin-top: 8px;">No Repositories Selected</div>
+        <p style="color: var(--text-muted); font-size: 0.8125rem; margin-top: 4px;">
+          Go back and select or add at least one repository to view available patches.
+        </p>
       </div>
     `;
     updateWizardPatchCounts(0, 0);
@@ -4900,22 +6467,57 @@ async function openEditAppModal(pkg) {
 
   const appRepos = app.repos || [];
   const activeReposSet = new Set(appRepos);
+  const appRepoChannels = { ...(app.repo_channels || {}) };
+  appRepos.forEach(r => {
+    if (!appRepoChannels[r]) appRepoChannels[r] = 'latest';
+  });
+
+  const sysArch = state.systemArch || 'arm64-v8a';
+  const currentArch = app.override_arch || app.architecture || sysArch;
+  const isCustomArch = Boolean(app.override_arch && app.override_arch !== sysArch);
+
+  const editArchSel = document.getElementById('edit-app-arch');
+  const editArchBadge = document.getElementById('edit-arch-badge');
+  if (editArchSel) editArchSel.value = currentArch;
+  if (editArchBadge) {
+    if (isCustomArch) {
+      editArchBadge.className = 'badge badge-info';
+      editArchBadge.textContent = 'Custom';
+    } else {
+      editArchBadge.className = 'badge';
+      editArchBadge.textContent = 'System Default';
+    }
+  }
+
+  // Always clear stale alias rows from any previously opened app before initializing
+  const aliasContainer = document.getElementById('edit-aliases-list');
+  if (aliasContainer) aliasContainer.innerHTML = '';
 
   state.editApp = {
     package: pkg,
     appName: friendlyName,
     iconUrl: iconUrl,
     repos: activeReposSet,
+    repoChannels: { ...appRepoChannels },
     initialRepos: new Set(appRepos),
+    initialRepoChannels: { ...appRepoChannels },
     initialAliases: JSON.stringify(app.patch_aliases || []),
     aliases: JSON.parse(JSON.stringify(app.patch_aliases || [])),
+    aliasesLoading: true,
+    aliasesHydrated: false,
+    initialArch: currentArch,
     activeTab: 'repos',
     repoPatches: {},
     selectedRepoOwner: 'all',
     patchFilter: 'all',
     scopeFilter: 'all',
     patchSearch: '',
+    patchesLoadPromise: null,
+    patchesLoadKey: null,
+    patchesLoadSeq: 0,
   };
+
+  const currentEditState = state.editApp;
 
   switchEditTab('repos');
   renderEditReposTab();
@@ -4928,15 +6530,65 @@ async function openEditAppModal(pkg) {
     await loadEditAppPatches();
   } catch (e) {
     console.error('Error loading patches for edit modal:', e);
+  } finally {
+    if (state.editApp === currentEditState) {
+      currentEditState.aliasesLoading = false;
+      currentEditState.aliasesHydrated = true;
+      renderEditRulesTab();
+    }
   }
-  renderEditRulesTab();
 }
 
 function closeEditAppModal() {
+  if (state.editApp) {
+    state.editApp.patchesLoadSeq = (state.editApp.patchesLoadSeq || 0) + 1;
+    state.editApp.patchesLoadPromise = null;
+    state.editApp.patchesLoadKey = null;
+    state.editApp.aliasesLoading = false;
+    state.editApp.aliasesHydrated = false;
+  }
+  const aliasContainer = document.getElementById('edit-aliases-list');
+  if (aliasContainer) aliasContainer.innerHTML = '';
   document.getElementById('modal-edit-app')?.classList.remove('open');
 }
 
+function ensureEditPatchesLoaded() {
+  const currentActiveRepos = Array.from(state.editApp.repos || []);
+  if (currentActiveRepos.length === 0) {
+    return loadEditAppPatches();
+  }
+  const currentOwners = currentActiveRepos.map(extractRepoOwner);
+  const existingLoadedOwners = Object.keys(state.editApp.repoPatches);
+  const editChannels = state.editApp.repoChannels || {};
+  const desiredKey = currentActiveRepos
+    .slice()
+    .sort()
+    .map(r => `${r}::${editChannels[r] === 'pre-release' ? 'pre-release' : 'latest'}`)
+    .join('|');
+
+  if (state.editApp.patchesLoadPromise && state.editApp.patchesLoadKey === desiredKey) {
+    return state.editApp.patchesLoadPromise;
+  }
+
+  const needsReload = currentActiveRepos.some(r => {
+    const o = extractRepoOwner(r);
+    const loaded = state.editApp.repoPatches[o];
+    const desiredCh = editChannels[r] === 'pre-release' ? 'pre-release' : 'latest';
+    return !loaded || (loaded.channel && loaded.channel !== desiredCh);
+  }) || existingLoadedOwners.some(o => !currentOwners.includes(o));
+
+  if (needsReload || existingLoadedOwners.length === 0) {
+    return loadEditAppPatches();
+  }
+  return null;
+}
+
 function switchEditTab(tabName) {
+  if (state.editApp?.activeTab === 'rules' && tabName !== 'rules') {
+    if (!state.editApp.aliasesLoading && state.editApp.aliasesHydrated) {
+      syncAliasDomToState(false);
+    }
+  }
   state.editApp.activeTab = tabName;
 
   document.querySelectorAll('#modal-edit-app .modal-tab-item').forEach(btn => {
@@ -4948,19 +6600,27 @@ function switchEditTab(tabName) {
   document.getElementById('edit-tab-content-rules')?.classList.toggle('hidden', tabName !== 'rules');
 
   if (tabName === 'patches') {
-    const currentActiveRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos;
-    const currentOwners = currentActiveRepos.map(extractRepoOwner);
-    const existingLoadedOwners = Object.keys(state.editApp.repoPatches);
-    const needsReload = currentOwners.some(o => !existingLoadedOwners.includes(o)) ||
-                        existingLoadedOwners.some(o => !currentOwners.includes(o));
-
-    if (needsReload || existingLoadedOwners.length === 0) {
-      loadEditAppPatches();
-    } else {
+    const pending = ensureEditPatchesLoaded();
+    if (!pending) {
       renderEditPatchesList();
     }
   } else if (tabName === 'rules') {
-    renderEditRulesTab();
+    const pending = ensureEditPatchesLoaded();
+    if (pending) {
+      state.editApp.aliasesLoading = true;
+      state.editApp.aliasesHydrated = false;
+      renderEditRulesTab();
+      const editRef = state.editApp;
+      pending.finally(() => {
+        if (state.editApp === editRef) {
+          editRef.aliasesLoading = false;
+          editRef.aliasesHydrated = true;
+          renderEditRulesTab();
+        }
+      });
+    } else {
+      renderEditRulesTab();
+    }
   }
 }
 
@@ -5016,7 +6676,7 @@ function renderEditReposTab() {
       const el = createEditRepoCheckboxElement(r.repo_url, cleanRepoSlug(r.repo_url), r.patch_count ? `${r.patch_count} patches` : 'Compatible', isChecked, () => {
         updateEditMasterCheckboxes();
       });
-      suggestedInputs.push(el.querySelector('input'));
+      suggestedInputs.push(el.querySelector('.repo-select-checkbox'));
       suggestedWrap.appendChild(el);
     });
   } else {
@@ -5052,7 +6712,7 @@ function renderEditReposTab() {
     const item = createEditRepoCheckboxElement(gUrl, cleanRepoSlug(gUrl), 'Repository', isChecked, () => {
       updateEditMasterCheckboxes();
     });
-    globalInputs.push(item.querySelector('input'));
+    globalInputs.push(item.querySelector('.repo-select-checkbox'));
     globalWrap.appendChild(item);
   });
   globalSection.appendChild(globalWrap);
@@ -5152,194 +6812,214 @@ function addEditSuggestedRepoItem(repo, isChecked = true) {
 }
 
 function createEditRepoCheckboxElement(url, label, badgeText, isChecked = false, onToggleChange = null) {
-  const div = document.createElement('label');
-  div.style.cssText = 'display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer;';
-
-  div.innerHTML = `
-    <div style="display: flex; align-items: center; gap: 8px;">
-      <input type="checkbox" value="${url}" ${isChecked ? 'checked' : ''}>
-      <span style="font-weight: 600; font-size: 0.875rem;">${escapeHtml(label)}</span>
-      <a href="${escapeHtml(formatRepoUrl(url))}" target="_blank" rel="noopener noreferrer" class="repo-row-link" title="Open repository in new tab" onclick="event.stopPropagation()">
-        <span class="material-symbols-rounded" style="font-size: 14px;">open_in_new</span>
-      </a>
-    </div>
-    <span class="badge badge-info">${badgeText}</span>
-  `;
-
-  div.querySelector('input').addEventListener('change', (e) => {
-    if (e.target.checked) {
-      state.editApp.repos.add(url);
-    } else {
-      state.editApp.repos.delete(url);
-    }
-    if (typeof onToggleChange === 'function') onToggleChange();
-  });
-
-  return div;
+  return buildRepoRowElement(state.editApp, url, label, badgeText, isChecked, onToggleChange);
 }
 
 
 function renderEditRulesTab() {
-  // Aliases
   const aliasContainer = document.getElementById('edit-aliases-list');
   if (!aliasContainer) return;
 
-  const existingRows = aliasContainer.querySelectorAll('.alias-mapping-row');
-  let itemsToRender = [];
+  aliasContainer.innerHTML = '';
 
-  if (existingRows.length > 0) {
-    existingRows.forEach(row => {
-      const name = (row.querySelector('.alias-name')?.value || '').trim();
-      const selectedPatches = [];
-      row.querySelectorAll('.alias-repo-col').forEach(col => {
-        const select = col.querySelector('.alias-repo-select');
-        const custom = col.querySelector('.alias-repo-custom');
-        let val = select ? select.value : '';
-        if (val === '__custom__') val = (custom?.value || '').trim();
-        if (val && !selectedPatches.includes(val)) selectedPatches.push(val);
-      });
-      if (name || selectedPatches.length > 0) {
-        itemsToRender.push({ name, aliases: selectedPatches });
-      }
-    });
-  } else if (Array.isArray(state.editApp.aliases) && state.editApp.aliases.length > 0) {
-    itemsToRender = state.editApp.aliases;
+  if (state.editApp?.aliasesLoading) {
+    aliasContainer.innerHTML = `<div class="alias-loading-placeholder" style="font-size: 0.8125rem; color: var(--text-dim); padding: 10px 12px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); display: flex; align-items: center; gap: 8px;"><span class="material-symbols-rounded" style="font-size: 16px; animation: spin 1s linear infinite;">sync</span><span>Loading repository patches for alias mapping...</span></div>`;
+    return;
   }
 
-  aliasContainer.innerHTML = '';
+  const itemsToRender = Array.isArray(state.editApp?.aliases) ? state.editApp.aliases : [];
   itemsToRender.forEach(item => {
-    addEditAliasRow(item);
+    renderAliasRow(false, item);
   });
 }
 
 function addEditAliasRow(aliasItem = null) {
+  if (state.editApp) {
+    state.editApp.aliasesLoading = false;
+    state.editApp.aliasesHydrated = true;
+  }
   renderAliasRow(false, aliasItem);
+  syncAliasDomToState(false);
 }
 
 async function loadEditAppPatches() {
-  const pkg = state.editApp.package;
+  if (!state.editApp) return;
+  const editState = state.editApp;
+  const pkg = editState.package;
   const listEl = document.getElementById('edit-patches-list');
+
+  const activeRepos = Array.from(editState.repos || []);
+  const editChannels = editState.repoChannels || {};
+  const loadKey = activeRepos
+    .slice()
+    .sort()
+    .map(r => `${r}::${editChannels[r] === 'pre-release' ? 'pre-release' : 'latest'}`)
+    .join('|');
+
+  if (activeRepos.length === 0) {
+    editState.patchesLoadSeq = (editState.patchesLoadSeq || 0) + 1;
+    editState.patchesLoadPromise = null;
+    editState.patchesLoadKey = null;
+    editState.repoPatches = {};
+    const select = document.getElementById('edit-patch-repo-filter');
+    if (select) {
+      select.innerHTML = `<option value="all">All Repositories (0)</option>`;
+      editState.selectedRepoOwner = 'all';
+      select.value = 'all';
+    }
+    renderEditPatchesList();
+    return;
+  }
+
+  if (editState.patchesLoadPromise && editState.patchesLoadKey === loadKey) {
+    return editState.patchesLoadPromise;
+  }
+
   if (listEl) {
     listEl.innerHTML = `<div style="text-align: center; padding: 28px; color: var(--text-dim);"><span class="material-symbols-rounded" style="animation: spin 1s infinite linear;">sync</span> Loading options and patch catalog...</div>`;
   }
 
-  const activeRepos = state.editApp.repos.size > 0 ? Array.from(state.editApp.repos) : state.globalRepos;
+  const seq = (editState.patchesLoadSeq || 0) + 1;
+  editState.patchesLoadSeq = seq;
+  editState.patchesLoadKey = loadKey;
 
-  let [existingOptions, catalog] = await Promise.all([
-    fetchAppOptions(pkg),
-    fetchMorpheCatalog()
-  ]);
+  const isCurrentRun = () => Boolean(state.editApp && state.editApp === editState && state.editApp.patchesLoadSeq === seq);
 
-  // Only trigger backend CLI/download options-fetch if a repo is missing BOTH options file AND catalog patch definitions
-  const missingRepos = activeRepos.filter(repoUrl => {
-    const owner = extractRepoOwner(repoUrl);
-    const hasOptions = Boolean(existingOptions.files && existingOptions.files[owner]);
-    const hasCatalogPatches = Boolean(catalog?.[pkg]?.patches_by_repo?.[repoUrl]?.length > 0);
-    return !hasOptions && !hasCatalogPatches;
-  });
-
-  if (missingRepos.length > 0) {
+  const loadPromise = (async () => {
     try {
-      const fetchRes = await fetch(`/api/options-fetch/${encodeURIComponent(pkg)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repos: missingRepos, force: false })
+      let [existingOptions, catalog] = await Promise.all([
+        fetchAppOptions(pkg),
+        fetchMorpheCatalog()
+      ]);
+      if (!isCurrentRun()) return;
+
+      // Only trigger backend CLI/download options-fetch if a repo is missing matching channel options AND (for latest) catalog patch definitions
+      const missingRepos = activeRepos.filter(repoUrl => {
+        const owner = extractRepoOwner(repoUrl);
+        const desiredChannel = editChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
+        const loadedFile = existingOptions.files?.[owner];
+        const hasOptions = Boolean(loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel));
+        const hasCatalogPatches = desiredChannel === 'latest' && Boolean(catalog?.[pkg]?.patches_by_repo?.[repoUrl]?.length > 0);
+        return !hasOptions && !hasCatalogPatches;
       });
-      if (fetchRes.ok) {
-        existingOptions = await fetchAppOptions(pkg);
+
+      if (missingRepos.length > 0) {
+        try {
+          const fetchRes = await fetch(`/api/options-fetch/${encodeURIComponent(pkg)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ repos: missingRepos, repo_channels: editChannels, force: false })
+          });
+          if (fetchRes.ok) {
+            const fetchedData = await fetchRes.json();
+            existingOptions.files = { ...(existingOptions.files || {}), ...(fetchedData.files || {}) };
+          }
+        } catch (e) {
+          console.warn('Auto options-fetch in edit modal failed:', e);
+        }
+        if (!isCurrentRun()) return;
       }
-    } catch (e) {
-      console.warn('Auto options-fetch in edit modal failed:', e);
-    }
-  }
 
-  state.editApp.repoPatches = {};
+      editState.repoPatches = {};
 
-  activeRepos.forEach(repoUrl => {
-    const owner = extractRepoOwner(repoUrl);
-    const savedPatches = existingOptions.files?.[owner]?.patches || {};
-    const catPatches = catalog?.[pkg]?.patches_by_repo?.[repoUrl] || [];
+      activeRepos.forEach(repoUrl => {
+        const owner = extractRepoOwner(repoUrl);
+        const desiredChannel = editChannels[repoUrl] === 'pre-release' ? 'pre-release' : 'latest';
+        const loadedFile = existingOptions.files?.[owner];
+        const savedPatches = (loadedFile && (!loadedFile.channel || loadedFile.channel === desiredChannel)) ? (loadedFile.patches || {}) : {};
+        const catPatches = desiredChannel === 'latest' ? (catalog?.[pkg]?.patches_by_repo?.[repoUrl] || []) : [];
 
-    const patchList = [];
-    const seenNames = new Set();
+        const patchList = [];
+        const seenNames = new Set();
 
-    catPatches.forEach(cp => {
-      seenNames.add(cp.name);
-      const scope = determinePatchScope(cp.name, cp);
-      const isUniv = scope === 'universal' || cp.isUniversal === true;
-      const isDefault = isUniv ? false : Boolean(cp.default === true || cp.use === true);
-      const saved = savedPatches[cp.name];
-      const isEnabled = (saved !== undefined && saved.enabled !== undefined) ? (saved.enabled === true) : isDefault;
+        catPatches.forEach(cp => {
+          seenNames.add(cp.name);
+          const scope = determinePatchScope(cp.name, cp);
+          const isUniv = scope === 'universal' || cp.isUniversal === true;
+          const isDefault = isUniv ? false : Boolean(cp.default === true || cp.use === true);
+          const saved = savedPatches[cp.name];
+          const isEnabled = (saved !== undefined && saved.enabled !== undefined) ? (saved.enabled === true) : isDefault;
 
-      let initialOptions = {};
-      if (Array.isArray(cp.options)) {
-        cp.options.forEach(opt => {
-          if (opt.key) initialOptions[opt.key] = opt.default ?? opt.value ?? '';
+          let initialOptions = {};
+          if (Array.isArray(cp.options)) {
+            cp.options.forEach(opt => {
+              if (opt.key) initialOptions[opt.key] = opt.default ?? opt.value ?? '';
+            });
+          } else if (cp.options && typeof cp.options === 'object' && !Array.isArray(cp.options)) {
+            initialOptions = JSON.parse(JSON.stringify(cp.options));
+          }
+          if (saved?.options && typeof saved.options === 'object' && !Array.isArray(saved.options)) {
+            Object.assign(initialOptions, JSON.parse(JSON.stringify(saved.options)));
+          }
+          if (Object.keys(initialOptions).length === 0) {
+            initialOptions = null;
+          }
+
+          patchList.push({
+            name: cp.name,
+            description: cp.description,
+            enabled: isEnabled,
+            defaultEnabled: isDefault,
+            options: initialOptions,
+            schemaOptions: Array.isArray(cp.options) ? cp.options : null,
+            repoOwner: owner,
+            repoUrl: repoUrl,
+            scope: determinePatchScope(cp.name, cp),
+          });
         });
-      } else if (cp.options && typeof cp.options === 'object' && !Array.isArray(cp.options)) {
-        initialOptions = JSON.parse(JSON.stringify(cp.options));
-      }
-      if (saved?.options && typeof saved.options === 'object' && !Array.isArray(saved.options)) {
-        Object.assign(initialOptions, JSON.parse(JSON.stringify(saved.options)));
-      }
-      if (Object.keys(initialOptions).length === 0) {
-        initialOptions = null;
-      }
 
-      patchList.push({
-        name: cp.name,
-        description: cp.description,
-        enabled: isEnabled,
-        defaultEnabled: isDefault,
-        options: initialOptions,
-        schemaOptions: Array.isArray(cp.options) ? cp.options : null,
-        repoOwner: owner,
-        repoUrl: repoUrl,
-        scope: determinePatchScope(cp.name, cp),
-      });
-    });
+        for (const [sName, sData] of Object.entries(savedPatches)) {
+          if (!seenNames.has(sName)) {
+            seenNames.add(sName);
+            const isEnabled = (sData.enabled === true);
+            patchList.push({
+              name: sName,
+              description: '(Saved patch)',
+              enabled: isEnabled,
+              defaultEnabled: false,
+              options: (sData.options && typeof sData.options === 'object') ? JSON.parse(JSON.stringify(sData.options)) : null,
+              schemaOptions: null,
+              repoOwner: owner,
+              repoUrl: repoUrl,
+              scope: determinePatchScope(sName, sData),
+            });
+          }
+        }
 
-    for (const [sName, sData] of Object.entries(savedPatches)) {
-      if (!seenNames.has(sName)) {
-        seenNames.add(sName);
-        const isEnabled = (sData.enabled === true);
-        patchList.push({
-          name: sName,
-          description: '(Saved patch)',
-          enabled: isEnabled,
-          defaultEnabled: false,
-          options: (sData.options && typeof sData.options === 'object') ? JSON.parse(JSON.stringify(sData.options)) : null,
-          schemaOptions: null,
-          repoOwner: owner,
+        editState.repoPatches[owner] = {
           repoUrl: repoUrl,
-          scope: determinePatchScope(sName, sData),
-        });
+          owner: owner,
+          channel: desiredChannel,
+          patches: patchList
+        };
+      });
+
+      const owners = Object.keys(editState.repoPatches);
+      const select = document.getElementById('edit-patch-repo-filter');
+      if (select) {
+        select.innerHTML = `<option value="all">All Repositories (${owners.length})</option>` +
+          owners.map(o => {
+            const r = editState.repoPatches[o];
+            return `<option value="${o}">${o} (${cleanRepoSlug(r.repoUrl)})</option>`;
+          }).join('');
+
+        if (!editState.selectedRepoOwner || (editState.selectedRepoOwner !== 'all' && !owners.includes(editState.selectedRepoOwner))) {
+          editState.selectedRepoOwner = 'all';
+        }
+        select.value = editState.selectedRepoOwner;
+      }
+
+      renderEditPatchesList();
+    } finally {
+      if (state.editApp === editState && editState.patchesLoadSeq === seq) {
+        editState.patchesLoadPromise = null;
+        editState.patchesLoadKey = null;
       }
     }
+  })();
 
-    state.editApp.repoPatches[owner] = {
-      repoUrl: repoUrl,
-      owner: owner,
-      patches: patchList
-    };
-  });
-
-  const owners = Object.keys(state.editApp.repoPatches);
-  const select = document.getElementById('edit-patch-repo-filter');
-  if (select) {
-    select.innerHTML = `<option value="all">All Repositories (${owners.length})</option>` +
-      owners.map(o => {
-        const r = state.editApp.repoPatches[o];
-        return `<option value="${o}">${o} (${cleanRepoSlug(r.repoUrl)})</option>`;
-      }).join('');
-
-    if (!state.editApp.selectedRepoOwner || (state.editApp.selectedRepoOwner !== 'all' && !owners.includes(state.editApp.selectedRepoOwner))) {
-      state.editApp.selectedRepoOwner = 'all';
-    }
-    select.value = state.editApp.selectedRepoOwner;
-  }
-
-  renderEditPatchesList();
+  editState.patchesLoadPromise = loadPromise;
+  return loadPromise;
 }
 
 function renderEditPatchesList() {
@@ -5349,7 +7029,9 @@ function renderEditPatchesList() {
   const { patches, totalCount, enabledCount } = getFilteredPatches(false);
 
   if (totalCount === 0) {
-    container.innerHTML = `
+    const hasRepos = (state.editApp?.repos?.size || 0) > 0;
+    container.innerHTML = hasRepos
+      ? `
       <div style="text-align: center; padding: 28px; background: var(--bg-surface-elevated); border-radius: var(--radius-md); border: 1px dashed var(--border-subtle);">
         <span class="material-symbols-rounded" style="font-size: 36px; color: var(--text-dim);">tune</span>
         <div style="font-weight: 600; margin-top: 8px;">No Patches Loaded Yet</div>
@@ -5360,6 +7042,15 @@ function renderEditPatchesList() {
           <span class="material-symbols-rounded">visibility</span>
           <span>See Available Patches</span>
         </button>
+      </div>
+    `
+      : `
+      <div style="text-align: center; padding: 28px; background: var(--bg-surface-elevated); border-radius: var(--radius-md); border: 1px dashed var(--border-subtle);">
+        <span class="material-symbols-rounded" style="font-size: 36px; color: var(--text-dim);">source</span>
+        <div style="font-weight: 600; margin-top: 8px;">No Repositories Selected</div>
+        <p style="color: var(--text-muted); font-size: 0.8125rem; margin-top: 4px;">
+          Select or add at least one repository in the Repositories tab to view available patches.
+        </p>
       </div>
     `;
     updateEditPatchCounts(0, 0);
@@ -5451,30 +7142,43 @@ async function saveEditAppModal() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          meta: { package: pkg, repo: repoData.repoUrl },
+          channel: repoData.channel || 'latest',
+          meta: { package: pkg, repo: repoData.repoUrl, channel: repoData.channel || 'latest' },
           patches: patchesPayload
         })
       });
       if (optRes.ok) savedOptionsCount++;
     }
 
-    // 2. Only update config.yaml if Repositories or Aliases were modified
-    const aliases = collectAliasData(false);
-    const finalRepos = Array.from(state.editApp.repos || []);
-    const initialRepos = Array.from(state.editApp.initialRepos || []);
+    // 2. Only update config.yaml if Repositories, Channels, Aliases, or Architecture were modified
+    const aliases = state.editApp.aliasesHydrated
+      ? collectAliasData(false)
+      : (state.editApp.aliases || []).filter(a => a && a.name && Array.isArray(a.aliases) && a.aliases.length > 0).map(a => ({ name: a.name, aliases: a.aliases }));
+    const finalRepoUrls = Array.from(state.editApp.repos || []);
+    const initialRepoUrls = Array.from(state.editApp.initialRepos || []);
+    const finalChannels = state.editApp.repoChannels || {};
+    const initialChannels = state.editApp.initialRepoChannels || {};
     const initialAliasesStr = state.editApp.initialAliases || '[]';
     const currentAliasesStr = JSON.stringify(aliases);
 
-    const reposChanged = finalRepos.length !== initialRepos.length ||
-      !finalRepos.every(r => initialRepos.includes(r));
+    const sysArch = state.systemArch || 'arm64-v8a';
+    const selectedArch = document.getElementById('edit-app-arch')?.value || state.editApp.initialArch || sysArch;
+    const archChanged = selectedArch !== (state.editApp.initialArch || sysArch);
+
+    const reposChanged = finalRepoUrls.length !== initialRepoUrls.length ||
+      !finalRepoUrls.every(r => initialRepoUrls.includes(r));
+    const channelsChanged = finalRepoUrls.some(r => (finalChannels[r] || 'latest') !== (initialChannels[r] || 'latest'));
     const aliasesChanged = currentAliasesStr !== initialAliasesStr;
 
     let configUpdated = false;
-    if (reposChanged || aliasesChanged) {
+    if (reposChanged || channelsChanged || aliasesChanged || archChanged) {
+      const finalRepos = finalRepoUrls.map(u => ({ url: u, 'pre-release': finalChannels[u] === 'pre-release' }));
       const payload = {
         package: pkg,
         repos: finalRepos,
+        repo_channels: finalChannels,
         patch_aliases: aliases,
+        override_arch: selectedArch,
       };
 
       const cfgRes = await fetch('/api/config/app', {
@@ -5553,6 +7257,61 @@ function showToast(message, type = 'info') {
 function escapeHtml(str) {
   if (!str) return '';
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard Copy Utility (Secure Context + Plain HTTP Fallback)
+// ---------------------------------------------------------------------------
+function legacyCopyToClipboard(text) {
+  const previouslyFocused = document.activeElement;
+  const host = document.querySelector('.modal-backdrop.open') || document.body;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.setAttribute('aria-hidden', 'true');
+  textarea.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;outline:none;opacity:0;pointer-events:none;';
+
+  host.appendChild(textarea);
+  let copied = false;
+  try {
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    copied = document.execCommand('copy');
+  } catch (_) {
+    copied = false;
+  } finally {
+    textarea.remove();
+    if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
+      try {
+        previouslyFocused.focus({ preventScroll: true });
+      } catch (_) {}
+    }
+  }
+  return copied;
+}
+
+async function writeTextToClipboard(text) {
+  const value = String(text ?? '');
+  if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch (_) {
+      // Fall through to execCommand fallback if Clipboard API permission is denied
+    }
+  }
+  return legacyCopyToClipboard(value);
+}
+
+async function copyToClipboard(text, successMessage, errorMessage = 'Failed to copy to clipboard', toastType = 'success') {
+  const ok = await writeTextToClipboard(text);
+  if (ok) {
+    if (successMessage) showToast(successMessage, toastType);
+  } else {
+    showToast(errorMessage, 'error');
+  }
+  return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -5654,8 +7413,9 @@ async function loadFiles(subpath = '') {
 
       // Directories
       for (const d of data.dirs) {
+        const encodedDirPath = encodeURIComponent(d.path);
         rowsHtml += `
-          <tr class="file-table-row" style="border-bottom: 1px solid var(--border-subtle); cursor: pointer;" onclick="loadFiles('${escapeHtml(d.path)}')">
+          <tr class="file-table-row" style="border-bottom: 1px solid var(--border-subtle); cursor: pointer;" onclick="loadFiles(decodeURIComponent('${encodedDirPath}'))">
             <td style="padding: 10px 16px; width: 36px; text-align: center;">
               <span class="material-symbols-rounded" style="color: var(--primary-cyan); font-size: 20px; vertical-align: middle;">folder</span>
             </td>
@@ -5669,10 +7429,15 @@ async function loadFiles(subpath = '') {
             </td>
             <td class="col-mtime" style="padding: 10px 16px; color: var(--text-dim); font-size: 0.8125rem; font-family: var(--font-mono);">${escapeHtml(d.mtime)}</td>
             <td style="padding: 10px 16px; text-align: right;">
-              <button class="btn btn-secondary btn-sm" type="button" onclick="event.stopPropagation(); loadFiles('${escapeHtml(d.path)}')">
-                <span>Open</span>
-                <span class="material-symbols-rounded" style="font-size: 15px;">arrow_forward</span>
-              </button>
+              <div style="display: inline-flex; gap: 6px; justify-content: flex-end; align-items: center;">
+                <button class="btn btn-secondary btn-sm" type="button" onclick="event.stopPropagation(); loadFiles(decodeURIComponent('${encodedDirPath}'))">
+                  <span>Open</span>
+                  <span class="material-symbols-rounded" style="font-size: 15px;">arrow_forward</span>
+                </button>
+                <button class="btn btn-danger btn-sm btn-icon-only" type="button" title="Delete directory" aria-label="Delete ${escapeHtml(d.name)}" onclick="event.stopPropagation(); openDeleteFileModal(decodeURIComponent('${encodedDirPath}'))">
+                  <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+                </button>
+              </div>
             </td>
           </tr>
         `;
@@ -5683,6 +7448,7 @@ async function loadFiles(subpath = '') {
         let iconHtml = '<span class="material-symbols-rounded" style="color: var(--text-dim); font-size: 20px; vertical-align: middle;">description</span>';
         let badgeHtml = '';
         let actionButtonsHtml = '';
+        const encodedFilePath = encodeURIComponent(f.path);
 
         if (f.is_apk) {
           iconHtml = '<span class="material-symbols-rounded" style="color: var(--color-success); font-size: 20px; vertical-align: middle;">android</span>';
@@ -5696,16 +7462,14 @@ async function loadFiles(subpath = '') {
         } else if (f.is_result_json) {
           iconHtml = '<span class="material-symbols-rounded" style="color: var(--primary-cyan); font-size: 20px; vertical-align: middle;">analytics</span>';
           actionButtonsHtml = `
-            <div style="display: inline-flex; gap: 6px; justify-content: flex-end;">
-              <button onclick="viewResultJson('${f.url}', '${escapeHtml(f.name)}', '${escapeHtml(data.current_path)}')" class="btn btn-primary btn-sm" type="button" style="display: inline-flex; align-items: center; gap: 4px;" title="View patch audit results">
-                <span class="material-symbols-rounded" style="font-size: 15px;">visibility</span>
-                <span class="file-action-text">View</span>
-              </button>
-              <a href="${f.url}?download=1" download="${escapeHtml(f.name)}" class="btn btn-secondary btn-sm" style="display: inline-flex; align-items: center; gap: 4px;" title="Download raw result.json">
-                <span class="material-symbols-rounded" style="font-size: 15px;">download</span>
-                <span class="file-action-text">Download</span>
-              </a>
-            </div>
+            <button onclick="viewResultJson('${f.url}', '${escapeHtml(f.name)}', '${escapeHtml(data.current_path)}')" class="btn btn-primary btn-sm" type="button" style="display: inline-flex; align-items: center; gap: 4px;" title="View patch audit results">
+              <span class="material-symbols-rounded" style="font-size: 15px;">visibility</span>
+              <span class="file-action-text">View</span>
+            </button>
+            <a href="${f.url}?download=1" download="${escapeHtml(f.name)}" class="btn btn-secondary btn-sm" style="display: inline-flex; align-items: center; gap: 4px;" title="Download raw result.json">
+              <span class="material-symbols-rounded" style="font-size: 15px;">download</span>
+              <span class="file-action-text">Download</span>
+            </a>
           `;
         } else {
           actionButtonsHtml = `
@@ -5728,7 +7492,12 @@ async function loadFiles(subpath = '') {
             <td style="padding: 10px 16px; color: var(--text-muted); font-size: 0.8125rem; font-family: var(--font-mono);">${escapeHtml(f.size)}</td>
             <td class="col-mtime" style="padding: 10px 16px; color: var(--text-dim); font-size: 0.8125rem; font-family: var(--font-mono);">${escapeHtml(f.mtime)}</td>
             <td style="padding: 10px 16px; text-align: right;">
-              ${actionButtonsHtml}
+              <div style="display: inline-flex; gap: 6px; justify-content: flex-end; align-items: center;">
+                ${actionButtonsHtml}
+                <button class="btn btn-danger btn-sm btn-icon-only" type="button" title="Delete file" aria-label="Delete ${escapeHtml(f.name)}" onclick="openDeleteFileModal(decodeURIComponent('${encodedFilePath}'))">
+                  <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+                </button>
+              </div>
             </td>
           </tr>
         `;
@@ -5997,6 +7766,8 @@ async function openObtainiumModal(specificPackage = null) {
     qrContainer.innerHTML = '<span class="material-symbols-rounded" style="font-size: 32px; color: #0d0e12; animation: spin 1s infinite linear;">sync</span>';
   }
 
+  cachedObtainiumExport = null;
+
   try {
     const res = await fetch('/api/obtainium/export');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -6095,34 +7866,1275 @@ function closeObtainiumModal() {
   document.getElementById('modal-obtainium')?.classList.remove('open');
 }
 
-function copyObtainiumJson() {
+async function copyObtainiumJson() {
   if (!cachedObtainiumExport) {
-    fetch('/api/obtainium/export')
-      .then(res => res.json())
-      .then(data => {
-        cachedObtainiumExport = data;
-        navigator.clipboard.writeText(JSON.stringify(data, null, 2)).then(() => {
-          showToast('Obtainium JSON copied to clipboard!', 'success');
-        });
-      })
-      .catch(err => showToast('Failed to copy: ' + err.message, 'error'));
+    try {
+      const res = await fetch('/api/obtainium/export');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      cachedObtainiumExport = data;
+      const ok = await writeTextToClipboard(JSON.stringify(data, null, 2));
+      if (ok) {
+        showToast('Obtainium JSON copied to clipboard!', 'success');
+      } else {
+        showToast('Obtainium JSON loaded — click Copy JSON Payload again to copy', 'info');
+      }
+    } catch (err) {
+      showToast('Failed to copy: ' + err.message, 'error');
+    }
     return;
   }
-  navigator.clipboard.writeText(JSON.stringify(cachedObtainiumExport, null, 2)).then(() => {
-    showToast('Obtainium JSON copied to clipboard!', 'success');
-  }).catch(err => {
-    showToast('Failed to copy to clipboard', 'error');
-  });
+  await copyToClipboard(
+    JSON.stringify(cachedObtainiumExport, null, 2),
+    'Obtainium JSON copied to clipboard!',
+    'Failed to copy to clipboard'
+  );
 }
 
 function copyFdroidRepoUrl() {
   const customBase = state.settings?.system?.base_url;
-  const repoUrl = (customBase && customBase.trim()) ? customBase.trim().replace(/\/+$/, '') : window.location.origin;
-  navigator.clipboard.writeText(repoUrl).then(() => {
-    showToast(`F-Droid Repo URL copied: ${repoUrl}`, 'success');
-  }).catch(() => {
-    showToast('Failed to copy URL', 'error');
+  const base = (customBase && customBase.trim()) ? customBase.trim().replace(/\/+$/, '') : window.location.origin;
+  const repoUrl = `${base}/repo`;
+  copyToClipboard(repoUrl, `F-Droid Repo URL copied: ${repoUrl}`, 'Failed to copy URL');
+}
+
+// ---------------------------------------------------------------------------
+// Browse APKs File/Directory Deletion Modal
+// ---------------------------------------------------------------------------
+const deleteFileModalState = {
+  path: '',
+  isDeleting: false,
+  pipelineRunning: false,
+  loaded: false,
+};
+
+function initDeleteFileModalListeners() {
+  const modal = document.getElementById('modal-delete-file');
+  document.getElementById('btn-delete-file-close-x')?.addEventListener('click', closeDeleteFileModal);
+  document.getElementById('btn-delete-file-cancel')?.addEventListener('click', closeDeleteFileModal);
+  document.getElementById('btn-delete-file-confirm')?.addEventListener('click', confirmDeleteFile);
+  document.getElementById('btn-delete-file-expand')?.addEventListener('click', toggleDeleteFileList);
+  modal?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-delete-file' && !deleteFileModalState.isDeleting) {
+      closeDeleteFileModal();
+    }
   });
+}
+
+function setDeleteFileListExpanded(expanded) {
+  const listEl = document.getElementById('delete-file-list');
+  const btnEl = document.getElementById('btn-delete-file-expand');
+  if (listEl) listEl.classList.toggle('hidden', !expanded);
+  if (btnEl) {
+    btnEl.classList.toggle('open', expanded);
+    btnEl.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    btnEl.title = expanded ? 'Hide files' : 'Show files';
+  }
+}
+
+function setDeleteFileExpandable(expandable) {
+  const btnEl = document.getElementById('btn-delete-file-expand');
+  const iconEl = document.getElementById('delete-file-expand-icon');
+  if (!btnEl || !iconEl) return;
+  btnEl.disabled = !expandable;
+  btnEl.style.pointerEvents = expandable ? 'auto' : 'none';
+  btnEl.style.cursor = expandable ? 'pointer' : 'default';
+  btnEl.style.padding = expandable ? '2px 6px' : '0';
+  btnEl.style.marginRight = expandable ? '-6px' : '0';
+  iconEl.classList.toggle('hidden', !expandable);
+}
+
+function toggleDeleteFileList() {
+  const listEl = document.getElementById('delete-file-list');
+  const btnEl = document.getElementById('btn-delete-file-expand');
+  if (!listEl || !btnEl || btnEl.disabled) return;
+  const willExpand = listEl.classList.contains('hidden');
+  setDeleteFileListExpanded(willExpand);
+}
+
+function showDeleteFileError(msg) {
+  const box = document.getElementById('delete-file-error-box');
+  const text = document.getElementById('delete-file-error-text');
+  if (!box || !text) return;
+  if (!msg) {
+    box.classList.add('hidden');
+    text.textContent = '';
+  } else {
+    text.textContent = msg;
+    box.classList.remove('hidden');
+  }
+}
+
+function setDeleteFileControlsLocked(locked) {
+  deleteFileModalState.isDeleting = locked;
+  const closeX = document.getElementById('btn-delete-file-close-x');
+  const cancelBtn = document.getElementById('btn-delete-file-cancel');
+  const confirmBtn = document.getElementById('btn-delete-file-confirm');
+  if (closeX) closeX.disabled = locked;
+  if (cancelBtn) cancelBtn.disabled = locked;
+  if (confirmBtn) {
+    confirmBtn.disabled = locked || deleteFileModalState.pipelineRunning || !deleteFileModalState.loaded;
+    confirmBtn.innerHTML = locked
+      ? `<span class="material-symbols-rounded" style="font-size: 16px; animation: spin 1s infinite linear;">sync</span><span>Deleting...</span>`
+      : `<span class="material-symbols-rounded" style="font-size: 16px;">delete</span><span>Delete</span>`;
+  }
+}
+
+function closeDeleteFileModal() {
+  if (deleteFileModalState.isDeleting) return;
+  document.getElementById('modal-delete-file')?.classList.remove('open');
+}
+
+async function openDeleteFileModal(relPath) {
+  const modal = document.getElementById('modal-delete-file');
+  if (!modal) return;
+
+  deleteFileModalState.path = relPath;
+  deleteFileModalState.isDeleting = false;
+  deleteFileModalState.pipelineRunning = false;
+  deleteFileModalState.loaded = false;
+
+  const titleEl = document.getElementById('delete-file-modal-title');
+  const pathEl = document.getElementById('delete-file-modal-path');
+  const summaryEl = document.getElementById('delete-file-modal-summary');
+  const typeEl = document.getElementById('delete-file-type');
+  const contentsEl = document.getElementById('delete-file-contents');
+  const sizeEl = document.getElementById('delete-file-size');
+  const warnEl = document.getElementById('delete-file-pipeline-warning');
+  const feedEl = document.getElementById('delete-file-feed-notice');
+  const feedTextEl = document.getElementById('delete-file-feed-text');
+  const expandBtn = document.getElementById('btn-delete-file-expand');
+  const listEl = document.getElementById('delete-file-list');
+
+  const leafName = relPath.split('/').filter(Boolean).pop() || relPath;
+  if (titleEl) titleEl.textContent = `Delete ${leafName}`;
+  if (pathEl) pathEl.textContent = `apps/patched/${relPath}`;
+  if (summaryEl) summaryEl.textContent = 'Inspecting item details...';
+  if (typeEl) typeEl.textContent = 'Checking...';
+  if (contentsEl) contentsEl.textContent = 'Checking...';
+  if (sizeEl) sizeEl.textContent = 'Checking...';
+  if (warnEl) warnEl.classList.add('hidden');
+  if (feedEl) feedEl.classList.add('hidden');
+  if (feedTextEl) feedTextEl.textContent = '';
+  if (listEl) listEl.innerHTML = '';
+  setDeleteFileExpandable(false);
+  setDeleteFileListExpanded(false);
+  showDeleteFileError('');
+
+  setDeleteFileControlsLocked(false);
+  modal.classList.add('open');
+
+  try {
+    const res = await fetch(`/api/files/info?path=${encodeURIComponent(relPath)}`, { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    if (deleteFileModalState.path !== relPath) return;
+
+    deleteFileModalState.pipelineRunning = Boolean(data.pipeline_running);
+    deleteFileModalState.loaded = true;
+    if (warnEl) warnEl.classList.toggle('hidden', !deleteFileModalState.pipelineRunning);
+
+    if (titleEl) titleEl.textContent = data.is_dir ? `Delete ${data.name}/` : `Delete ${data.name}`;
+    if (summaryEl) {
+      summaryEl.textContent = data.is_dir
+        ? 'This directory and all files inside it will be permanently deleted.'
+        : 'This file will be permanently deleted from disk.';
+    }
+    if (typeEl) typeEl.textContent = data.is_dir ? 'Directory' : 'File';
+
+    if (contentsEl) {
+      if (data.is_dir) {
+        const fileWord = data.file_count === 1 ? 'file' : 'files';
+        const subText = data.dir_count > 0
+          ? ` across ${data.dir_count} ${data.dir_count === 1 ? 'subfolder' : 'subfolders'}`
+          : '';
+        contentsEl.textContent = `${data.file_count} ${fileWord}${subText}`;
+      } else {
+        contentsEl.textContent = '1 file';
+      }
+    }
+    if (sizeEl) sizeEl.textContent = data.formatted_size || '0 B';
+
+    const fileEntries = Array.isArray(data.files) ? data.files : [];
+    if (expandBtn && listEl) {
+      if (data.is_dir && fileEntries.length > 0) {
+        let rows = fileEntries.map((entry) => `
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; font-size: 0.75rem; font-family: var(--font-mono);">
+            <span style="color: var(--text-muted); word-break: break-all; min-width: 0;" title="${escapeHtml(entry.path)}">${escapeHtml(entry.path)}</span>
+            <span style="color: var(--text-main); flex-shrink: 0; white-space: nowrap;">${escapeHtml(entry.formatted_size || '0 B')}</span>
+          </div>
+        `).join('');
+        if (data.files_truncated) {
+          rows += `<div style="font-size: 0.75rem; color: var(--text-dim); font-style: italic;">Showing first ${fileEntries.length} of ${data.file_count} files...</div>`;
+        }
+        listEl.innerHTML = rows;
+        setDeleteFileExpandable(true);
+      } else {
+        setDeleteFileExpandable(false);
+        listEl.innerHTML = '';
+      }
+      setDeleteFileListExpanded(false);
+    }
+
+    const affected = Array.isArray(data.affected_versions) ? data.affected_versions : [];
+    if (feedEl && feedTextEl) {
+      if (affected.length > 0) {
+        const verCount = affected.length;
+        feedTextEl.textContent = `This will also remove ${verCount} ${verCount === 1 ? 'version' : 'versions'} from patched.json and update Obtainium / F-Droid feeds. config.yaml and apps/original/ are not modified.`;
+        feedEl.classList.remove('hidden');
+      } else {
+        feedEl.classList.add('hidden');
+      }
+    }
+
+    setDeleteFileControlsLocked(false);
+  } catch (e) {
+    if (deleteFileModalState.path !== relPath) return;
+    if (summaryEl) summaryEl.textContent = 'Could not load item details.';
+    if (typeEl) typeEl.textContent = 'Unknown';
+    if (contentsEl) contentsEl.textContent = 'Unknown';
+    if (sizeEl) sizeEl.textContent = 'Unknown';
+    showDeleteFileError(e.message);
+  }
+}
+
+async function confirmDeleteFile() {
+  const relPath = deleteFileModalState.path;
+  if (!relPath || deleteFileModalState.isDeleting || deleteFileModalState.pipelineRunning || !deleteFileModalState.loaded) {
+    return;
+  }
+
+  showDeleteFileError('');
+  setDeleteFileControlsLocked(true);
+
+  try {
+    const res = await fetch(`/api/files?path=${encodeURIComponent(relPath)}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Deletion failed (HTTP ${res.status})`);
+    }
+
+    setDeleteFileControlsLocked(false);
+    closeDeleteFileModal();
+
+    const freedMsg = data.freed_bytes > 0 ? ` (freed ${data.formatted_freed})` : '';
+    showToast(`Deleted ${data.name}${freedMsg}`, 'success');
+
+    loadFiles(state.currentFilesPath || '');
+    loadStatus();
+    if (data.registry_updated) {
+      loadConfig();
+    }
+  } catch (e) {
+    setDeleteFileControlsLocked(false);
+    showDeleteFileError(e.message);
+    showToast(`Error deleting item: ${e.message}`, 'error');
+  }
+}
+
+// ============================================================================
+// Card Overflow Menu (⋮)
+// ============================================================================
+
+function initCardMoreMenuListeners() {
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.card-more-wrap')) {
+      closeAllCardMoreMenus();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeAllCardMoreMenus();
+      if (document.getElementById('modal-delete-app')?.classList.contains('open')) {
+        closeDeleteAppModal();
+      }
+      if (document.getElementById('modal-delete-file')?.classList.contains('open')) {
+        closeDeleteFileModal();
+      }
+    }
+  });
+}
+
+function closeAllCardMoreMenus(exceptPkg = null) {
+  document.querySelectorAll('.card-more-menu.open').forEach((menu) => {
+    if (exceptPkg && menu.id === `more-menu-${exceptPkg}`) return;
+    menu.classList.remove('open');
+    menu.closest('.app-card')?.classList.remove('menu-open');
+    const btn = menu.parentElement?.querySelector('[aria-haspopup="true"]');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  });
+}
+
+function toggleCardMoreMenu(pkg, event) {
+  if (event) event.stopPropagation();
+  const menu = document.getElementById(`more-menu-${pkg}`);
+  const btn = document.getElementById(`more-btn-${pkg}`);
+  if (!menu) return;
+
+  const willOpen = !menu.classList.contains('open');
+  closeAllCardMoreMenus(pkg);
+
+  if (willOpen) {
+    menu.classList.add('open');
+    menu.closest('.app-card')?.classList.add('menu-open');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+  } else {
+    menu.classList.remove('open');
+    menu.closest('.app-card')?.classList.remove('menu-open');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+}
+
+// ============================================================================
+// Manual Base Package Upload Modal (.apk / .xapk, chunked)
+// ============================================================================
+
+const uploadPackageState = {
+  pkg: '',
+  originalRoot: 'apps/original',
+  file: null,
+  ext: '',
+  versionsOnDisk: [],
+  suggestedVersions: [],
+  inspected: null,
+  inspectSeq: 0,
+  inspecting: false,
+  versionTouchedByUser: false,
+  packageMismatch: false,
+  splitOnlyError: false,
+  allowServerAutoVersion: false,
+  isUploading: false,
+  abortRequested: false,
+  activeXhr: null,
+  activeUploadId: '',
+  activeVersion: '',
+};
+
+function formatUploadBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+}
+
+function initUploadPackageModalListeners() {
+  const modal = document.getElementById('modal-upload-package');
+  const closeX = document.getElementById('btn-upload-modal-close-x');
+  const cancelBtn = document.getElementById('btn-upload-cancel');
+  const submitBtn = document.getElementById('btn-upload-submit');
+  const versionInput = document.getElementById('upload-version-input');
+  const dropzone = document.getElementById('upload-dropzone');
+  const fileInput = document.getElementById('upload-file-input');
+
+  closeX?.addEventListener('click', () => closeUploadPackageModal());
+  cancelBtn?.addEventListener('click', () => {
+    if (uploadPackageState.isUploading) {
+      cancelActivePackageUpload();
+    } else {
+      closeUploadPackageModal();
+    }
+  });
+  modal?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-upload-package' && !uploadPackageState.isUploading) {
+      closeUploadPackageModal();
+    }
+  });
+
+  versionInput?.addEventListener('input', () => {
+    uploadPackageState.versionTouchedByUser = Boolean((versionInput.value || '').trim());
+    renderUploadInspectionState();
+    updateUploadDestinationPreview();
+  });
+
+  dropzone?.addEventListener('click', () => {
+    if (!uploadPackageState.isUploading) fileInput?.click();
+  });
+  dropzone?.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && !uploadPackageState.isUploading) {
+      e.preventDefault();
+      fileInput?.click();
+    }
+  });
+  dropzone?.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (!uploadPackageState.isUploading) {
+      dropzone.style.borderColor = 'var(--primary-cyan)';
+      dropzone.style.background = 'rgba(32, 207, 206, 0.08)';
+    }
+  });
+  dropzone?.addEventListener('dragleave', () => {
+    dropzone.style.borderColor = 'var(--border-subtle)';
+    dropzone.style.background = 'var(--bg-surface-elevated)';
+  });
+  dropzone?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzone.style.borderColor = 'var(--border-subtle)';
+    dropzone.style.background = 'var(--bg-surface-elevated)';
+    if (uploadPackageState.isUploading) return;
+    const droppedFile = e.dataTransfer?.files?.[0];
+    if (droppedFile) handleSelectedUploadFile(droppedFile);
+  });
+
+  fileInput?.addEventListener('change', (e) => {
+    const chosen = e.target?.files?.[0];
+    if (chosen) handleSelectedUploadFile(chosen);
+  });
+
+  submitBtn?.addEventListener('click', () => {
+    startChunkedPackageUpload();
+  });
+}
+
+function showUploadError(msg) {
+  const box = document.getElementById('upload-error-box');
+  const txt = document.getElementById('upload-error-text');
+  if (txt) txt.textContent = msg || '';
+  if (box) {
+    if (msg) box.classList.remove('hidden');
+    else box.classList.add('hidden');
+  }
+}
+
+function getConfiguredArchForPackage(pkg) {
+  const sysArch = state.systemArch || 'arm64-v8a';
+  const app = (state.configuredApps || []).find(a => (a.package || a.package_name) === pkg);
+  return (app && (app.override_arch || app.architecture)) || sysArch;
+}
+
+function applyDetectedUploadVersion(ver) {
+  const versionInput = document.getElementById('upload-version-input');
+  if (versionInput && ver) {
+    versionInput.value = ver;
+    uploadPackageState.versionTouchedByUser = false;
+    renderUploadInspectionState();
+    updateUploadDestinationPreview();
+  }
+}
+
+function resetUploadInspectionUI() {
+  uploadPackageState.inspected = null;
+  uploadPackageState.inspecting = false;
+  uploadPackageState.packageMismatch = false;
+  uploadPackageState.splitOnlyError = false;
+  uploadPackageState.allowServerAutoVersion = false;
+  const box = document.getElementById('upload-inspect-box');
+  const chips = document.getElementById('upload-inspect-chips');
+  const note = document.getElementById('upload-inspect-note');
+  if (box) box.classList.add('hidden');
+  if (chips) chips.innerHTML = '';
+  if (note) {
+    note.classList.add('hidden');
+    note.innerHTML = '';
+  }
+}
+
+function renderUploadInspectionState() {
+  const box = document.getElementById('upload-inspect-box');
+  const statusEl = document.getElementById('upload-inspect-status');
+  const chipsEl = document.getElementById('upload-inspect-chips');
+  const noteEl = document.getElementById('upload-inspect-note');
+  if (!box) return;
+
+  if (!uploadPackageState.file) {
+    box.classList.add('hidden');
+    return;
+  }
+
+  box.classList.remove('hidden');
+
+  if (uploadPackageState.inspecting) {
+    if (statusEl) {
+      statusEl.textContent = 'Inspecting...';
+      statusEl.style.color = 'var(--primary-cyan)';
+    }
+    if (chipsEl) chipsEl.innerHTML = '';
+    if (noteEl) noteEl.classList.add('hidden');
+    return;
+  }
+
+  const info = uploadPackageState.inspected;
+  if (!info) {
+    box.classList.add('hidden');
+    return;
+  }
+
+  const targetPkg = uploadPackageState.pkg;
+  const targetArch = getConfiguredArchForPackage(targetPkg);
+  const currentVer = (document.getElementById('upload-version-input')?.value || '').trim();
+  const chips = [];
+  const notes = [];
+
+  if (!info.ok) {
+    if (statusEl) {
+      statusEl.textContent = 'Server check pending';
+      statusEl.style.color = 'var(--text-dim)';
+    }
+    if (info.abis && info.abis.length > 0) {
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono);">ABI: ${escapeHtml(info.abis.join(', '))}</span>`);
+    }
+    notes.push(`<span style="color: var(--text-muted);">Could not inspect archive locally (${escapeHtml(info.error || 'unsupported structure')}). You can still upload (leave Target Version blank to auto-detect on the server).</span>`);
+  } else {
+    const pkgMatches = !info.packageName || info.packageName === targetPkg;
+    const pkgIcon = pkgMatches ? '✓' : '✗';
+    const pkgColor = pkgMatches ? 'var(--color-success, #10b981)' : 'var(--color-danger)';
+    if (info.packageName) {
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono); border-color: ${pkgColor}; color: ${pkgColor};">${pkgIcon} ${escapeHtml(info.packageName)}</span>`);
+    }
+
+    if (info.versionName) {
+      const vcSuffix = info.versionCode !== null && info.versionCode !== undefined ? ` (vc ${info.versionCode})` : '';
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono);">v${escapeHtml(info.versionName)}${escapeHtml(vcSuffix)}</span>`);
+    }
+
+    if (info.abis && info.abis.length > 0) {
+      const archMatch = targetArch === 'universal' || targetArch === 'all' || info.abis.includes(targetArch);
+      const archColor = archMatch ? 'var(--color-success, #10b981)' : 'var(--color-warning)';
+      const archIcon = archMatch ? '✓' : '⚠';
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono); border-color: ${archColor}; color: ${archColor};">${archIcon} ${escapeHtml(info.abis.join(', '))}</span>`);
+      if (!archMatch) {
+        notes.push(`<span style="color: var(--color-warning);">ABI mismatch: package has ${escapeHtml(info.abis.join(', '))}, but ${escapeHtml(targetPkg)} targets ${escapeHtml(targetArch)}.</span>`);
+      }
+    } else {
+      chips.push(`<span class="meta-chip" style="font-family: var(--font-mono);">No native libs</span>`);
+    }
+
+    if (info.isSplitBundle && info.format === 'apk') {
+      notes.push(`<span style="color: var(--color-danger);">This is a split APK, not a standalone base APK. Upload a full .xapk/.apkm/.apks bundle or standalone .apk instead.</span>`);
+    } else if (!pkgMatches) {
+      notes.push(`<span style="color: var(--color-danger);">Package mismatch: file is <code>${escapeHtml(info.packageName)}</code>, expected <code>${escapeHtml(targetPkg)}</code>.</span>`);
+    } else if (info.versionName && currentVer && currentVer !== info.versionName) {
+      const safeVer = escapeHtml(info.versionName).replace(/'/g, "\\'");
+      notes.push(`<span style="color: var(--color-warning);">Target Version differs from manifest (<code>${escapeHtml(info.versionName)}</code>). <button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono); margin-left: 4px;" onclick="applyDetectedUploadVersion('${safeVer}')">Use detected</button></span>`);
+    }
+
+    if (Array.isArray(info.warnings)) {
+      for (const w of info.warnings) {
+        if (!info.isSplitBundle || info.format !== 'apk') {
+          notes.push(`<span style="color: var(--color-warning);">${escapeHtml(w)}</span>`);
+        }
+      }
+    }
+
+    if (statusEl) {
+      if (uploadPackageState.packageMismatch || uploadPackageState.splitOnlyError) {
+        statusEl.textContent = 'Blocked';
+        statusEl.style.color = 'var(--color-danger)';
+      } else if (notes.length > 0) {
+        statusEl.textContent = 'Warning';
+        statusEl.style.color = 'var(--color-warning)';
+      } else {
+        statusEl.textContent = 'Verified';
+        statusEl.style.color = 'var(--color-success, #10b981)';
+      }
+    }
+  }
+
+  if (chipsEl) chipsEl.innerHTML = chips.join('');
+  if (noteEl) {
+    if (notes.length > 0) {
+      noteEl.innerHTML = notes.join('<br>');
+      noteEl.classList.remove('hidden');
+    } else {
+      noteEl.innerHTML = '';
+      noteEl.classList.add('hidden');
+    }
+  }
+}
+
+async function inspectSelectedUploadFile(file) {
+  const seq = ++uploadPackageState.inspectSeq;
+  uploadPackageState.inspecting = true;
+  uploadPackageState.inspected = null;
+  uploadPackageState.packageMismatch = false;
+  uploadPackageState.splitOnlyError = false;
+  uploadPackageState.allowServerAutoVersion = false;
+  renderUploadInspectionState();
+  updateUploadDestinationPreview();
+
+  let res;
+  if (typeof window.inspectPackageFile === 'function') {
+    res = await window.inspectPackageFile(file);
+  } else {
+    res = { ok: false, format: 'unknown', packageName: null, versionName: null, versionCode: null, abis: [], isSplitBundle: false, warnings: [], error: 'Inspector unavailable.' };
+  }
+
+  if (seq !== uploadPackageState.inspectSeq || uploadPackageState.file !== file) {
+    return;
+  }
+
+  uploadPackageState.inspecting = false;
+  uploadPackageState.inspected = res;
+  uploadPackageState.packageMismatch = Boolean(res.ok && res.packageName && res.packageName !== uploadPackageState.pkg);
+  uploadPackageState.splitOnlyError = Boolean(res.ok && res.format === 'apk' && res.isSplitBundle);
+  uploadPackageState.allowServerAutoVersion = Boolean(!res.ok || !res.versionName);
+
+  const versionInput = document.getElementById('upload-version-input');
+  if (res.ok && res.versionName && versionInput && !uploadPackageState.versionTouchedByUser) {
+    versionInput.value = res.versionName;
+  }
+
+  if (uploadPackageState.packageMismatch) {
+    showUploadError(`Selected file belongs to "${res.packageName}", not "${uploadPackageState.pkg}".`);
+  } else if (uploadPackageState.splitOnlyError) {
+    showUploadError('Selected file is a split APK, not a standalone base APK. Upload a standalone .apk or full .xapk/.apkm/.apks bundle.');
+  }
+
+  renderUploadInspectionState();
+  updateUploadDestinationPreview();
+}
+
+function handleSelectedUploadFile(file) {
+  showUploadError('');
+  const name = file.name || '';
+  const match = name.match(/\.(apk|xapk|apkm|apks)$/i);
+  if (!match) {
+    uploadPackageState.inspectSeq++;
+    uploadPackageState.file = null;
+    uploadPackageState.ext = '';
+    resetUploadInspectionUI();
+    const titleEl = document.getElementById('upload-dropzone-title');
+    const subEl = document.getElementById('upload-dropzone-sub');
+    if (titleEl) titleEl.textContent = 'Click to choose or drag & drop a file';
+    if (subEl) subEl.textContent = 'Supports .apk, .xapk, .apkm, and .apks • Uploaded in 5 MB chunks';
+    showUploadError('Unsupported file type. Please choose a .apk, .xapk, .apkm, or .apks file.');
+    updateUploadDestinationPreview();
+    return;
+  }
+
+  uploadPackageState.file = file;
+  uploadPackageState.ext = match[1].toLowerCase();
+
+  const titleEl = document.getElementById('upload-dropzone-title');
+  const subEl = document.getElementById('upload-dropzone-sub');
+  if (titleEl) titleEl.textContent = name;
+  if (subEl) subEl.textContent = `${formatUploadBytes(file.size)} • .${uploadPackageState.ext.toUpperCase()} ready to upload`;
+  inspectSelectedUploadFile(file);
+}
+
+function updateUploadDestinationPreview() {
+  const versionInput = document.getElementById('upload-version-input');
+  const previewEl = document.getElementById('upload-dest-preview');
+  const warningEl = document.getElementById('upload-overwrite-warning');
+  const submitBtn = document.getElementById('btn-upload-submit');
+
+  const pkg = uploadPackageState.pkg || 'com.example';
+  const ver = (versionInput?.value || '').trim();
+  const ext = uploadPackageState.ext || 'apk';
+  const root = uploadPackageState.originalRoot || 'apps/original';
+
+  if (previewEl) {
+    const verDisplay = ver || (uploadPackageState.allowServerAutoVersion ? '<auto-detect>' : '<version>');
+    previewEl.textContent = `${root}/${pkg}/${verDisplay}/${pkg}.${ext}`;
+  }
+
+  const existsOnDisk = Boolean(ver && uploadPackageState.versionsOnDisk.some(v => v.version === ver));
+  if (warningEl) {
+    if (existsOnDisk) warningEl.classList.remove('hidden');
+    else warningEl.classList.add('hidden');
+  }
+
+  const hasInvalidVer = Boolean(ver && /[\/\\]|\.\./.test(ver));
+  const missingRequiredVer = !ver && !uploadPackageState.allowServerAutoVersion;
+  if (submitBtn) {
+    submitBtn.disabled = (
+      uploadPackageState.isUploading ||
+      uploadPackageState.inspecting ||
+      uploadPackageState.packageMismatch ||
+      uploadPackageState.splitOnlyError ||
+      !uploadPackageState.file ||
+      missingRequiredVer ||
+      hasInvalidVer
+    );
+  }
+}
+
+function renderUploadSuggestedVersions() {
+  const container = document.getElementById('upload-suggested-versions');
+  if (!container) return;
+  const list = uploadPackageState.suggestedVersions || [];
+  if (!list.length) {
+    container.style.display = 'none';
+    container.innerHTML = '';
+    return;
+  }
+
+  container.style.display = 'flex';
+  container.innerHTML = `<span style="font-size: 0.72rem; color: var(--text-dim);">Suggested:</span>` + list.map(item => `
+    <button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono);" onclick="selectSuggestedUploadVersion('${escapeHtml(item.version).replace(/'/g, "\\'")}')">
+      <span>${escapeHtml(item.version)}</span>
+      <span style="opacity: 0.7; font-family: var(--font-sans);">(${escapeHtml(item.label)})</span>
+    </button>
+  `).join('');
+}
+
+function selectSuggestedUploadVersion(ver) {
+  const versionInput = document.getElementById('upload-version-input');
+  if (versionInput) {
+    versionInput.value = ver;
+    uploadPackageState.versionTouchedByUser = true;
+    renderUploadInspectionState();
+    updateUploadDestinationPreview();
+  }
+}
+
+function renderExistingOriginalVersions() {
+  const container = document.getElementById('upload-existing-list');
+  if (!container) return;
+  const list = uploadPackageState.versionsOnDisk || [];
+  if (!list.length) {
+    container.innerHTML = `<span style="color: var(--text-dim);">No original packages stored on disk for this app yet.</span>`;
+    return;
+  }
+
+  container.innerHTML = list.map(item => `
+    <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle);">
+      <div style="min-width: 0;">
+        <div style="font-family: var(--font-mono); font-weight: 600; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">v${escapeHtml(item.version)} &bull; ${escapeHtml(item.filename)}</div>
+        <div style="font-size: 0.72rem; color: var(--text-dim);">${escapeHtml(item.size)} &bull; ${escapeHtml(item.mtime)}</div>
+      </div>
+      <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+        <button type="button" class="btn btn-primary btn-sm btn-icon-only" title="Patch cached original v${escapeHtml(item.version)}" onclick="patchExistingOriginalVersion('${escapeHtml(uploadPackageState.pkg).replace(/'/g, "\\'")}', '${escapeHtml(item.version).replace(/'/g, "\\'")}')">
+          <span class="material-symbols-rounded" style="font-size: 16px;">play_arrow</span>
+        </button>
+        <button type="button" class="btn btn-danger btn-sm btn-icon-only" title="Delete cached original v${escapeHtml(item.version)}" onclick="deleteOriginalPackageVersion('${escapeHtml(uploadPackageState.pkg).replace(/'/g, "\\'")}', '${escapeHtml(item.version).replace(/'/g, "\\'")}')">
+          <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+        </button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function patchExistingOriginalVersion(pkg, ver) {
+  if (uploadPackageState.isUploading || !pkg || !ver) return;
+  closeUploadPackageModal();
+  await runSingleAppPatch(pkg, ver, true);
+}
+
+async function fetchOriginalPackageInfo(pkg, autoFillVersion = false) {
+  const existingList = document.getElementById('upload-existing-list');
+  if (existingList) existingList.innerHTML = `<span style="color: var(--text-dim);">Checking existing files...</span>`;
+  try {
+    const res = await fetch(`/api/original/${encodeURIComponent(pkg)}`);
+    if (!res.ok) throw new Error('Failed to load original package metadata');
+    const data = await res.json();
+    uploadPackageState.originalRoot = data.original_root || 'apps/original';
+    uploadPackageState.versionsOnDisk = data.versions_on_disk || [];
+    uploadPackageState.suggestedVersions = data.suggested_versions || [];
+
+    const versionInput = document.getElementById('upload-version-input');
+    if (
+      autoFillVersion &&
+      versionInput &&
+      !uploadPackageState.versionTouchedByUser &&
+      !uploadPackageState.inspected?.versionName &&
+      !versionInput.value.trim() &&
+      uploadPackageState.suggestedVersions.length > 0
+    ) {
+      versionInput.value = uploadPackageState.suggestedVersions[0].version;
+    }
+
+    renderUploadSuggestedVersions();
+    renderExistingOriginalVersions();
+    updateUploadDestinationPreview();
+  } catch (err) {
+    if (existingList) {
+      existingList.innerHTML = `<span style="color: var(--color-danger);">Could not check existing files: ${escapeHtml(err.message)}</span>`;
+    }
+  }
+}
+
+async function deleteOriginalPackageVersion(pkg, ver) {
+  if (uploadPackageState.isUploading) return;
+  try {
+    const res = await fetch(`/api/original/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || 'Delete failed');
+    }
+    showToast(`Removed original v${ver} for ${pkg}`, 'success');
+    await fetchOriginalPackageInfo(pkg, false);
+  } catch (err) {
+    showToast('Failed to delete original file: ' + err.message, 'error');
+  }
+}
+
+async function openUploadPackageModal(pkg) {
+  const modal = document.getElementById('modal-upload-package');
+  if (!modal) return;
+
+  const catalogItem = (typeof morpheCatalogData !== 'undefined' && morpheCatalogData && morpheCatalogData[pkg]) ? morpheCatalogData[pkg] : null;
+  const friendlyName = catalogItem?.name || getFallbackAppName(pkg);
+
+  uploadPackageState.pkg = pkg;
+  uploadPackageState.file = null;
+  uploadPackageState.ext = '';
+  uploadPackageState.versionsOnDisk = [];
+  uploadPackageState.suggestedVersions = [];
+  uploadPackageState.inspectSeq++;
+  uploadPackageState.versionTouchedByUser = false;
+  resetUploadInspectionUI();
+  uploadPackageState.isUploading = false;
+  uploadPackageState.abortRequested = false;
+  uploadPackageState.activeXhr = null;
+  uploadPackageState.activeUploadId = '';
+  uploadPackageState.activeVersion = '';
+
+  const titleEl = document.getElementById('upload-modal-app-name');
+  const pkgEl = document.getElementById('upload-modal-pkg-name');
+  const versionInput = document.getElementById('upload-version-input');
+  const fileInput = document.getElementById('upload-file-input');
+  const dzTitle = document.getElementById('upload-dropzone-title');
+  const dzSub = document.getElementById('upload-dropzone-sub');
+  const progressBox = document.getElementById('upload-progress-box');
+  const patchNowCb = document.getElementById('upload-patch-now-checkbox');
+
+  if (titleEl) titleEl.textContent = `Upload Base Package • ${friendlyName}`;
+  if (pkgEl) pkgEl.textContent = pkg;
+  if (versionInput) versionInput.value = '';
+  if (fileInput) fileInput.value = '';
+  if (dzTitle) dzTitle.textContent = 'Click to choose or drag & drop a file';
+  if (dzSub) dzSub.textContent = 'Supports .apk, .xapk, .apkm, and .apks • Uploaded in 5 MB chunks';
+  if (progressBox) progressBox.classList.add('hidden');
+  if (patchNowCb) patchNowCb.checked = false;
+
+  showUploadError('');
+  setUploadControlsLocked(false);
+  updateUploadDestinationPreview();
+  modal.classList.add('open');
+
+  await fetchOriginalPackageInfo(pkg, true);
+}
+
+function closeUploadPackageModal() {
+  if (uploadPackageState.isUploading) return;
+  document.getElementById('modal-upload-package')?.classList.remove('open');
+}
+
+function setUploadControlsLocked(locked) {
+  uploadPackageState.isUploading = locked;
+  const versionInput = document.getElementById('upload-version-input');
+  const fileInput = document.getElementById('upload-file-input');
+  const closeX = document.getElementById('btn-upload-modal-close-x');
+  const cancelBtn = document.getElementById('btn-upload-cancel');
+  const submitBtn = document.getElementById('btn-upload-submit');
+
+  if (versionInput) versionInput.disabled = locked;
+  if (fileInput) fileInput.disabled = locked;
+  if (closeX) closeX.disabled = locked;
+  if (cancelBtn) cancelBtn.textContent = locked ? 'Abort Upload' : 'Cancel';
+  if (submitBtn) {
+    const ver = (versionInput?.value || '').trim();
+    const missingRequiredVer = !ver && !uploadPackageState.allowServerAutoVersion;
+    submitBtn.disabled = (
+      locked ||
+      uploadPackageState.inspecting ||
+      uploadPackageState.packageMismatch ||
+      uploadPackageState.splitOnlyError ||
+      !uploadPackageState.file ||
+      missingRequiredVer
+    );
+  }
+}
+
+function updateUploadProgressUI(pct, label, detail) {
+  const box = document.getElementById('upload-progress-box');
+  const bar = document.getElementById('upload-progress-bar');
+  const pctEl = document.getElementById('upload-progress-pct');
+  const labelEl = document.getElementById('upload-progress-label');
+  const detailEl = document.getElementById('upload-progress-detail');
+
+  if (box) box.classList.remove('hidden');
+  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+  if (bar) bar.style.width = `${clamped}%`;
+  if (pctEl) pctEl.textContent = `${clamped}%`;
+  if (labelEl && label) labelEl.textContent = label;
+  if (detailEl && detail !== undefined) detailEl.textContent = detail;
+}
+
+function generateUploadId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '');
+  }
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function sendSingleUploadChunk(url, blob, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    uploadPackageState.activeXhr = xhr;
+    xhr.open('POST', url, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && typeof onProgress === 'function') {
+        onProgress(e.loaded);
+      }
+    };
+
+    xhr.onload = () => {
+      uploadPackageState.activeXhr = null;
+      let parsed = {};
+      try {
+        parsed = JSON.parse(xhr.responseText || '{}');
+      } catch (_) {}
+      resolve({ status: xhr.status, data: parsed });
+    };
+
+    xhr.onerror = () => {
+      uploadPackageState.activeXhr = null;
+      reject(new Error('Network error while uploading chunk.'));
+    };
+
+    xhr.onabort = () => {
+      uploadPackageState.activeXhr = null;
+      reject(new Error('UPLOAD_ABORTED'));
+    };
+
+    xhr.send(blob);
+  });
+}
+
+async function cleanupPartialUpload(pkg, ver, uploadId) {
+  if (!pkg || !uploadId) return;
+  try {
+    const qs = new URLSearchParams({ package_name: pkg, version_name: ver || '', upload_id: uploadId });
+    await fetch(`/api/original/upload?${qs.toString()}`, { method: 'DELETE' });
+  } catch (_) {}
+}
+
+async function cancelActivePackageUpload() {
+  uploadPackageState.abortRequested = true;
+  if (uploadPackageState.activeXhr) {
+    uploadPackageState.activeXhr.abort();
+  }
+  await cleanupPartialUpload(
+    uploadPackageState.pkg,
+    uploadPackageState.activeVersion,
+    uploadPackageState.activeUploadId
+  );
+  setUploadControlsLocked(false);
+  updateUploadProgressUI(0, 'Upload cancelled', '');
+  document.getElementById('upload-progress-box')?.classList.add('hidden');
+  showToast('Package upload cancelled.', 'info');
+}
+
+async function startChunkedPackageUpload() {
+  const pkg = uploadPackageState.pkg;
+  const ver = (document.getElementById('upload-version-input')?.value || '').trim();
+  const file = uploadPackageState.file;
+  const ext = uploadPackageState.ext;
+
+  if (!pkg || !file || !ext) return;
+  if (uploadPackageState.packageMismatch || uploadPackageState.splitOnlyError) return;
+  if (!ver && !uploadPackageState.allowServerAutoVersion) {
+    showUploadError('Please enter a Target Version.');
+    return;
+  }
+  if (ver && /[\/\\]|\.\./.test(ver)) {
+    showUploadError('Version name cannot contain slashes or "..".');
+    return;
+  }
+
+  showUploadError('');
+  uploadPackageState.abortRequested = false;
+  uploadPackageState.activeVersion = ver;
+  setUploadControlsLocked(true);
+
+  let chunkSize = 5 * 1024 * 1024; // 5 MB default (safely under Cloudflare 100 MB cap)
+  const minChunkSize = 512 * 1024;  // 512 KB floor for strict proxy limits
+  let finalResult = null;
+
+  try {
+    while (true) {
+      const uploadId = generateUploadId();
+      uploadPackageState.activeUploadId = uploadId;
+      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+      let hitPayloadTooLarge = false;
+
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        if (uploadPackageState.abortRequested) {
+          throw new Error('UPLOAD_ABORTED');
+        }
+
+        const start = chunkIndex * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const blob = file.slice(start, end);
+
+        const qs = new URLSearchParams({
+          package_name: pkg,
+          version_name: ver,
+          ext,
+          upload_id: uploadId,
+          chunk_index: String(chunkIndex),
+          total_chunks: String(totalChunks),
+        });
+
+        updateUploadProgressUI(
+          (start / file.size) * 100,
+          `Uploading chunk ${chunkIndex + 1} of ${totalChunks}...`,
+          `${formatUploadBytes(start)} / ${formatUploadBytes(file.size)} (${formatUploadBytes(chunkSize)} chunks)`
+        );
+
+        const resp = await sendSingleUploadChunk(`/api/original/upload?${qs.toString()}`, blob, (loaded) => {
+          const totalLoaded = Math.min(file.size, start + loaded);
+          updateUploadProgressUI(
+            (totalLoaded / file.size) * 100,
+            `Uploading chunk ${chunkIndex + 1} of ${totalChunks}...`,
+            `${formatUploadBytes(totalLoaded)} / ${formatUploadBytes(file.size)}`
+          );
+        });
+
+        if (resp.status === 413) {
+          await cleanupPartialUpload(pkg, ver, uploadId);
+          if (chunkSize > minChunkSize) {
+            chunkSize = Math.max(minChunkSize, Math.floor(chunkSize / 2));
+            hitPayloadTooLarge = true;
+            updateUploadProgressUI(
+              0,
+              `Proxy size limit hit — retrying with ${formatUploadBytes(chunkSize)} chunks...`,
+              ''
+            );
+            break;
+          }
+          throw new Error('Upload rejected by proxy/tunnel (HTTP 413 Payload Too Large) even at 512 KB chunks.');
+        }
+
+        if (resp.status < 200 || resp.status >= 300) {
+          await cleanupPartialUpload(pkg, ver, uploadId);
+          throw new Error(resp.data?.detail || `Upload failed with HTTP ${resp.status}`);
+        }
+
+        if (chunkIndex === totalChunks - 1) {
+          finalResult = resp.data;
+        }
+      }
+
+      if (!hitPayloadTooLarge) {
+        break;
+      }
+    }
+
+    const resolvedVer = finalResult?.version_name || ver;
+    updateUploadProgressUI(100, 'Upload complete!', `${finalResult?.filename || `${pkg}.${ext}`} (${formatUploadBytes(file.size)})`);
+    showToast(`Uploaded ${finalResult?.filename || `${pkg}.${ext}`} for v${resolvedVer}`, 'success');
+    const serverWarnings = finalResult?.inspection?.warnings;
+    if (Array.isArray(serverWarnings)) {
+      for (const w of serverWarnings) {
+        showToast(w, 'warning');
+      }
+    }
+
+    const patchNow = Boolean(document.getElementById('upload-patch-now-checkbox')?.checked);
+    setUploadControlsLocked(false);
+    closeUploadPackageModal();
+
+    if (patchNow) {
+      await runSingleAppPatch(pkg, resolvedVer, true);
+    }
+  } catch (err) {
+    if (err.message === 'UPLOAD_ABORTED' || uploadPackageState.abortRequested) {
+      return;
+    }
+    await cleanupPartialUpload(pkg, ver, uploadPackageState.activeUploadId);
+    setUploadControlsLocked(false);
+    showUploadError(err.message || 'Upload failed.');
+    showToast(`Upload failed: ${err.message}`, 'error');
+  }
+}
+
+// ============================================================================
+// Custom Patch Run Modal (Split button options)
+// ============================================================================
+
+const customPatchState = {
+  pkg: '',
+  versionsOnDisk: [],
+  suggestedVersions: [],
+  localOnlyTouched: false,
+};
+
+function initCustomPatchModalListeners() {
+  const modal = document.getElementById('modal-custom-patch');
+  const closeX = document.getElementById('btn-custom-patch-close-x');
+  const cancelBtn = document.getElementById('btn-custom-patch-cancel');
+  const submitBtn = document.getElementById('btn-custom-patch-submit');
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+
+  closeX?.addEventListener('click', closeCustomPatchModal);
+  cancelBtn?.addEventListener('click', closeCustomPatchModal);
+  modal?.addEventListener('click', (e) => {
+    if (e.target.id === 'modal-custom-patch') closeCustomPatchModal();
+  });
+
+  versionInput?.addEventListener('input', () => {
+    if (!customPatchState.localOnlyTouched && localOnlyCb) {
+      const ver = (versionInput.value || '').trim();
+      localOnlyCb.checked = Boolean(ver && customPatchState.versionsOnDisk.some(v => v.version === ver));
+    }
+    updateCustomPatchHint();
+  });
+
+  localOnlyCb?.addEventListener('change', () => {
+    customPatchState.localOnlyTouched = true;
+    updateCustomPatchHint();
+  });
+
+  submitBtn?.addEventListener('click', () => submitCustomPatchModal());
+}
+
+function closeCustomPatchModal() {
+  document.getElementById('modal-custom-patch')?.classList.remove('open');
+}
+
+function updateCustomPatchHint() {
+  const hintBox = document.getElementById('custom-patch-hint-box');
+  const submitBtn = document.getElementById('btn-custom-patch-submit');
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+  if (!hintBox) return;
+
+  const ver = (versionInput?.value || '').trim();
+  const localOnly = Boolean(localOnlyCb?.checked);
+  const hasInvalidVer = Boolean(ver && /[\/\\]|\.\./.test(ver));
+
+  if (submitBtn) submitBtn.disabled = hasInvalidVer;
+
+  if (hasInvalidVer) {
+    hintBox.textContent = 'Version name cannot contain slashes or "..".';
+    hintBox.classList.remove('hidden');
+    return;
+  }
+
+  const isOnDisk = Boolean(ver && customPatchState.versionsOnDisk.some(v => v.version === ver));
+  if (localOnly && ver && !isOnDisk) {
+    hintBox.textContent = `v${ver} is not currently cached in apps/original/${customPatchState.pkg}/ — this local-only run will fail unless a matching suffixed folder exists on disk.`;
+    hintBox.classList.remove('hidden');
+  } else if (localOnly && !ver) {
+    hintBox.textContent = 'Auto + Local-only: resolves target version from your patch repo and uses it only if already cached on disk (skips downloading).';
+    hintBox.classList.remove('hidden');
+  } else {
+    hintBox.textContent = '';
+    hintBox.classList.add('hidden');
+  }
+}
+
+function selectCustomPatchVersion(ver, sourceType) {
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+  if (!versionInput) return;
+
+  versionInput.value = ver || '';
+  if (localOnlyCb) {
+    if (sourceType === 'disk') {
+      localOnlyCb.checked = true;
+    } else if (sourceType === 'auto') {
+      localOnlyCb.checked = false;
+    } else {
+      localOnlyCb.checked = Boolean(ver && customPatchState.versionsOnDisk.some(v => v.version === ver));
+    }
+    customPatchState.localOnlyTouched = false;
+  }
+  updateCustomPatchHint();
+}
+
+function renderCustomPatchVersionChips() {
+  const container = document.getElementById('custom-patch-version-chips');
+  if (!container) return;
+
+  const chips = [
+    `<button type="button" class="meta-chip clickable" style="font-size: 0.72rem;" onclick="selectCustomPatchVersion('', 'auto')"><span>Auto (patch repo)</span></button>`
+  ];
+  const seen = new Set();
+
+  for (const item of (customPatchState.versionsOnDisk || [])) {
+    if (!item?.version || seen.has(item.version)) continue;
+    seen.add(item.version);
+    const safeVer = escapeHtml(item.version).replace(/'/g, "\\'");
+    chips.push(
+      `<button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono); border-color: var(--primary-cyan);" onclick="selectCustomPatchVersion('${safeVer}', 'disk')">` +
+      `<span>${escapeHtml(item.version)}</span>` +
+      `<span style="opacity: 0.75; font-family: var(--font-sans);">(On disk)</span>` +
+      `</button>`
+    );
+  }
+
+  for (const item of (customPatchState.suggestedVersions || [])) {
+    if (!item?.version || seen.has(item.version)) continue;
+    seen.add(item.version);
+    const safeVer = escapeHtml(item.version).replace(/'/g, "\\'");
+    chips.push(
+      `<button type="button" class="meta-chip clickable" style="font-size: 0.72rem; font-family: var(--font-mono);" onclick="selectCustomPatchVersion('${safeVer}', 'suggested')">` +
+      `<span>${escapeHtml(item.version)}</span>` +
+      `<span style="opacity: 0.7; font-family: var(--font-sans);">(${escapeHtml(item.label)})</span>` +
+      `</button>`
+    );
+  }
+
+  container.innerHTML = chips.join('');
+}
+
+async function openCustomPatchModal(pkg) {
+  const modal = document.getElementById('modal-custom-patch');
+  if (!modal) return;
+
+  const catalogItem = (typeof morpheCatalogData !== 'undefined' && morpheCatalogData && morpheCatalogData[pkg]) ? morpheCatalogData[pkg] : null;
+  const friendlyName = catalogItem?.name || getFallbackAppName(pkg);
+
+  customPatchState.pkg = pkg;
+  customPatchState.versionsOnDisk = [];
+  customPatchState.suggestedVersions = [];
+  customPatchState.localOnlyTouched = false;
+
+  const titleEl = document.getElementById('custom-patch-modal-app-name');
+  const pkgEl = document.getElementById('custom-patch-modal-pkg-name');
+  const versionInput = document.getElementById('custom-patch-version-input');
+  const localOnlyCb = document.getElementById('custom-patch-local-only');
+  const chipsEl = document.getElementById('custom-patch-version-chips');
+
+  if (titleEl) titleEl.textContent = `Custom Patch Run • ${friendlyName}`;
+  if (pkgEl) pkgEl.textContent = pkg;
+  if (versionInput) versionInput.value = '';
+  if (localOnlyCb) localOnlyCb.checked = false;
+  if (chipsEl) chipsEl.innerHTML = `<span style="font-size: 0.72rem; color: var(--text-dim);">Loading versions...</span>`;
+
+  updateCustomPatchHint();
+  modal.classList.add('open');
+
+  try {
+    const res = await fetch(`/api/original/${encodeURIComponent(pkg)}`);
+    if (!res.ok) throw new Error('Failed to load version metadata');
+    const data = await res.json();
+    if (customPatchState.pkg !== pkg) return;
+    customPatchState.versionsOnDisk = data.versions_on_disk || [];
+    customPatchState.suggestedVersions = data.suggested_versions || [];
+    renderCustomPatchVersionChips();
+    updateCustomPatchHint();
+  } catch (_) {
+    if (customPatchState.pkg === pkg) {
+      renderCustomPatchVersionChips();
+    }
+  }
+}
+
+async function submitCustomPatchModal() {
+  const pkg = customPatchState.pkg;
+  if (!pkg) return;
+  const ver = (document.getElementById('custom-patch-version-input')?.value || '').trim();
+  const localOnly = Boolean(document.getElementById('custom-patch-local-only')?.checked);
+  if (ver && /[\/\\]|\.\./.test(ver)) {
+    updateCustomPatchHint();
+    return;
+  }
+  closeCustomPatchModal();
+  await runSingleAppPatch(pkg, ver || null, localOnly);
 }
 
 

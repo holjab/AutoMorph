@@ -94,8 +94,8 @@
   <!-- Resource Preloads & Stylesheets -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="preload" as="style" href="css/morphe.css?v=4.4">
-  <link rel="stylesheet" href="css/morphe.css?v=4.4">
+  <link rel="preload" as="style" href="css/morphe.css?v=5.4">
+  <link rel="stylesheet" href="css/morphe.css?v=5.4">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block" />
 </head>
@@ -195,14 +195,14 @@
         </div>
 
         <!-- Stat: Last Run -->
-        <div class="stat-card stat-card-interactive" id="stat-card-last-run" role="button" tabindex="0" title="Click to view execution log of the last run">
+        <div class="stat-card stat-card-interactive" id="stat-card-last-run" role="button" tabindex="0" title="Click to view summary of the last run (or live console when running)">
           <div class="stat-icon-wrap" id="stat-last-icon-wrap">
             <span class="material-symbols-rounded" id="stat-last-icon">history</span>
           </div>
           <div class="stat-info" style="flex: 1;">
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
               <span class="stat-label">Last Pipeline Run</span>
-              <span class="material-symbols-rounded stat-action-hint" style="font-size: 16px; color: var(--text-dim); opacity: 0.7;" title="Click to view log">terminal</span>
+              <span id="stat-last-action-hint" class="material-symbols-rounded stat-action-hint" style="font-size: 16px; color: var(--text-dim); opacity: 0.7;" title="Click to view summary">summarize</span>
             </div>
             <span id="stat-last-status" class="stat-value">None</span>
             <span id="stat-last-sub" class="stat-sub">Duration: --</span>
@@ -247,6 +247,7 @@
           <span class="material-symbols-rounded tab-icon">source</span>
           <span class="tab-label-full">Patch Repos</span>
           <span class="tab-label-short">Repos</span>
+          <span id="repos-update-badge" class="repo-tab-badge hidden" title="Patch repository updates available">0</span>
         </button>
         <button class="tab-btn" data-tab="settings" title="Settings & Tunnels">
           <span class="material-symbols-rounded tab-icon">settings</span>
@@ -301,15 +302,26 @@
 
     <!-- TAB 2: Global Patch Repositories -->
     <div id="tab-content-repos" class="hidden">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+      <div class="repos-tab-header">
         <div>
           <h2 style="font-size: 1.25rem; font-family: var(--font-display);">Global Upstream Repositories</h2>
           <p style="font-size: 0.875rem; color: var(--text-muted);">Repositories searched for patches across all apps unless overridden.</p>
+          <p id="repos-last-checked" style="font-size: 0.75rem; color: var(--text-dim); margin-top: 4px;"></p>
         </div>
-        <button id="btn-add-repo" class="btn btn-primary btn-sm">
-          <span class="material-symbols-rounded">add_link</span>
-          <span>Add Repo URL</span>
-        </button>
+        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+          <button id="btn-update-all-repos" class="btn btn-repo-update-all btn-sm hidden" type="button" title="Download all available patch repository updates">
+            <span class="material-symbols-rounded" id="icon-update-all-repos">download</span>
+            <span id="label-update-all-repos">Update All Repos (0)</span>
+          </button>
+          <button id="btn-check-repo-updates" class="btn btn-secondary btn-sm" type="button" title="Check GitHub/GitLab for latest stable and pre-release versions">
+            <span class="material-symbols-rounded" id="icon-check-repo-updates">sync</span>
+            <span>Check Updates</span>
+          </button>
+          <button id="btn-add-repo" class="btn btn-primary btn-sm" type="button">
+            <span class="material-symbols-rounded">add_link</span>
+            <span>Add Repo URL</span>
+          </button>
+        </div>
       </div>
 
       <div id="repos-container" class="repos-grid">
@@ -632,15 +644,18 @@
         <span style="font-weight: 600; color: var(--text-main);">AutoMorph Control Center</span>
       </div>
       <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-        <button id="site-update-btn" class="badge badge-warning badge-pulse hidden" style="border: 1px solid rgba(245, 158, 11, 0.4); cursor: pointer; align-items: center; gap: 6px; padding: 4px 10px; font-weight: 600; font-family: var(--font-sans);" title="Docker image update available">
-          <span class="material-symbols-rounded" style="font-size: 15px;">arrow_circle_up</span>
-          <span id="site-update-btn-text">Update Available</span>
+        <button id="site-version-tag" type="button" class="footer-version-pill" title="View AutoMorph version &amp; update details">
+          <span id="site-version-icon" class="material-symbols-rounded footer-pill-icon">tag</span>
+          <span>AutoMorph:</span>
+          <span id="site-version-val" class="footer-pill-val">v0.01</span>
+          <span id="site-version-update-label" class="footer-pill-update-label">• Update Available</span>
         </button>
-        <div id="site-version-tag" style="display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 0.75rem; background: var(--bg-surface-elevated); padding: 4px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); cursor: pointer;" title="View version & update details">
-          <span class="material-symbols-rounded" style="font-size: 14px; color: var(--primary-cyan);">tag</span>
-          <span>Version:</span>
-          <span id="site-version-val" style="color: var(--primary-cyan); font-weight: 600;">v0.01</span>
-        </div>
+        <button id="morphe-version-tag" type="button" class="footer-version-pill" title="View Morphe Desktop version &amp; update details">
+          <span id="morphe-version-icon" class="material-symbols-rounded footer-pill-icon">tag</span>
+          <span>Morphe Desktop:</span>
+          <span id="morphe-version-val" class="footer-pill-val">—</span>
+          <span id="morphe-version-update-label" class="footer-pill-update-label">• Update Available</span>
+        </button>
       </div>
     </div>
   </footer>
@@ -731,18 +746,110 @@
   </div>
 
   <!-- ========================================================================
+       MODAL: Morphe Desktop JAR Update Modal
+       ======================================================================== -->
+  <div id="modal-morphe-update" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 600px;">
+      <div class="modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <span class="material-symbols-rounded" style="color: var(--primary-cyan);">deployed_code</span>
+          <span>Morphe Desktop Update</span>
+          <span class="badge badge-info" style="font-family: var(--font-mono);">main</span>
+        </div>
+        <button id="btn-morphe-modal-close" class="btn btn-secondary btn-sm" title="Close modal">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="modal-body" style="padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; max-height: 75vh; overflow-y: auto;">
+        <!-- Status Banner -->
+        <div id="morphe-modal-banner" style="display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: var(--radius-sm); background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); color: var(--primary-cyan);">
+          <span id="morphe-modal-banner-icon" class="material-symbols-rounded" style="font-size: 20px;">info</span>
+          <span id="morphe-modal-banner-text" style="font-size: 0.875rem; font-weight: 500;">Checking Morphe Desktop release status...</span>
+        </div>
+
+        <!-- Comparison Grid -->
+        <div class="update-compare-grid">
+          <div style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px;">
+            <div style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; font-weight: 600; margin-bottom: 4px;">Currently Installed</div>
+            <div id="morphe-modal-current-ver" style="font-family: var(--font-mono); font-weight: 600; color: var(--text-main); font-size: 0.9375rem;">—</div>
+            <div id="morphe-modal-current-file" style="font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-dim); margin-top: 2px; word-break: break-all;">—</div>
+          </div>
+          <div style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px;">
+            <div style="font-size: 0.75rem; color: var(--primary-cyan); text-transform: uppercase; font-weight: 600; margin-bottom: 4px;">Latest Stable Release</div>
+            <div id="morphe-modal-latest-ver" style="font-family: var(--font-mono); font-weight: 600; color: var(--primary-cyan); font-size: 0.9375rem;">—</div>
+            <div id="morphe-modal-latest-asset" style="font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-dim); margin-top: 2px; word-break: break-all;">—</div>
+          </div>
+        </div>
+
+        <!-- Compatibility Warning -->
+        <div style="display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: var(--radius-sm); background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.35); color: var(--color-warning);">
+          <span class="material-symbols-rounded" style="font-size: 20px; flex-shrink: 0; margin-top: 1px;">warning</span>
+          <div style="font-size: 0.8125rem; line-height: 1.5; color: var(--text-main);">
+            <strong style="color: var(--color-warning);">Wait for an official AutoMorph update if you can.</strong>
+            <div style="margin-top: 3px; color: var(--text-muted);">
+              Updating Morphe Desktop on its own may break AutoMorph. Only use this if you're running into patching issues caused by your current Morphe Desktop version.
+            </div>
+            <div style="margin-top: 6px; font-size: 0.75rem; color: var(--text-dim);">
+              To undo in Docker: <code style="font-family: var(--font-mono); color: var(--primary-cyan);">docker compose up -d --force-recreate</code>
+            </div>
+          </div>
+        </div>
+
+        <!-- Release Notes Box -->
+        <div style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 14px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span class="material-symbols-rounded" style="font-size: 16px; color: var(--primary-cyan);">article</span>
+              <span id="morphe-modal-release-title" style="font-size: 0.875rem; color: var(--text-main); font-weight: 600;">Release Overview</span>
+            </div>
+            <a id="morphe-modal-release-link" href="#" target="_blank" rel="noopener noreferrer" style="font-size: 0.75rem; color: var(--primary-cyan); display: inline-flex; align-items: center; gap: 4px; text-decoration: none;">
+              <span>View on GitHub</span>
+              <span class="material-symbols-rounded" style="font-size: 14px;">open_in_new</span>
+            </a>
+          </div>
+          <pre id="morphe-modal-release-notes" style="font-family: var(--font-sans); font-size: 0.8125rem; color: var(--text-muted); line-height: 1.5; white-space: pre-wrap; word-break: break-word; margin: 0; max-height: 140px; overflow-y: auto; background: var(--bg-surface); padding: 10px 12px; border-radius: var(--radius-xs); border: 1px solid var(--border-subtle);">—</pre>
+          <div id="morphe-modal-published-at" style="font-size: 0.75rem; color: var(--text-dim); margin-top: 8px;">—</div>
+        </div>
+
+        <!-- Error / Cooldown Notice Box -->
+        <div id="morphe-modal-error-box" style="display: none; font-size: 0.8125rem; padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--color-danger);">
+          <span id="morphe-modal-error-text"></span>
+        </div>
+      </div>
+
+      <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+        <span id="morphe-modal-checked-at" style="font-size: 0.75rem; color: var(--text-dim);">Checked: —</span>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+          <button id="btn-morphe-install-update" type="button" class="btn btn-sm hidden" style="display: none; background: rgba(245, 158, 11, 0.2); border: 1px solid rgba(245, 158, 11, 0.5); color: #fbbf24;">
+            <span class="material-symbols-rounded" id="icon-morphe-install" style="font-size: 16px;">download</span>
+            <span id="text-morphe-install">Update</span>
+          </button>
+          <button id="btn-morphe-check-again" class="btn btn-secondary btn-sm" title="Check GitHub Releases for Morphe Desktop updates now">
+            <span class="material-symbols-rounded" id="icon-morphe-check-again" style="font-size: 16px;">refresh</span>
+            <span id="text-morphe-check-again">Check Again</span>
+          </button>
+          <button id="btn-morphe-modal-done" class="btn btn-primary btn-sm">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
        MODAL 1: Real-Time SSE Terminal Modal
        ======================================================================== -->
   <div id="modal-terminal" class="modal-backdrop">
     <div class="modal-card">
-      <div class="modal-header">
+      <div class="modal-header lrs-modal-header">
         <div class="modal-title" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-          <span class="material-symbols-rounded" style="color: var(--primary-cyan);">terminal</span>
-          <span>Pipeline Execution Console</span>
+          <span class="lrs-title-heading">
+            <span class="material-symbols-rounded" style="color: var(--primary-cyan); flex-shrink: 0;">terminal</span>
+            <span>Pipeline Execution Console</span>
+          </span>
           <span id="term-status-badge" class="badge badge-pulse badge-info">Active</span>
           <span id="term-trigger-badge" class="badge badge-warning" style="display: none;"></span>
         </div>
-        <div style="display: flex; gap: 8px; align-items: center;">
+        <div class="lrs-header-actions" style="display: flex; gap: 8px; align-items: center;">
           <a id="btn-term-report" href="/report" target="_blank" class="btn btn-secondary btn-sm" title="Open full HTML build report" style="display: none; text-decoration: none; align-items: center; gap: 4px;">
             <span class="material-symbols-rounded" style="font-size: 16px;">description</span>
             <span>Report</span>
@@ -754,6 +861,10 @@
           <button id="btn-term-copy" class="btn btn-secondary btn-sm" title="Copy console logs">
             <span class="material-symbols-rounded">content_copy</span>
             <span>Copy</span>
+          </button>
+          <button id="btn-term-copy-debug" class="btn btn-secondary btn-sm" title="Copy detailed debug log (automorph_*.log)" style="display: none;">
+            <span class="material-symbols-rounded">bug_report</span>
+            <span>Copy Debug</span>
           </button>
           <button id="btn-term-close" class="btn btn-secondary btn-sm" title="Close console modal">
             <span class="material-symbols-rounded">close</span>
@@ -771,6 +882,125 @@
           <span>Auto-scroll terminal output</span>
         </label>
         <span id="term-time-elapsed" style="font-size: 0.8125rem; color: var(--text-dim); font-family: var(--font-mono);">Elapsed: 0s</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       MODAL 1B: Last Pipeline Run Summary Modal (When Idle)
+       ======================================================================== -->
+  <div id="modal-last-run-summary" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 900px; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header lrs-modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <span class="lrs-title-heading">
+            <span class="material-symbols-rounded" style="color: var(--primary-cyan); flex-shrink: 0;">summarize</span>
+            <span>Last Pipeline Run Summary</span>
+          </span>
+          <span id="lrs-status-badge" class="badge badge-info">Loading...</span>
+          <span id="lrs-trigger-badge" class="badge badge-warning" style="display: none;"></span>
+        </div>
+        <div class="lrs-header-actions" style="display: flex; gap: 8px; align-items: center;">
+          <a id="btn-lrs-html-report" href="/report" target="_blank" class="btn btn-secondary btn-sm" title="Open full HTML build report" style="display: none; text-decoration: none; align-items: center; gap: 4px;">
+            <span class="material-symbols-rounded" style="font-size: 16px;">description</span>
+            <span>HTML Report</span>
+          </a>
+          <button id="btn-lrs-copy-log" class="btn btn-secondary btn-sm hidden" type="button" title="Copy console log">
+            <span class="material-symbols-rounded" style="font-size: 16px;">content_copy</span>
+            <span>Copy Log</span>
+          </button>
+          <button id="btn-lrs-copy-debug-log" class="btn btn-secondary btn-sm hidden" type="button" title="Copy detailed debug log (automorph_*.log)">
+            <span class="material-symbols-rounded" style="font-size: 16px;">bug_report</span>
+            <span>Copy Debug Log</span>
+          </button>
+          <button id="btn-lrs-close-x" class="btn btn-secondary btn-icon-only btn-sm" type="button" aria-label="Close modal" title="Close summary modal">
+            <span class="material-symbols-rounded">close</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Summary Modal Tabs -->
+      <div class="modal-tab-nav" style="padding: 0 24px; margin-top: 12px; margin-bottom: 14px;">
+        <button class="modal-tab-item active" data-lrs-tab="summary" type="button">
+          <span class="material-symbols-rounded" style="font-size: 16px;">fact_check</span>
+          <span>Run Summary</span>
+        </button>
+        <button class="modal-tab-item" data-lrs-tab="logs" type="button">
+          <span class="material-symbols-rounded" style="font-size: 16px;">terminal</span>
+          <span>Console Log</span>
+        </button>
+      </div>
+
+      <!-- Tab 1: Structured Summary -->
+      <div id="lrs-tab-content-summary" class="modal-scroll-body" style="padding: 0 24px 18px 24px; overflow-y: auto; flex: 1;">
+        <!-- Quick Metrics Strip -->
+        <div id="lrs-meta-strip" class="lrs-meta-grid">
+          <div class="lrs-meta-card">
+            <div class="lrs-meta-label">Patched</div>
+            <div id="lrs-count-patched" class="lrs-meta-value" style="color: var(--color-success);">-</div>
+          </div>
+          <div class="lrs-meta-card">
+            <div class="lrs-meta-label">Failed</div>
+            <div id="lrs-count-failed" class="lrs-meta-value" style="color: var(--text-dim);">-</div>
+          </div>
+          <div class="lrs-meta-card">
+            <div class="lrs-meta-label">Attempts</div>
+            <div id="lrs-count-attempts" class="lrs-meta-value" style="color: var(--primary-cyan);">-</div>
+          </div>
+          <div class="lrs-meta-card">
+            <div class="lrs-meta-label">Duration</div>
+            <div id="lrs-duration-val" class="lrs-meta-value">-</div>
+            <div id="lrs-finished-sub" class="lrs-meta-sub"></div>
+          </div>
+        </div>
+
+        <!-- Notice / Empty / Incomplete Banner -->
+        <div id="lrs-notice-banner" class="hidden lrs-notice-banner"></div>
+
+        <!-- Expand / Collapse Controls -->
+        <div id="lrs-controls-bar" class="hidden" style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap;">
+          <span id="lrs-controls-hint" style="font-size: 0.75rem; color: var(--text-dim);">Click any package below to inspect repositories, applied patches, and attempts.</span>
+          <div style="display: flex; gap: 6px;">
+            <button id="btn-lrs-expand-all" class="btn btn-secondary btn-sm" type="button" style="font-size: 0.75rem; padding: 4px 10px;">
+              <span class="material-symbols-rounded" style="font-size: 15px;">unfold_more</span>
+              <span>Expand All</span>
+            </button>
+            <button id="btn-lrs-collapse-all" class="btn btn-secondary btn-sm" type="button" style="font-size: 0.75rem; padding: 4px 10px;">
+              <span class="material-symbols-rounded" style="font-size: 15px;">unfold_less</span>
+              <span>Collapse All</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Failed Apps Section -->
+        <div id="lrs-failed-section" class="hidden" style="margin-bottom: 18px;">
+          <div class="lrs-section-header lrs-section-danger">
+            <span class="material-symbols-rounded" style="font-size: 16px;">error</span>
+            <span>Failed / Unsuccessful Packages (<span id="lrs-failed-section-count">0</span>)</span>
+          </div>
+          <div id="lrs-failed-list" class="lrs-app-list"></div>
+        </div>
+
+        <!-- Patched Apps Section -->
+        <div id="lrs-patched-section" class="hidden">
+          <div class="lrs-section-header lrs-section-success">
+            <span class="material-symbols-rounded" style="font-size: 16px;">check_circle</span>
+            <span>Patched Packages (<span id="lrs-patched-section-count">0</span>)</span>
+          </div>
+          <div id="lrs-patched-list" class="lrs-app-list"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Raw Console Log -->
+      <div id="lrs-tab-content-logs" class="hidden" style="display: flex; flex-direction: column; flex: 1; min-height: 0;">
+        <div id="lrs-terminal-output" class="terminal-body" style="border-radius: 0; max-height: 540px;">
+          <div class="terminal-line log-info">[*] Click to load console log...</div>
+        </div>
+      </div>
+
+      <div class="modal-footer" style="padding: 12px 24px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: space-between; align-items: center; gap: 10px;">
+        <span id="lrs-footer-meta" style="font-size: 0.75rem; color: var(--text-dim); font-family: var(--font-mono);">Reading state...</span>
+        <button id="btn-lrs-close" class="btn btn-secondary btn-sm" type="button">Close</button>
       </div>
     </div>
   </div>
@@ -857,6 +1087,25 @@
             <span class="material-symbols-rounded" style="font-size: 16px;">sync</span>
             <span>Refresh Repos</span>
           </button>
+        </div>
+
+        <!-- Target Architecture -->
+        <div class="form-group" style="background: var(--bg-surface-elevated); padding: 12px 14px; border-radius: var(--radius-md); border: 1px solid var(--border-subtle); margin-bottom: 14px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+            <label class="form-label" for="wiz-app-arch" style="display: flex; align-items: center; gap: 6px; margin-bottom: 0;">
+              <span class="material-symbols-rounded" style="font-size: 16px; color: var(--primary-cyan);">memory</span>
+              <span>Architecture</span>
+            </label>
+            <span id="wiz-arch-badge" class="badge" style="font-size: 0.6875rem;">System Default</span>
+          </div>
+          <select id="wiz-app-arch" class="form-control">
+            <option value="arm64-v8a">arm64-v8a (64-bit ARM • Modern Phones)</option>
+            <option value="armeabi-v7a">armeabi-v7a (32-bit ARM • Legacy Devices)</option>
+            <option value="x86_64">x86_64 (64-bit Intel/AMD • Emulators)</option>
+            <option value="x86">x86 (32-bit Intel/AMD • Emulators)</option>
+            <option value="all">all (Universal / Multi-Architecture)</option>
+          </select>
+          <div class="form-subtext">ABIs to keep for this package. Defaults to system architecture.</div>
         </div>
 
         <div class="repo-selection-toolbar" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 10px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); margin-bottom: 14px;">
@@ -1082,6 +1331,25 @@
               <span class="material-symbols-rounded" style="font-size: 16px;">sync</span>
               <span>Refresh Repos</span>
             </button>
+          </div>
+
+          <!-- Target Architecture -->
+          <div class="form-group" style="background: var(--bg-surface-elevated); padding: 12px 14px; border-radius: var(--radius-md); border: 1px solid var(--border-subtle); margin-bottom: 16px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+              <label class="form-label" for="edit-app-arch" style="display: flex; align-items: center; gap: 6px; margin-bottom: 0;">
+                <span class="material-symbols-rounded" style="font-size: 16px; color: var(--primary-cyan);">memory</span>
+                <span>Architecture</span>
+              </label>
+              <span id="edit-arch-badge" class="badge" style="font-size: 0.6875rem;">System Default</span>
+            </div>
+            <select id="edit-app-arch" class="form-control">
+              <option value="arm64-v8a">arm64-v8a (64-bit ARM • Modern Phones)</option>
+              <option value="armeabi-v7a">armeabi-v7a (32-bit ARM • Legacy Devices)</option>
+              <option value="x86_64">x86_64 (64-bit Intel/AMD • Emulators)</option>
+              <option value="x86">x86 (32-bit Intel/AMD • Emulators)</option>
+              <option value="all">all (Universal / Multi-Architecture)</option>
+            </select>
+            <div class="form-subtext">ABIs to keep for this package. Defaults to the system architecture.</div>
           </div>
 
           <!-- Master Selection Bar for Repositories -->
@@ -1788,7 +2056,7 @@
                 Save <code style="color: var(--primary-cyan); font-family: var(--font-mono);">automorph-obtainium.json</code> directly to your computer.
               </div>
             </div>
-            <a id="btn-obtainium-download-file" href="/automorph-obtainium.json" download="automorph-obtainium.json" class="btn btn-primary btn-sm" style="flex-shrink: 0; padding: 8px 16px;">
+            <a id="btn-obtainium-download-file" href="/repo/automorph-obtainium.json" download="automorph-obtainium.json" class="btn btn-primary btn-sm" style="flex-shrink: 0; padding: 8px 16px;">
               <span class="material-symbols-rounded">download</span>
               <span>Download JSON</span>
             </a>
@@ -1834,11 +2102,346 @@
     </div>
   </div>
 
+  <!-- ========================================================================
+       MODAL 7: Manual Base Package Upload (.apk / .xapk)
+       ======================================================================== -->
+  <div id="modal-upload-package" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 580px; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 10px;">
+          <span class="material-symbols-rounded" style="color: var(--primary-cyan); font-size: 24px;">upload_file</span>
+          <div>
+            <div id="upload-modal-app-name" style="font-size: 1rem; font-weight: 700;">Upload Base Package</div>
+            <div id="upload-modal-pkg-name" style="font-size: 0.75rem; color: var(--text-dim); font-weight: 400; font-family: var(--font-mono);">com.example</div>
+          </div>
+        </div>
+        <button id="btn-upload-modal-close-x" class="btn btn-secondary btn-icon-only btn-sm" aria-label="Close modal" type="button">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="modal-scroll-body" style="padding: 20px 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 16px;">
+        <p style="font-size: 0.8125rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
+          Upload your own <code style="color: var(--primary-cyan);">.apk</code>, <code style="color: var(--primary-cyan);">.xapk</code>, <code style="color: var(--primary-cyan);">.apkm</code>, or <code style="color: var(--primary-cyan);">.apks</code> if automatic download sources fail. It will be auto-named and placed in the expected original package directory.
+        </p>
+
+        <!-- Version Name Input + Quick Suggestions -->
+        <div class="form-group" style="margin-bottom: 0;">
+          <label class="form-label" for="upload-version-input">Target Version</label>
+          <input type="text" id="upload-version-input" class="form-control" placeholder="e.g. 20.14.43" autocomplete="off" style="font-family: var(--font-mono);">
+          <div id="upload-suggested-versions" style="display: none; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center;"></div>
+          <div class="form-subtext">Must match the app version string targeted by your patch repository.</div>
+        </div>
+
+        <!-- Drag & Drop / File Picker -->
+        <div class="form-group" style="margin-bottom: 0;">
+          <label class="form-label">Package File (.apk, .xapk, .apkm, or .apks)</label>
+          <div id="upload-dropzone" tabindex="0" role="button" aria-label="Select APK, XAPK, APKM, or APKS file" style="border: 2px dashed var(--border-subtle); border-radius: var(--radius-md); padding: 22px 16px; text-align: center; background: var(--bg-surface-elevated); cursor: pointer; transition: border-color 0.15s, background 0.15s;">
+            <input type="file" id="upload-file-input" accept=".apk,.xapk,.apkm,.apks" class="hidden">
+            <span class="material-symbols-rounded" style="font-size: 32px; color: var(--primary-cyan); display: block; margin-bottom: 6px;">cloud_upload</span>
+            <div id="upload-dropzone-title" style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">Click to choose or drag &amp; drop a file</div>
+            <div id="upload-dropzone-sub" style="font-size: 0.75rem; color: var(--text-dim); margin-top: 4px;">Supports .apk, .xapk, .apkm, and .apks • Uploaded in 5 MB chunks</div>
+          </div>
+        </div>
+
+        <!-- Package Inspection Summary (populated client-side on file select) -->
+        <div id="upload-inspect-box" class="hidden" style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 0.75rem;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px;">
+            <span id="upload-inspect-title" style="color: var(--text-dim); font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px;">Package Inspection</span>
+            <span id="upload-inspect-status" style="font-size: 0.72rem; font-weight: 600;"></span>
+          </div>
+          <div id="upload-inspect-chips" style="display: flex; flex-wrap: wrap; gap: 6px;"></div>
+          <div id="upload-inspect-note" class="hidden" style="margin-top: 8px; line-height: 1.4;"></div>
+        </div>
+
+        <!-- Destination Preview & Overwrite Warning -->
+        <div id="upload-dest-preview-box" style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 0.75rem;">
+          <div style="color: var(--text-dim); font-weight: 600; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.4px;">Destination Preview</div>
+          <div id="upload-dest-preview" style="font-family: var(--font-mono); color: var(--primary-cyan); word-break: break-all;">apps/original/com.example/&lt;version&gt;/com.example.apk</div>
+          <div id="upload-overwrite-warning" class="hidden" style="margin-top: 8px; padding: 6px 8px; border-radius: var(--radius-xs); background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: var(--color-warning); display: flex; align-items: center; gap: 6px;">
+            <span class="material-symbols-rounded" style="font-size: 16px;">warning</span>
+            <span>A package for this version already exists on disk and will be replaced.</span>
+          </div>
+        </div>
+
+        <!-- Upload Progress -->
+        <div id="upload-progress-box" class="hidden" style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.8125rem; margin-bottom: 8px;">
+            <span id="upload-progress-label" style="font-weight: 600; color: var(--text-main);">Uploading...</span>
+            <span id="upload-progress-pct" style="font-family: var(--font-mono); color: var(--primary-cyan); font-weight: 600;">0%</span>
+          </div>
+          <div style="width: 100%; height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden;">
+            <div id="upload-progress-bar" style="width: 0%; height: 100%; background: var(--primary-cyan); transition: width 0.15s ease;"></div>
+          </div>
+          <div id="upload-progress-detail" style="font-size: 0.75rem; color: var(--text-dim); margin-top: 6px; font-family: var(--font-mono);"></div>
+        </div>
+
+        <!-- Error Banner -->
+        <div id="upload-error-box" class="hidden" style="font-size: 0.8125rem; padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--color-danger); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="font-size: 18px; flex-shrink: 0;">error</span>
+          <span id="upload-error-text" style="word-break: break-word;"></span>
+        </div>
+
+        <!-- Patch Immediately Option -->
+        <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 0.8125rem; color: var(--text-main); cursor: pointer; user-select: none;">
+          <input type="checkbox" id="upload-patch-now-checkbox" style="accent-color: var(--primary-cyan); width: 16px; height: 16px; cursor: pointer;">
+          <span>Start patching this package immediately after upload</span>
+        </label>
+
+        <!-- Existing Original Versions on Disk -->
+        <div id="upload-existing-section" style="border-top: 1px solid var(--border-subtle); padding-top: 12px;">
+          <div style="font-size: 0.75rem; font-weight: 700; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 8px;">Existing Original Versions on Disk</div>
+          <div id="upload-existing-list" style="display: flex; flex-direction: column; gap: 6px; font-size: 0.8125rem; color: var(--text-muted);">
+            Loading...
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer" style="padding: 14px 24px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+        <button id="btn-upload-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+        <button id="btn-upload-submit" class="btn btn-primary btn-sm" type="button" disabled>
+          <span class="material-symbols-rounded" style="font-size: 16px;">upload</span>
+          <span>Upload Package</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       MODAL 7B: Custom Patch Run (Target Version & Local-Only Options)
+       ======================================================================== -->
+  <div id="modal-custom-patch" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 520px; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 10px;">
+          <span class="material-symbols-rounded" style="color: var(--primary-cyan); font-size: 24px;">tune</span>
+          <div>
+            <div id="custom-patch-modal-app-name" style="font-size: 1rem; font-weight: 700;">Custom Patch Run</div>
+            <div id="custom-patch-modal-pkg-name" style="font-size: 0.75rem; color: var(--text-dim); font-weight: 400; font-family: var(--font-mono);">com.example</div>
+          </div>
+        </div>
+        <button id="btn-custom-patch-close-x" class="btn btn-secondary btn-icon-only btn-sm" aria-label="Close modal" type="button">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="modal-scroll-body" style="padding: 20px 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 16px;">
+        <div class="form-group" style="margin-bottom: 0;">
+          <label class="form-label" for="custom-patch-version-input">Target Version</label>
+          <input type="text" id="custom-patch-version-input" class="form-control" placeholder="Auto (from patch repo)" autocomplete="off" style="font-family: var(--font-mono);">
+          <div id="custom-patch-version-chips" style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center;"></div>
+          <div class="form-subtext">Leave blank to let AutoMorph resolve the target version from your patch repository, or pick/enter a specific version.</div>
+        </div>
+
+        <label style="display: flex; align-items: flex-start; gap: 10px; font-size: 0.8125rem; color: var(--text-main); cursor: pointer; user-select: none; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle);">
+          <input type="checkbox" id="custom-patch-local-only" style="accent-color: var(--primary-cyan); width: 16px; height: 16px; margin-top: 2px; cursor: pointer; flex-shrink: 0;">
+          <div>
+            <div style="font-weight: 600;">Local files only (don't download)</div>
+            <div style="font-size: 0.75rem; color: var(--text-dim); margin-top: 2px; line-height: 1.4;">
+              When checked, only cached files in <code style="color: var(--primary-cyan);">apps/original/</code> will be used (fails if not found). Uncheck to download the version from Google Play / APKPure if missing.
+            </div>
+          </div>
+        </label>
+
+        <div id="custom-patch-hint-box" class="hidden" style="font-size: 0.78rem; padding: 8px 10px; border-radius: var(--radius-sm); background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: var(--color-warning); line-height: 1.4;"></div>
+      </div>
+
+      <div class="modal-footer" style="padding: 14px 24px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+        <button id="btn-custom-patch-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+        <button id="btn-custom-patch-submit" class="btn btn-primary btn-sm" type="button">
+          <span class="material-symbols-rounded" style="font-size: 16px;">play_arrow</span>
+          <span>Start Patch</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       MODAL 8: Remove App & Artifact Cleanup Confirmation
+       ======================================================================== -->
+  <div id="modal-delete-app" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 520px; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 10px;">
+          <span class="material-symbols-rounded" style="color: var(--color-danger); font-size: 24px;">delete_forever</span>
+          <div>
+            <div id="delete-modal-app-name" style="font-size: 1rem; font-weight: 700;">Remove App</div>
+            <div id="delete-modal-pkg-name" style="font-size: 0.75rem; color: var(--text-dim); font-weight: 400; font-family: var(--font-mono);">com.example</div>
+          </div>
+        </div>
+        <button id="btn-delete-modal-close-x" class="btn btn-secondary btn-icon-only btn-sm" aria-label="Close modal" type="button">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="modal-scroll-body" style="padding: 20px 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px;">
+        <p style="font-size: 0.8125rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
+          Select which items to permanently delete for <strong id="delete-modal-pkg-inline" style="color: var(--text-main);">this app</strong>:
+        </p>
+
+        <!-- Active Pipeline Warning -->
+        <div id="delete-pipeline-warning" class="hidden" style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 0.8125rem; color: var(--color-warning); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="font-size: 18px; flex-shrink: 0; margin-top: 1px;">warning</span>
+          <span>A patching pipeline run is currently active. Wait for it to finish before deleting app data.</span>
+        </div>
+
+        <!-- Error Banner -->
+        <div id="delete-error-box" class="hidden" style="font-size: 0.8125rem; padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--color-danger); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="font-size: 18px; flex-shrink: 0;">error</span>
+          <span id="delete-error-text" style="word-break: break-word;"></span>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 10px;">
+          <!-- Option 1: App Configuration & Run History -->
+          <label id="del-row-config" style="display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer; user-select: none;">
+            <input type="checkbox" id="del-opt-config" checked style="accent-color: var(--color-danger); width: 16px; height: 16px; margin-top: 2px; cursor: pointer; flex-shrink: 0;">
+            <div style="flex: 1; min-width: 0;">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">App Configuration &amp; Run History</span>
+                <span id="del-meta-config" style="font-size: 0.75rem; font-family: var(--font-mono); color: var(--text-dim);">Checking...</span>
+              </div>
+              <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 3px; line-height: 1.4;">
+                Remove from <code>config.yaml</code> and clear per-app run history. Uncheck to keep the app configured and only purge selected files below.
+              </div>
+            </div>
+          </label>
+
+          <!-- Option 2: Patched APKs & Repository Feed -->
+          <label id="del-row-patched" style="display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer; user-select: none;">
+            <input type="checkbox" id="del-opt-patched" checked style="accent-color: var(--color-danger); width: 16px; height: 16px; margin-top: 2px; cursor: pointer; flex-shrink: 0;">
+            <div style="flex: 1; min-width: 0;">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">Patched APKs &amp; Repository Feed</span>
+                <span id="del-meta-patched" style="font-size: 0.75rem; font-family: var(--font-mono); color: var(--text-dim);">Checking...</span>
+              </div>
+              <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 3px; line-height: 1.4;">
+                Delete files in <code>apps/patched/</code>, remove from <code>patched.json</code>, and update Obtainium / F-Droid feeds.
+              </div>
+            </div>
+          </label>
+
+          <!-- Option 2: Original / Base APKs -->
+          <label id="del-row-original" style="display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer; user-select: none;">
+            <input type="checkbox" id="del-opt-original" checked style="accent-color: var(--color-danger); width: 16px; height: 16px; margin-top: 2px; cursor: pointer; flex-shrink: 0;">
+            <div style="flex: 1; min-width: 0;">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">Original / Base APKs</span>
+                <span id="del-meta-original" style="font-size: 0.75rem; font-family: var(--font-mono); color: var(--text-dim);">Checking...</span>
+              </div>
+              <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 3px; line-height: 1.4;">
+                Delete downloaded or manually uploaded base packages in <code>apps/original/</code>.
+              </div>
+            </div>
+          </label>
+
+          <!-- Option 3: Saved Patch Options -->
+          <label id="del-row-options" style="display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); cursor: pointer; user-select: none;">
+            <input type="checkbox" id="del-opt-options" style="accent-color: var(--color-danger); width: 16px; height: 16px; margin-top: 2px; cursor: pointer; flex-shrink: 0;">
+            <div style="flex: 1; min-width: 0;">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span style="font-size: 0.875rem; font-weight: 600; color: var(--text-main);">Saved Patch Options</span>
+                <span id="del-meta-options" style="font-size: 0.75rem; font-family: var(--font-mono); color: var(--text-dim);">Checking...</span>
+              </div>
+              <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 3px; line-height: 1.4;">
+                Delete customized patch selections and option files in <code>options/</code>. Uncheck to keep them if you plan to re-add this app later.
+              </div>
+            </div>
+          </label>
+        </div>
+
+        <div style="font-size: 0.75rem; color: var(--text-dim); line-height: 1.4;">
+          Shared patch bundles, Morphe catalog, and <code>config.yaml.bak</code> are never deleted.
+        </div>
+      </div>
+
+      <div class="modal-footer" style="padding: 14px 24px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: flex-end; align-items: center; gap: 10px;">
+        <button id="btn-delete-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+        <button id="btn-delete-confirm" class="btn btn-danger btn-sm" type="button">
+          <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+          <span>Delete Selected</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       MODAL 9: Delete File or Directory in Browse APKs
+       ======================================================================== -->
+  <div id="modal-delete-file" class="modal-backdrop">
+    <div class="modal-card" style="max-width: 480px; max-height: 90vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <div class="modal-title" style="display: flex; align-items: center; gap: 10px;">
+          <span class="material-symbols-rounded" style="color: var(--color-danger); font-size: 24px;">delete_forever</span>
+          <div>
+            <div id="delete-file-modal-title" style="font-size: 1rem; font-weight: 700;">Delete Item</div>
+            <div id="delete-file-modal-path" style="font-size: 0.75rem; color: var(--text-dim); font-weight: 400; font-family: var(--font-mono); word-break: break-all;">apps/patched/...</div>
+          </div>
+        </div>
+        <button id="btn-delete-file-close-x" class="btn btn-secondary btn-icon-only btn-sm" aria-label="Close modal" type="button">
+          <span class="material-symbols-rounded">close</span>
+        </button>
+      </div>
+
+      <div class="modal-scroll-body" style="padding: 20px 24px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px;">
+        <p id="delete-file-modal-summary" style="font-size: 0.8125rem; color: var(--text-muted); margin: 0; line-height: 1.5;">
+          This item will be permanently deleted from disk.
+        </p>
+
+        <!-- Active Pipeline Warning -->
+        <div id="delete-file-pipeline-warning" class="hidden" style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 0.8125rem; color: var(--color-warning); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="font-size: 18px; flex-shrink: 0; margin-top: 1px;">warning</span>
+          <span>A patching pipeline run is currently active. Wait for it to finish before deleting patched files.</span>
+        </div>
+
+        <!-- Error Banner -->
+        <div id="delete-file-error-box" class="hidden" style="font-size: 0.8125rem; padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); color: var(--color-danger); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="font-size: 18px; flex-shrink: 0;">error</span>
+          <span id="delete-file-error-text" style="word-break: break-word;"></span>
+        </div>
+
+        <!-- Details Summary Card -->
+        <div style="background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; font-size: 0.8125rem;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+            <span style="color: var(--text-dim);">Type</span>
+            <span id="delete-file-type" style="color: var(--text-main); font-weight: 600;">Checking...</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+            <span style="color: var(--text-dim);">Contents</span>
+            <button id="btn-delete-file-expand" class="patch-count-btn" type="button" aria-expanded="false" aria-controls="delete-file-list" title="Show files" disabled style="font-family: var(--font-mono); font-size: 0.8125rem; color: var(--text-main); padding: 0; margin-right: 0; pointer-events: none;">
+              <span id="delete-file-contents">Checking...</span>
+              <span id="delete-file-expand-icon" class="material-symbols-rounded chevron hidden" style="color: var(--text-dim);">expand_more</span>
+            </button>
+          </div>
+          <div id="delete-file-list" class="hidden" style="max-height: 170px; overflow-y: auto; border-top: 1px solid var(--border-subtle); border-bottom: 1px solid var(--border-subtle); padding: 8px 0; display: flex; flex-direction: column; gap: 6px;"></div>
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+            <span style="color: var(--text-dim);">Disk Size</span>
+            <span id="delete-file-size" style="color: var(--text-main); font-family: var(--font-mono); font-weight: 600;">Checking...</span>
+          </div>
+        </div>
+
+        <!-- Feed Sync Notice -->
+        <div id="delete-file-feed-notice" class="hidden" style="background: rgba(32, 207, 206, 0.08); border: 1px solid rgba(32, 207, 206, 0.3); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 0.8125rem; color: var(--text-muted); display: flex; align-items: flex-start; gap: 8px;">
+          <span class="material-symbols-rounded" style="color: var(--primary-cyan); font-size: 18px; flex-shrink: 0; margin-top: 1px;">sync</span>
+          <span id="delete-file-feed-text"></span>
+        </div>
+      </div>
+
+      <div class="modal-footer" style="padding: 14px 24px; border-top: 1px solid var(--border-subtle); display: flex; justify-content: flex-end; align-items: center; gap: 10px;">
+        <button id="btn-delete-file-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+        <button id="btn-delete-file-confirm" class="btn btn-danger btn-sm" type="button">
+          <span class="material-symbols-rounded" style="font-size: 16px;">delete</span>
+          <span>Delete</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container" style="position: fixed; bottom: 24px; right: 24px; display: flex; flex-direction: column; gap: 8px; z-index: 200;"></div>
 
   <!-- Script logic -->
   <script src="js/qrcode.min.js"></script>
-  <script src="js/app.js?v=4.4"></script>
+  <script src="js/apk-inspector.js?v=1.0"></script>
+  <script src="js/app.js?v=4.20"></script>
 </body>
 </html>

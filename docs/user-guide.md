@@ -13,25 +13,33 @@ Welcome to the AutoMorph user guide! This document explains how to use the web i
 - [1. Web Interface Overview](#1-web-interface-overview)
 - [2. Adding & Managing Packages](#2-adding--managing-packages)
   - [2.1 Add Package Wizard](#21-add-package-wizard)
-  - [2.2 Choosing Patch Repositories](#22-choosing-patch-repositories)
-  - [2.3 Enabling and Disabling Apps](#23-enabling-and-disabling-apps)
+  - [2.2 Choosing Patch Repositories & Pre-Release Channels](#22-choosing-patch-repositories--pre-release-channels)
+  - [2.3 Target Architecture (Per-App or Global)](#23-target-architecture-per-app-or-global)
+  - [2.4 Enabling and Disabling Apps](#24-enabling-and-disabling-apps)
+  - [2.5 Manual Base Package Upload & Custom Patch Runs](#25-manual-base-package-upload--custom-patch-runs)
+  - [2.6 Removing Apps & Cleaning Up Artifacts](#26-removing-apps--cleaning-up-artifacts)
+  - [2.7 How AutoMorph Fetches APKs (Download Source Priority)](#27-how-automorph-fetches-apks-download-source-priority)
+  - [2.8 Custom App Sources & Layered Configuration (`custom_sources.yaml`)](#28-custom-app-sources--layered-configuration-custom_sourcesyaml)
 - [3. Customizing Patch Options & Patch Aliases](#3-customizing-patch-options--patch-aliases)
   - [3.1 Patch Selection & Options](#31-patch-selection--options)
   - [3.2 Patch Aliases (Cross-Repository Patch Mapping)](#32-patch-aliases-cross-repository-patch-mapping)
 - [4. Triggering Builds & Patching Strategies](#4-triggering-builds--patching-strategies)
-  - [4.1 Manual Single or Batch Builds](#41-manual-single-or-batch-builds)
+  - [4.1 Manual Single, Custom, or Batch Builds](#41-manual-single-custom-or-batch-builds)
   - [4.2 Scheduled Automated Builds](#42-scheduled-automated-builds)
-  - [4.3 Patching Strategies & Fallback Flow (Strategy 1 vs. Strategy 2)](#43-patching-strategies--fallback-flow-strategy-1-vs-strategy-2)
+  - [4.3 Patching Strategies & Repo-Triggered Rebuilds](#43-patching-strategies--repo-triggered-rebuilds)
 - [5. System & Performance Settings](#5-system--performance-settings)
-  - [5.1 Low-Spec Mode (Recommended for Free Tier)](#51-low-spec-mode-recommended-for-free-tier)
-  - [5.2 Repository Delivery Base URL (Optional)](#52-repository-delivery-base-url-optional)
-  - [5.3 Timezone & Schedule Time](#53-timezone--schedule-time)
-  - [5.4 Retention & Storage Cleanup](#54-retention--storage-cleanup)
+  - [5.1 Target Architecture](#51-target-architecture)
+  - [5.2 Strip Native Libraries](#52-strip-native-libraries)
+  - [5.3 Low-Spec Mode (Recommended for Free Tier)](#53-low-spec-mode-recommended-for-free-tier)
+  - [5.4 Run on Startup](#54-run-on-startup)
+  - [5.5 Repository Ingress & Base URL (Optional)](#55-repository-ingress--base-url-optional)
+  - [5.6 Timezone & Schedule Time](#56-timezone--schedule-time)
+  - [5.7 Retention & Storage Cleanup](#57-retention--storage-cleanup)
 - [6. Custom Keystore & Seamless Updates (Morphe App Compatibility)](#6-custom-keystore--seamless-updates-morphe-app-compatibility)
   - [6.1 Why Keystores Matter for Updates](#61-why-keystores-matter-for-updates)
   - [6.2 Exporting and Placing Your Keystore](#62-exporting-and-placing-your-keystore)
-- [7. Email Dispatcher & Notifications](#7-email-dispatcher--notifications)
-- [8. Downloading Builds](#8-downloading-builds)
+- [7. Email Dispatcher & Build Reports](#7-email-dispatcher--build-reports)
+- [8. Downloading & Browsing Builds](#8-downloading--browsing-builds)
 - [9. (Optional) Obtainium & F-Droid Sync](#9-optional-obtainium--f-droid-sync)
   - [9.1 How It Works](#91-how-it-works)
   - [9.2 1-Tap Import via Obtainium (QR Code & Deep Link)](#92-1-tap-import-via-obtainium-qr-code--deep-link)
@@ -42,33 +50,133 @@ Welcome to the AutoMorph user guide! This document explains how to use the web i
 
 ## 1. Web Interface Overview
 
-Once you navigate to your AutoMorph portal (via your [configured tunnel](tunnels.md) or local address), the dashboard displays:
-* **System Status & Stats**: Total tracked packages, last build timestamp, and next scheduled run.
-* **Tracked Applications List**: Cards showing version numbers, current patch status, and download links.
-* **Console & Real-time Logs**: Live build status streamed directly to your browser when a build is underway.
+Once you navigate to your AutoMorph portal (via your [configured tunnel](tunnels.md) or local address), the dashboard provides:
+* **Top Navigation & Controls**: Status badge, **Run Now**, **Obtainium** sync, **Add Package**, Dark/Light theme toggle, and a **Live Console** button when a build is active.
+* **System Status & Stats**: Next scheduled run, **Last Pipeline Run** (click the card when idle to open the **Last Pipeline Run Summary** modal with **Run Summary**, **Console Log**, **HTML Report**, and **Copy Debug Log**, or the live console while a run is active), patched APK storage usage, and configured apps/upstream repos counts.
+* **Four Main Tabs**:
+  * **Configured Apps**: Searchable/filterable app cards (`All Apps`, `Active Next Run`, `Disabled`) with patch status, download links, and per-app actions.
+  * **Patch Repos**: Manage global patch repositories, inspect cached vs. upstream GitHub/GitLab versions (stable and pre-release), and download updates with 1 click.
+  * **Settings & Tunnels**: System/build flags, retention limits, repository ingress URL, and email dispatcher configuration.
+  * **Browse APKs**: Built-in file explorer for `apps/patched/` with a **Patch Result Audit** viewer for `result.json` and file/folder deletion.
+* **Footer Version & Update Check**: Click the version tag in the footer to compare your running build against the latest published release.
 
 ---
 
 ## 2. Adding & Managing Packages
 
 ### 2.1 Add Package Wizard
-1. On the dashboard, click **Add Package** (or **+**).
-2. Enter the package name (e.g. `com.reddit.frontpage` or `com.google.android.youtube`).
-3. AutoMorph automatically checks Google Play and fallback sources (APKCombo, Uptodown, APKPure) to detect valid versions and metadata.
+Click **Add Package** in the top navigation bar to launch the 5-step wizard:
+1. **Select Package**: Search the cached Morphe community catalog (or click **Custom Package** to enter any Android package ID for universal patches).
+2. **Suggested Repos**: Choose the package's **Architecture** (defaults to the global setting) and select from recommended, global, or custom GitHub/GitLab patch repositories, with per-repo **Pre-release** toggles.
+3. **Configure Patches**: Click **See Available Patches** to load patches from the selected bundles, filter by repo/scope/status, toggle patches, and edit patch option values.
+4. **Rules & Aliases**: *(Optional)* Define [patch aliases](#32-patch-aliases-cross-repository-patch-mapping) across multiple repositories.
+5. **Review & Save**: Preview the generated `config.yaml` block and click **Save to config.yaml**.
 
-### 2.2 Choosing Patch Repositories
-Specify which patch repository to use for the app (e.g., ReVanced, Morphe patches, or custom community repositories). AutoMorph queries the repository releases and discovers compatible patches.
+### 2.2 Choosing Patch Repositories & Pre-Release Channels
+AutoMorph supports both global repositories (under the **Patch Repos** tab) and per-package repository overrides:
+* **Per-Repo Pre-Release Channels**: Each repository attached to an app has its own **Pre-release** checkbox (stored per repo in `config.yaml`), allowing you to track `pre-release` builds from one repository while keeping another on `latest` (stable).
+* **Patch Repos Tab**: View cached on-disk `.mpp` bundle versions side-by-side with live upstream GitHub/GitLab **Stable** and **Pre-release** releases. Click **Check Updates** to query upstream releases, **Update** on an individual channel row, or **Update All Repos** to download all available updates.
+* > [!TIP]
+  > If you track many repositories and hit GitHub's anonymous rate limit (60 requests/hour), set `GITHUB_TOKEN` in `.env`.
 
-### 2.3 Enabling and Disabling Apps
+### 2.3 Target Architecture (Per-App or Global)
+Each app can target a specific architecture (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, or `all`):
+* **Default**: Follows the global architecture configured in the **Settings & Tunnels** tab.
+* **Per-App Customization**: You can change it anytime in the **Add Package Wizard** (Step 2) or by clicking **Configure App & Patches** (tune icon) on the app card.
+
+### 2.4 Enabling and Disabling Apps
 Each app card features a toggle switch:
 * **Enabled (ON)**: Included in daily scheduled patching checks.
-* **Disabled (OFF)**: Kept in your configuration but skipped during automated runs.
+* **Disabled (OFF)**: Kept in your configuration (commented in `config.yaml`) and skipped during automated batch runs.
+
+### 2.5 Manual Base Package Upload & Custom Patch Runs
+If automatic download sources fail for a specific app, or if you want to patch a specific cached/local APK:
+* **Upload Base Package**: Open the card's **More actions (`⋮`)** menu and click **Upload Base Package**.
+  * Accepts `.apk`, `.xapk`, `.apkm`, and `.apks` files (uploaded in 5 MB chunks).
+  * Displays suggested versions filtered by your configured patch repository, inspects package metadata client-side and server-side, places the file under `apps/original/<package>/<version>/`, and can optionally start patching immediately.
+* **Custom Patch Run**: Click the dropdown arrow (`▾`) next to **Patch Now** on an app card to open **Custom Patch Run**:
+  * **Target Version**: Leave blank for automatic resolution from your patch repository, or pick/enter a specific version.
+  * **Local files only (don't download)**: Restricts the run to existing files in `apps/original/` (fails instead of downloading if not found).
+
+### 2.6 Removing Apps & Cleaning Up Artifacts
+Open the card's **More actions (`⋮`)** menu and click **Remove App** to open the selective cleanup modal. You can choose individually whether to delete:
+* **App Configuration & Run History** (`config.yaml` entry and per-app run state)
+* **Patched APKs & Repository Feed** (`apps/patched/<package>/`, `patched.json` entry, and rebuilds Obtainium/F-Droid feeds)
+* **Original / Base APKs** (`apps/original/<package>/`)
+* **Saved Patch Options** (`tools/automorph-data/options/<package>/`)
+
+Shared patch bundles, the Morphe catalog, and `config.yaml.bak` are never deleted.
+
+### 2.7 How AutoMorph Fetches APKs (Download Source Priority)
+When AutoMorph needs to download an original base APK to patch, it attempts to acquire it through a strict priority order:
+
+```mermaid
+flowchart LR
+    A[Package Download Request] --> B[1. Known / Custom Sources<br/>HTML & GitHub Releases]
+    B -->|Found| S[Download APK]
+    B -->|Not Configured / Failed| C[2. Google Play<br/>Direct Retail via goopdl]
+    C -->|Success| S
+    C -->|Unavailable / Failed| D[3. Fallback Scrapers<br/>Uptodown → APKCombo → APKPure → Aptoide]
+    D -->|Success| S
+    D -->|All Failed| F[Build Failure Logged]
+```
+
+1. **Known / Custom Sources (`html` / `github`)**:
+   - Curated direct developer sources, such as Tasker's official release server or GitHub Releases (e.g. Infinity).
+   - If an app is configured in known sources, AutoMorph **always prioritizes this first**.
+2. **Google Play (`gplay`)**:
+   - Direct downloads of official Google Play retail builds via `goopdl`.
+   - Used as the primary source for standard Play Store apps whenever a custom source is not specified.
+   - **Authentication**: If you provide `GOOPDL_ACCOUNT_EMAIL` and `GOOPDL_AAS_TOKEN` in your `.env` file, AutoMorph authenticates directly through your account. If omitted, it automatically falls back to anonymous session tokens (Aurora Store token dispenser).
+   - > [!NOTE]
+   - > **Oracle Cloud & VPS Caveat**: Anonymous Aurora Store dispenser tokens frequently get blocked or rate-limited on cloud datacenter IP ranges (especially Oracle Cloud servers). If you host AutoMorph on an Oracle VPS or experience Google Play download timeouts, configure a dedicated, disposable Google account with an AAS token in `.env` (never use your personal account). See the [Installation & `.env` Guide](installation.md#step-2-configure-env) for instructions.
+3. **Fallback Public Scrapers (In Order: Uptodown → APKCombo → APKPure → Aptoide)**:
+   - If Google Play fails, or if an app is paid, region-restricted, or requires an older version, AutoMorph sequentially probes public mirrors in priority order to find a verified version code and download link matching your target architecture.
+
+### 2.8 Custom App Sources & Layered Configuration (`custom_sources.yaml`)
+AutoMorph uses a **2-tier layered configuration** for known download sources:
+
+* **Built-in Defaults (`defaults/app_sources.yaml`)**:
+  Shipped directly inside the AutoMorph image and repository. These contain verified community sources (like Tasker and Infinity) and update automatically whenever you update AutoMorph (`docker compose pull`).
+* **User Customizations (`tools/automorph-data/custom_sources.yaml` or `app_sources.yaml`)**:
+  Located in your host-mounted volume. You can add private GitHub releases, direct web directory downloads, or override built-in settings.
+
+#### How Layering Works:
+AutoMorph loads the built-in defaults first, then layers your custom file on top in memory at runtime:
+* **Zero Maintenance**: You never need to manually copy or sync upstream source updates into your host volume.
+* **Full Overrides**: Any package key you define in your host file takes precedence over the built-in default.
+
+#### Configuration Examples:
+To add your own custom app source, create or edit `tools/automorph-data/custom_sources.yaml` (or `app_sources.yaml`):
+
+```yaml
+# Example 1: Direct HTML Directory (like Tasker)
+net.dinglisch.android.taskerm:
+  type: html
+  target_url: https://tasker.joaoapps.com/releases/playstore/
+  asset_pattern: '^Tasker\.(?P<version>\d+(\.\d+)+[a-zA-Z0-9_-]*)\.apk$'
+
+# Example 2: GitHub Releases (like Infinity)
+ml.docilealligator.infinityforreddit.plus:
+  type: github
+  repo: Docile-Alligator/Infinity-For-Reddit
+  asset_pattern: '^Infinity\+-v.*\.apk$'
+
+# Example 3: Private or Custom Repository
+com.example.mycustomapp:
+  type: github
+  repo: myusername/my-custom-app
+  asset_pattern: '.*-arm64-v8a\.apk$'
+```
+
+> [!TIP]
+> **Contributing Sources Upstream**: If you have created a working source definition for a popular app and would like to contribute it to the project so that all AutoMorph users can benefit from it out-of-the-box, please open an issue on GitHub! If appropriate, we'll review it and merge it into the built-in default list.
 
 ---
 
 ## 3. Customizing Patch Options & Patch Aliases
 
-For any package, click **Options** / **Customize Patches** to open the package configuration modal.
+For any package, click **Configure App & Patches** (the tune icon on the app card) to open the configuration modal, then switch between the **Patch Repositories**, **Patches & Options**, and **Patch Aliases** tabs.
 
 ### 3.1 Patch Selection & Options
 * **Explore Patches**: View all available patches provided by your configured repositories.
@@ -95,16 +203,18 @@ Without patch aliases, having both patches enabled could cause collisions or pat
 
 ## 4. Triggering Builds & Patching Strategies
 
-### 4.1 Manual Single or Batch Builds
-* **Single App**: Click the **Run** button on an individual app card to trigger patching for just that package.
-* **Run All**: Click **Start Build** in the top navigation bar to run through all enabled packages.
-* During patching, a slide-out console displays progress output in real time.
+### 4.1 Manual Single, Custom, or Batch Builds
+* **Single App**: Click **Patch Now** on an individual app card to force-patch that package immediately, or click the split-button arrow (`▾`) to run with a custom **Target Version** and/or **Local files only** mode.
+* **Run All**: Click **Run Now** in the top navigation bar to run through all enabled packages.
+* **Live Console & Stop**: During patching, the **Pipeline Execution Console** streams progress in real time and includes a **Stop** button to cancel an active run.
 
 ### 4.2 Scheduled Automated Builds
-AutoMorph includes an internal daily scheduler. It runs automatically once every 24 hours at the time configured in your system settings.
+AutoMorph includes an internal daily scheduler. It runs automatically once every 24 hours at the time configured in your system settings (and can optionally trigger an initial run on container startup).
 
-### 4.3 Patching Strategies & Fallback Flow (Strategy 1 vs. Strategy 2)
-When AutoMorph begins patching a package, it collects the supported package versions across all enabled patches and sorts them from highest to lowest. It then runs through an automated two-stage patching pipeline:
+### 4.3 Patching Strategies & Repo-Triggered Rebuilds
+When AutoMorph begins patching a package, it checks whether a new app version is available **or** whether any configured patch repository bundle (`.mpp`) has changed in version/hash since the last build recorded in `patched.json` — so updated patches automatically trigger a rebuild even if the app version is unchanged.
+
+It then collects the supported package versions across all enabled patches (sorted highest to lowest) and runs through an automated two-stage patching pipeline:
 
 ```mermaid
 graph TD
@@ -128,7 +238,7 @@ graph TD
 * **Goal**: Maximizes feature coverage by trying to give you every patch you asked for on the most modern version possible.
 
 #### Strategy 2: Version-Specific Patches Only (Strict Compatibility Mode)
-* **When it activates**: If all supported versions fail under Strategy 1, AutoMorph skips to Strategy 2.
+* **When it activates**: If all supported versions fail under Strategy 1 (except when only 1 repository and 1 target version exist, in which case Strategy 2 would be identical and is skipped).
 * **How it works**: AutoMorph resets back to the top of the version list, but this time **only enables patches that are explicitly declared compatible with that exact version** (plus universal patches with no version restrictions). Any patch not certified for that version is excluded.
 * AutoMorph works down the version list under Strategy 2 until it finds a combination that builds cleanly.
 * **Goal**: Guarantees you still get a working, stably patched application even if certain cutting-edge patches are not compatible with newer versions.
@@ -137,32 +247,41 @@ graph TD
 
 ## 5. System & Performance Settings
 
-Access the **Settings** tab in the top navigation bar to fine-tune your environment:
+Access the **Settings & Tunnels** tab in the top navigation bar to fine-tune your environment:
 
-### 5.1 Low-Spec Mode (Recommended for Free Tier)
-* **What it does**: Optimizes memory allocation and builds packages sequentially with garbage collection between steps.
+### 5.1 Target Architecture
+Sets the default system architecture (`arm64-v8a` by default) used for all app downloads and builds unless customized individually on an app card.
+
+### 5.2 Strip Native Libraries
+When enabled (`true` by default), passes `--striplibs <arch>` to Morphe CLI when targeting a specific ABI (skipped for `all`), removing unused native libraries to minimize APK size.
+
+### 5.3 Low-Spec Mode (Recommended for Free Tier)
+* **What it does**: Limits JVM heap allocation (`-Xms128m -Xmx1536m`) and directs temporary files to `./tmp`.
 * **When to enable**: Essential when hosting on an [Oracle Free Tier E2.1.Micro instance](oracle-setup.md) with 1 GB RAM to prevent out-of-memory errors.
 
-### 5.2 Repository Delivery Base URL (Optional)
-* **What is this for?**: Sets the base URL embedded in your Obtainium configuration and F-Droid repository index for APK downloads.
+### 5.4 Run on Startup
+When enabled (`false` by default), automatically triggers an initial pipeline run shortly after the AutoMorph container starts.
+
+### 5.5 Repository Ingress & Base URL (Optional)
+* **What is this for?**: Sets the primary base URL embedded in your Obtainium configuration and F-Droid repository index for APK downloads.
 * **Automatic Detection**: AutoMorph automatically detects your active tunnels from `.env` (Pangolin, Cloudflare, or Tailscale) and assigns a default address.
 * **When to adjust this**:
   * If you run multiple tunnels simultaneously (e.g. both Cloudflare and Pangolin) and want to choose which one your phone uses for downloads.
-  * If you do not use an automated tunnel and want to enter your own custom domain or LAN IP.
+  * If you do not use an automated tunnel and want to enter your own custom domain or LAN IP (also configurable via `BASE_URL` in `.env`).
   * If you want to use local mode (`localhost:8080`) for local testing.
 * **The Options Dropdown**:
   * Only lists tunnels that are actively configured in `.env` (unconfigured tunnels are omitted).
   * Choose **Custom Outside URL** to enter a manual domain or LAN IP.
 
-### 5.3 Timezone & Schedule Time
-* **Schedule Time**: Specify when daily runs should execute (e.g., `03:00` for 3:00 AM).
-* **Timezone**: Set your local IANA timezone (e.g., `America/New_York`, `Europe/London`, `Asia/Tokyo`) so schedules match your local time.
+### 5.6 Timezone & Schedule Time
+* **Daily Scheduled Run Time**: Specify when daily runs should execute (e.g., `03:00` for 3:00 AM).
+* **System Timezone (TZ)**: Set your local IANA timezone (e.g., `America/New_York`, `Europe/London`, `Asia/Tokyo`; defaults to `Etc/UTC`) so schedules and timestamps match your local time.
 
-### 5.4 Retention & Storage Cleanup
+### 5.7 Retention & Storage Cleanup
 To prevent your storage disk from filling up:
-* **Max Original Packages**: Number of downloaded source APKs to keep per app before pruning old versions.
-* **Max Patched Packages**: Number of completed patched APKs to retain per app.
-* **Max Logs**: Number of historical build log files to keep.
+* **Max Logs Retention**: Number of historical build log files to keep in `logs/` (default: `5`).
+* **Max Original Packages**: Optional limit on downloaded/uploaded source APK versions to keep per app in `apps/original/` (leave disabled for unlimited).
+* **Max Patched Packages**: Optional limit on completed patched APK releases to retain per app in `apps/patched/` (leave disabled for unlimited).
 
 ---
 
@@ -203,28 +322,31 @@ AutoMorph's patching engine looks for keystore files in `tools/morphe-data/`.
 
 ---
 
-## 7. Email Dispatcher & Notifications
+## 7. Email Dispatcher & Build Reports
 
-AutoMorph can send rich email build reports directly to your inbox whenever patching completes.
+AutoMorph can send rich email build reports directly to your inbox whenever patching completes, and also serves the latest HTML build report directly in the browser at `/report`.
 
-1. Ensure `SMTP_USERNAME` and `SMTP_PASSWORD` are defined in your `.env` file (see [Oracle Setup](oracle-setup.md#32-configure-env)).
-2. In the web portal, launch the **Email Settings Wizard** under Settings.
-3. Configure:
-   * **Sender / Recipient Email**: Address to deliver notifications to.
-   * **SMTP Host & Port**: (e.g., `smtp.gmail.com` on port `587`).
-4. Click **Send Test Email** to verify your configuration.
+1. Ensure `SMTP_USERNAME` and `SMTP_PASSWORD` are defined in your `.env` file (see the [Installation & `.env` Guide](installation.md#step-2-configure-env)).
+2. In **Settings & Tunnels**, click **Edit Email Settings** to launch the 5-step **Email Dispatcher Setup Wizard**:
+   * **Presets & Sender**: Choose a provider preset (**Gmail / Google**, **Outlook / O365**, **Yahoo Mail**, or **Custom SMTP**) and set your sender display name/email.
+   * **Server & Security**: Configure SMTP host, port, and encryption (`STARTTLS`, `Direct SSL / TLS`, or unencrypted).
+   * **Recipients & Subject**: Manage recipient addresses and email subject prefix.
+   * **Layout & Options**: Choose layout mode (`auto`, `compact`, or `cards`), compact threshold, and whether to attach `result.json`.
+   * **Review & Test**: Click **Send Test Email** to verify your configuration.
+3. Click **View Build Report** (in Settings or the Live Console) anytime to open the latest HTML build report in a new tab.
 
 Each report contains direct download links, checksums, and patch summaries.
 
 ---
 
-## 8. Downloading Builds
+## 8. Downloading & Browsing Builds
 
-You can download completed APKs through several convenient methods:
+You can download and inspect completed APKs through several convenient methods:
 1. **Web Dashboard**: Click the **Download** button directly on any completed app card.
-2. **Notification Emails**: Click the branded download button corresponding to your active tunnel ([Pangolin, Tailscale, or Cloudflare](tunnels.md)).
-3. **Mounted Host Volumes**: Completed APKs are stored directly in `./apps/patched/` on the host machine.
-4. **(Optional) Automated App Managers**: If you want your phone to automatically pull updates in the background, you can optionally connect [Obtainium or F-Droid](#9-optional-obtainium--f-droid-sync).
+2. **Browse APKs Tab**: Explore `apps/patched/` in the web UI (or jump straight to a package via `⋮ › Browse Files`), inspect `result.json` files in the **Patch Result Audit** modal, download files, or delete old files/directories with automatic `patched.json` and feed cleanup.
+3. **Notification Emails**: Click the branded download button corresponding to your active tunnel ([Pangolin, Tailscale, or Cloudflare](tunnels.md)).
+4. **Mounted Host Volumes**: Completed APKs are stored directly in `./apps/patched/` on the host machine.
+5. **(Optional) Automated App Managers**: If you want your phone to automatically pull updates in the background, you can optionally connect [Obtainium or F-Droid](#9-optional-obtainium--f-droid-sync).
 
 ---
 
@@ -235,8 +357,8 @@ You can download completed APKs through several convenient methods:
 > You can always download APKs directly from the dashboard or through your email notifications. You only need this section if you use the [Obtainium](https://github.com/ImranR98/Obtainium) Android app or an F-Droid client and want hands-free, automated app updates delivered directly to your device.
 
 If you use Obtainium or an F-Droid client (like F-Droid, Neo Store, or Droid-ify), AutoMorph can act as a personal app repository. It automatically generates:
-1. An **F-Droid v2 Repository Index** (`/repo/index-v2.json`)
-2. An **Obtainium Configuration Export** (`/automorph-obtainium.json`)
+1. An **F-Droid v2 Repository Index** (`/repo/index-v2.json`), populated with app names, icons, and summaries from the Morphe catalog plus per-release changelogs (patch timestamp, Morphe Desktop version, patch sources, and applied patches).
+2. An **Obtainium Configuration Export** (`/repo/automorph-obtainium.json`)
 
 ### 9.1 How It Works
 
@@ -268,11 +390,15 @@ If you'd like to import all your patched apps into Obtainium at once:
    * **Manual JSON File Import**: Click **Download JSON File** to save `automorph-obtainium.json` and import it in Obtainium via **Settings** › **Import / Export** › **Import** › **From JSON file**.
 
 > [!TIP]
-> If your server is running on `localhost:8080` without any tunnel configured, mobile devices won't be able to reach download links. Simply select your tunnel or LAN URL under **Settings** › **External URL / Access Mode**.
+> If your server is running on `localhost:8080` without any tunnel configured, mobile devices won't be able to reach download links. Simply select your tunnel or LAN URL under **Settings & Tunnels** › **Repository Ingress & Base URL**.
 
 > [!IMPORTANT]
 > **Using Cloudflare Zero Trust or Pangolin SSO?**
-> If your AutoMorph instance is protected behind a login screen, mobile background updaters cannot solve the login prompt and will fail to download. You must add a **Bypass Rule** for `/files/*` and `/index-v2.json` in your tunnel provider. See the [Remote Access & Tunnels Guide](tunnels.md#tunnel-authentication--mobile-apps-cloudflare-access--pangolin-sso) for instructions.
+> If your AutoMorph instance is protected behind a login screen, mobile background updaters cannot solve the login prompt and will fail to download.
+> Simply add a single **Bypass Rule** for:
+> - `/repo/*` (covers the index, APK downloads, and Obtainium export)
+>
+> See the [Remote Access & Tunnels Guide](tunnels.md#tunnel-authentication--mobile-apps-cloudflare-access--pangolin-sso) for full setup instructions.
 
 ### 9.3 Adding AutoMorph as an F-Droid Repository (Obtainium & Neo Store)
 
@@ -292,4 +418,4 @@ When paired with a **Custom Keystore** (see [Section 6](#6-custom-keystore--seam
 
 ---
 
-[← Previous: Remote Access & Tunnels Guide](tunnels.md) | [Documentation Hub](README.md)
+[← Previous: Installation & `.env` Guide](installation.md) | [Documentation Hub](README.md)

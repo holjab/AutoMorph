@@ -189,21 +189,21 @@ To allow mobile app updates without compromising your server's security, use one
 
 ### 1. Path Bypass Rules (Recommended)
 
-Add a **Bypass** policy in your tunnel provider for only the two paths needed by your phone:
+Add a **Bypass** policy in your tunnel or reverse proxy provider for the repository path:
 
-* **Paths to Bypass**:
-  * `/files/*` (the APK downloads)
-  * `/index-v2.json` (the repository index that tells your phone when an update is available)
+* **Repository Bypass Rule (for both Obtainium & F-Droid / Neo Store)**:
+  * `/repo/*` (covers the repository index `/repo/index-v2.json`, APK downloads `/repo/files/*`, and Obtainium export `/repo/automorph-obtainium.json`)
+  *(Or if your provider requires exact paths: `/repo/files/*`, `/repo/index-v2.json`, and `/repo/automorph-obtainium.json`)*
 * **What stays protected**: Your root dashboard (`/`), admin APIs (`/api/*`), build triggers, settings, and live console remain 100% protected behind your SSO login screen.
-* **Is `/files/*` open to directory browsing?**: **No.** AutoMorph does not expose directory listings under `/files/*` (visiting any folder directly redirects into the dashboard). An outsider cannot see or browse what files exist unless they already know the exact package name, version, and APK filename.
+* **Is `/repo/files/*` open to directory browsing?**: **No.** AutoMorph does not expose directory listings under `/repo/files/*` (visiting any folder directly redirects into the dashboard). An outsider cannot see or browse what files exist unless they already know the exact package name, version, and APK filename.
 
 ### 2. Extra Protection via Cloudflare WAF
 
-If you use Cloudflare and want extra protection on the bypassed `/files/*` path without breaking mobile updates, you can use Cloudflare's **WAF (Web Application Firewall)**:
+If you use Cloudflare and want extra protection on the bypassed `/repo/*` path without breaking mobile updates, you can use Cloudflare's **WAF (Web Application Firewall)**:
 
 * In your Cloudflare Dashboard, go to **Security** › **WAF** › **Custom Rules**.
-* Create a rule targeting the download path:
-  * **Country Restriction**: Restrict downloads to your own country (e.g. `(http.request.uri.path contains "/files/" and ip.geoip.country ne "GB") -> Block`).
+* Create a rule targeting the repository path:
+  * **Country Restriction**: Restrict downloads to your own country (e.g. `(http.request.uri.path contains "/repo/" and ip.geoip.country ne "GB") -> Block`).
   * **Rate Limiting**: Add a rate-limiting rule to block any IP address making more than 15–20 requests per minute.
   * **Bot Fight Mode**: Enable Cloudflare's automated bot protection to block automated web crawlers.
 
@@ -223,7 +223,7 @@ AutoMorph automatically detects active tunnels configured in your `.env` (Pangol
 If you want to customize or switch which address is used, you can do so in the web portal under **Settings** › **Repository Ingress & Base URL**:
 
 * **Multiple Tunnels**: If you run more than one tunnel simultaneously (such as both Cloudflare and Pangolin), you can choose which tunnel address is embedded into your Obtainium export and F-Droid repository feeds for downloads.
-* **Custom Outside URL**: If you host AutoMorph behind your own reverse proxy or port forward without an automated tunnel, select this option to enter your custom domain or LAN address.
+* **Custom Outside URL**: If you host AutoMorph behind your own reverse proxy or port forward without an automated tunnel, select this option to enter your custom domain or LAN address (or set `BASE_URL` in `.env` as a default).
 * **Configured Tunnels Only**: The dropdown automatically filters the list to only display tunnels that have active credentials or profiles in `.env`, keeping unconfigured options hidden.
 * **Local Testing**: You can select `localhost:8080` if you only want local testing on the host machine.
 
@@ -238,7 +238,7 @@ Yes! AutoMorph's dispatcher script and notification system support multiple acti
 ```dotenv
 COMPOSE_PROFILES=cloudflare,pangolin
 ```
-Both tunnel links will appear in your notification emails with dedicated badges, and you can switch between them anytime in **Settings** › **External URL / Access Mode**!
+Both tunnel links will appear in your notification emails with dedicated badges, and you can switch between them anytime in **Settings** › **Repository Ingress & Base URL**!
 </details>
 
 <details>
@@ -250,7 +250,7 @@ The dropdown only includes tunnels that are actively configured in your `.env`. 
 <details>
 <summary><b>Why does Obtainium on my phone say connection refused or fail to download?</b></summary>
 
-If the server is using `localhost:8080`, external devices cannot reach it because `localhost` on a phone refers to the phone itself. Go to the AutoMorph web portal under **Settings** › **External URL / Access Mode**, select your active tunnel or custom URL, and save settings.
+If the server is using `localhost:8080`, external devices cannot reach it because `localhost` on a phone refers to the phone itself. Go to the AutoMorph web portal under **Settings** › **Repository Ingress & Base URL**, select your active tunnel or custom URL, and save settings.
 </details>
 
 <details>
@@ -264,4 +264,4 @@ A 502 indicates the tunnel container cannot reach `automorph:8080`.
 
 ---
 
-[← Previous: Oracle Setup](oracle-setup.md) | [Documentation Hub](README.md) | [Next: User Guide →](user-guide.md)
+[← Previous: Oracle Setup](oracle-setup.md) | [Documentation Hub](README.md) | [Next: Installation & `.env` Guide →](installation.md)
