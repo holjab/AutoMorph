@@ -561,6 +561,7 @@ body::after {
   display: flex;
   flex-direction: column;
   flex: 1;
+  min-width: 0;
 }
 
 .stat-label {
@@ -582,6 +583,7 @@ body::after {
 .stat-sub {
   font-size: 0.8125rem;
   color: var(--text-dim);
+  overflow-wrap: anywhere;
 }
 
 /* ==========================================================================

@@ -778,6 +778,9 @@ async function loadConfig() {
 
     renderConfiguredApps();
     renderGlobalRepos();
+    if (state.status) {
+      renderStatus(state.status);
+    }
   } catch (err) {
     console.error('Could not load config:', err);
     showToast('Failed to load config.yaml', 'error');
@@ -835,11 +838,20 @@ function renderStatus(data) {
     lastStatusEl.textContent = isSuccess ? 'Success' : 'Failed';
     lastStatusEl.style.color = isSuccess ? 'var(--color-success)' : 'var(--color-danger)';
     const durStr = lastRun.duration_formatted || formatDuration(lastRun.duration_seconds || lastRun.duration);
-    lastSubEl.textContent = `Duration: ${durStr} (${lastRun.source || 'pipeline'})`;
+    const rawSource = lastRun.source || 'pipeline';
+    const triggerInfo = getRunTriggerInfo(lastRun);
+    const sourceLabel = rawSource === 'cli'
+      ? 'CLI'
+      : (triggerInfo.package || rawSource === 'scheduler' || rawSource === 'manual'
+          ? triggerInfo.shortLabel
+          : rawSource);
+    lastSubEl.textContent = `Duration: ${durStr} · ${sourceLabel}`;
+    lastSubEl.title = `Duration: ${durStr} (${rawSource})`;
     lastIconWrap.style.color = isSuccess ? 'var(--color-success)' : 'var(--color-danger)';
   } else {
     lastStatusEl.textContent = 'None Yet';
     lastSubEl.textContent = 'Waiting for first execution';
+    lastSubEl.title = '';
   }
 
   // 4. Patched Storage card
