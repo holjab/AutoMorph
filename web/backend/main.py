@@ -30,7 +30,7 @@ from pyaxmlparser import APK
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 from pydantic import BaseModel
 
-from . import config_manager, morphe_updater, mutex, options_manager, repo_version_checker, update_checker
+from . import config_manager, morphe_updater, mutex, obtainium_extras, options_manager, repo_version_checker, update_checker
 from .runner import runner
 
 
@@ -192,6 +192,35 @@ class DeleteAppRequest(BaseModel):
     delete_patched: bool = False
     delete_original: bool = False
     delete_options: bool = False
+
+
+class ObtainiumExtraRequest(BaseModel):
+    id: str
+    name: str = ""
+    author: str = ""
+    url: str
+    latestVersion: str = ""
+    preferredApkIndex: int = 0
+    overrideSource: str | None = "GitHub"
+    additionalSettings: Any = "{}"
+    apkUrls: Any = "[]"
+
+
+class ObtainiumGithubInspectRequest(BaseModel):
+    url: str
+    include_prereleases: bool = False
+
+
+class ObtainiumRegexSuggestRequest(BaseModel):
+    selected_asset: str = ""
+    latest_assets: list[str] = []
+    previous_releases: list[dict[str, Any]] = []
+    auto_match_arch: bool = False
+    custom_regex: str | None = None
+
+
+class ObtainiumInspectApkRequest(BaseModel):
+    download_url: str
 
 
 def format_bytes(bytes_count: int) -> str:
@@ -670,14 +699,15 @@ async def toggle_app(req: AppToggleRequest) -> dict[str, Any]:
 
 
 def _rebuild_feeds_and_invalidate_cache(base_url: str) -> bool:
-    """Rebuilds index-v2.json and obtainium-export.json from patched.json and clears storage cache."""
+    """Rebuilds index-v2.json and obtainium-export.json from patched.json / non_patched_sources.json and clears storage cache."""
     global _last_storage_stats, _last_storage_stats_time
     _last_storage_stats = {}
     _last_storage_stats_time = 0.0
 
     state_dir = config_manager.STATE_DIR
     patched_json = config_manager.PATCHED_JSON_PATH
-    if not patched_json.is_file():
+    extras_json = obtainium_extras.NON_PATCHED_SOURCES_PATH
+    if not patched_json.is_file() and not extras_json.is_file():
         return False
 
     try:
@@ -1376,17 +1406,18 @@ def _get_base_url(request: Request) -> str:
 
 
 def _ensure_obtainium_files(base_url: str) -> tuple[Path, Path]:
-    """Ensures index-v2.json and obtainium-export.json are present and match current base_url."""
+    """Ensures index-v2.json and obtainium-export.json are present and match current base_url and non_patched_sources.json."""
     state_dir = PROJECT_ROOT / "tools" / "automorph-data" / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     export_file = state_dir / "obtainium-export.json"
     index_file = state_dir / "index-v2.json"
     patched_json = state_dir / "patched.json"
+    extras_json = state_dir / "non_patched_sources.json"
 
     needs_rebuild = False
-    if not export_file.is_file() or not index_file.is_file():
+    if not export_file.is_file() or (patched_json.is_file() and not index_file.is_file()):
         needs_rebuild = True
-    else:
+    elif index_file.is_file():
         try:
             with open(index_file, "r", encoding="utf-8") as f:
                 idx = json.load(f)
@@ -1395,7 +1426,14 @@ def _ensure_obtainium_files(base_url: str) -> tuple[Path, Path]:
         except Exception:
             needs_rebuild = True
 
-    if needs_rebuild and patched_json.is_file():
+    if not needs_rebuild and extras_json.is_file() and export_file.is_file():
+        try:
+            if extras_json.stat().st_mtime > export_file.stat().st_mtime:
+                needs_rebuild = True
+        except OSError:
+            pass
+
+    if needs_rebuild and (patched_json.is_file() or extras_json.is_file()):
         try:
             scripts_dir = str(PROJECT_ROOT / "scripts")
             if scripts_dir not in sys.path:
@@ -1406,6 +1444,110 @@ def _ensure_obtainium_files(base_url: str) -> tuple[Path, Path]:
             logger.error(f"Error auto-generating Obtainium/FDroid JSONs: {e}")
 
     return export_file, index_file
+
+
+# ---------------------------------------------------------------------------
+# Obtainium Non-Patched Sources Management Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/api/obtainium/extras")
+async def list_obtainium_extras():
+    """Returns non-patched Obtainium sources from non_patched_sources.json."""
+    sources = obtainium_extras.load_sources()
+    default_arch = (
+        obtainium_extras.normalize_arch(
+            config_manager.get_all_settings().get("system", {}).get("architecture") or "arm64-v8a"
+        )
+        or "arm64-v8a"
+    )
+    return {"sources": sources, "count": len(sources), "default_arch": default_arch}
+
+
+@app.post("/api/obtainium/extras/github/inspect")
+async def inspect_obtainium_github_repo(req: ObtainiumGithubInspectRequest):
+    """Fetches latest matching release + 1 previous matching release from GitHub."""
+    try:
+        result = await asyncio.to_thread(
+            obtainium_extras.inspect_github_releases,
+            req.url,
+            req.include_prereleases,
+            1,
+        )
+        return result
+    except obtainium_extras.ObtainiumExtrasError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.post("/api/obtainium/extras/regex/suggest")
+async def suggest_obtainium_regex(req: ObtainiumRegexSuggestRequest):
+    """Generates or validates a Dart/ECMAScript-compatible apkFilterRegEx with sanity check."""
+    warnings: list[str] = []
+    if req.custom_regex is not None:
+        pattern = req.custom_regex
+    else:
+        if not req.selected_asset:
+            raise HTTPException(status_code=400, detail="selected_asset is required when custom_regex is not provided.")
+        pattern, warnings = obtainium_extras.generate_apk_filter_regex(
+            req.selected_asset,
+            req.latest_assets,
+            req.auto_match_arch,
+        )
+
+    evaluation = obtainium_extras.evaluate_regex_across_releases(
+        pattern,
+        req.latest_assets,
+        req.previous_releases,
+        req.auto_match_arch,
+    )
+    evaluation["warnings"] = warnings
+    return evaluation
+
+
+@app.post("/api/obtainium/extras/inspect-apk")
+async def inspect_obtainium_apk(req: ObtainiumInspectApkRequest):
+    """Reads AndroidManifest.xml via HTTP Range requests (zero disk writes) to auto-fill package ID."""
+    try:
+        return await asyncio.to_thread(obtainium_extras.inspect_apk_from_url, req.download_url)
+    except obtainium_extras.ObtainiumExtrasError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.post("/api/obtainium/extras")
+async def add_obtainium_extra(req: ObtainiumExtraRequest, request: Request):
+    """Validates and appends a new non-patched Obtainium source."""
+    try:
+        entry = obtainium_extras.add_source(req.model_dump())
+    except obtainium_extras.ObtainiumExtrasError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    base_url = _get_base_url(request)
+    rebuilt = _rebuild_feeds_and_invalidate_cache(base_url)
+    sources = obtainium_extras.load_sources()
+    return {"status": "success", "source": entry, "count": len(sources), "feed_rebuilt": rebuilt}
+
+
+@app.put("/api/obtainium/extras/{package_id}")
+async def update_obtainium_extra(package_id: str, req: ObtainiumExtraRequest, request: Request):
+    """Updates an existing non-patched Obtainium source matched by its trimmed ID."""
+    try:
+        entry = obtainium_extras.update_source(package_id, req.model_dump())
+    except obtainium_extras.ObtainiumExtrasError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    base_url = _get_base_url(request)
+    rebuilt = _rebuild_feeds_and_invalidate_cache(base_url)
+    sources = obtainium_extras.load_sources()
+    return {"status": "success", "source": entry, "count": len(sources), "feed_rebuilt": rebuilt}
+
+
+@app.delete("/api/obtainium/extras/{package_id}")
+async def delete_obtainium_extra(package_id: str, request: Request):
+    """Deletes a non-patched Obtainium source matched by its trimmed ID."""
+    try:
+        result = obtainium_extras.delete_source(package_id)
+    except obtainium_extras.ObtainiumExtrasError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    base_url = _get_base_url(request)
+    rebuilt = _rebuild_feeds_and_invalidate_cache(base_url)
+    return {"status": "success", "feed_rebuilt": rebuilt, **result}
 
 
 @app.api_route("/repo/index-v2.json", methods=["GET", "HEAD"])

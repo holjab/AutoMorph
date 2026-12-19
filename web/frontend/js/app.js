@@ -160,6 +160,7 @@ function setupEventListeners() {
   });
   document.getElementById('btn-obtainium-copy-json')?.addEventListener('click', copyObtainiumJson);
   document.getElementById('btn-obtainium-copy-repo')?.addEventListener('click', copyFdroidRepoUrl);
+  window.obtainiumExtras?.init();
 
   // Manual Base Package Upload Modal & Delete Modals Controls
   initUploadPackageModalListeners();
@@ -7769,7 +7770,13 @@ async function openObtainiumModal(specificPackage = null) {
   cachedObtainiumExport = null;
 
   try {
-    const res = await fetch('/api/obtainium/export');
+    const extrasPromise = window.obtainiumExtras?.onModalOpen
+      ? window.obtainiumExtras.onModalOpen()
+      : Promise.resolve();
+    const [res] = await Promise.all([
+      fetch('/api/obtainium/export'),
+      extrasPromise,
+    ]);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     cachedObtainiumExport = data;
@@ -7800,7 +7807,14 @@ async function openObtainiumModal(specificPackage = null) {
         countEl.textContent = `Syncs package: ${specificPackage}`;
       } else {
         const count = appsToSync.length;
-        countEl.textContent = `Syncs ${count} patched application${count === 1 ? '' : 's'}`;
+        const extraIds = window.obtainiumExtras?.getExtraIds ? window.obtainiumExtras.getExtraIds() : new Set();
+        const extraInExport = appsToSync.filter(a => extraIds.has(String(a.id || '').trim())).length;
+        const patchedCount = count - extraInExport;
+        if (extraInExport > 0) {
+          countEl.textContent = `Syncs ${patchedCount} patched + ${extraInExport} extra source${extraInExport === 1 ? '' : 's'}`;
+        } else {
+          countEl.textContent = `Syncs ${count} patched application${count === 1 ? '' : 's'}`;
+        }
       }
     }
 
