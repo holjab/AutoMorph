@@ -28,6 +28,13 @@ RUN wget -q -O /rootfs/automorph/tools/morphe-desktop-${MORPHE_VERSION}-all.jar 
     "https://github.com/MorpheApp/morphe-desktop/releases/download/v${MORPHE_VERSION}/morphe-desktop-${MORPHE_VERSION}-all.jar" && \
     ln -sf "/automorph/tools/morphe-desktop-${MORPHE_VERSION}-all.jar" /rootfs/automorph/tools/morphe.jar
 
+# APK signature checker (uses apksig bundled in the Morphe Desktop JAR)
+COPY scripts/apkcert/ApkCertCheck.java /build/apkcert/
+RUN mkdir -p /rootfs/opt/automorph/apkcert && \
+    javac --release 21 \
+    -cp "/rootfs/automorph/tools/morphe-desktop-${MORPHE_VERSION}-all.jar" \
+    -d /rootfs/opt/automorph/apkcert /build/apkcert/ApkCertCheck.java
+
 
 # ---- Stage 2: app image ----
 FROM python:3.12-alpine3.21
