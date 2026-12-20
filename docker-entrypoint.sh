@@ -33,4 +33,6 @@ find "$APP_ROOT/apps" "$APP_ROOT/tmp" "$APP_ROOT/tools" "$HOME" \
 # Keystore and config hold secrets: owner-only access.
 chmod 700 "$APP_ROOT/tools/morphe-data"
 
-exec su-exec "$PUID:$PGID" "$@"
+# su-exec sets HOME to "/" for a numeric UID without a passwd entry, so pass
+# it on explicitly (goopdl keeps its token cache in ~/.config/goopdl).
+exec su-exec "$PUID:$PGID" env HOME="$HOME" "$@"
