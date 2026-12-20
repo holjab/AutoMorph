@@ -22,7 +22,6 @@ import uuid
 from zipfile import BadZipFile, ZipFile
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response, status
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from pyaxmlparser import APK
@@ -32,6 +31,7 @@ from pydantic import BaseModel
 
 from . import config_manager, morphe_updater, mutex, options_manager, repo_version_checker, update_checker
 from .runner import runner
+from .security import SecurityMiddleware
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -49,15 +49,6 @@ app.add_middleware(
     GZipMiddleware,
     minimum_size=1000,
     exclude_content_types=EXCLUDED_COMPRESSION_TYPES,
-)
-
-# Allow CORS for development or external ingress
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
 )
 
 class NoCacheHeadersMiddleware:
@@ -100,6 +91,10 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(os.getenv("AUTOMORPH_ROOT", Path(__file__).resolve().parent.parent.parent))
 if (PROJECT_ROOT / ".env").is_file():
     load_dotenv(PROJECT_ROOT / ".env")
+
+# Added last so it runs first: auth + CSRF check before anything else
+# (reads AUTOMORPH_PASSWORD, so it must come after load_dotenv).
+app.add_middleware(SecurityMiddleware)
 
 
 # ---------------------------------------------------------------------------
