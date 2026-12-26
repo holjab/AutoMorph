@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
   <title>AutoMorph — Automated Patching Dashboard</title>
   <meta name="description" content="Management dashboard and APK repository for AutoMorph patcher engine.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
@@ -94,8 +94,8 @@
   <!-- Resource Preloads & Stylesheets -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="preload" as="style" href="css/morphe.css?v=5.7">
-  <link rel="stylesheet" href="css/morphe.css?v=5.7">
+  <link rel="preload" as="style" href="css/morphe.css?v=5.9">
+  <link rel="stylesheet" href="css/morphe.css?v=5.9">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block" />
 </head>
@@ -1046,19 +1046,21 @@
           Search official Morphe community patches or enter a custom package ID for universal patches.
         </p>
 
-        <div style="display: flex; gap: 10px; margin-bottom: 14px;">
-          <div class="search-input-wrap" style="flex: 1; max-width: 100%;">
+        <div class="wiz-step1-search-row">
+          <div class="search-input-wrap">
             <span class="material-symbols-rounded search-icon">search</span>
             <input type="text" id="wiz-search-input" class="search-input" placeholder="Search apps (e.g. Reddit, Bandcamp, Twitter)...">
           </div>
-          <button id="btn-wiz-refresh-catalog" class="btn btn-secondary btn-sm" type="button" title="Refresh Morphe catalog">
-            <span class="material-symbols-rounded" style="font-size: 16px;">sync</span>
-            <span>Refresh</span>
-          </button>
-          <button id="btn-wiz-toggle-custom" class="btn btn-secondary btn-sm" type="button">
-            <span class="material-symbols-rounded">edit</span>
-            <span>Custom Package</span>
-          </button>
+          <div class="wiz-step1-search-actions">
+            <button id="btn-wiz-refresh-catalog" class="btn btn-secondary btn-sm" type="button" title="Refresh Morphe catalog">
+              <span class="material-symbols-rounded" style="font-size: 16px;">sync</span>
+              <span>Refresh</span>
+            </button>
+            <button id="btn-wiz-toggle-custom" class="btn btn-secondary btn-sm" type="button">
+              <span class="material-symbols-rounded">edit</span>
+              <span>Custom Package</span>
+            </button>
+          </div>
         </div>
 
         <!-- Custom Package Form Input (Conditional) -->
@@ -1135,8 +1137,8 @@
         <div class="form-group" style="margin-top: 16px;">
           <label class="form-label">Add Other / Universal Patch Repo</label>
           <div style="display: flex; gap: 8px;">
-            <input type="url" id="wiz-custom-repo-input" class="form-control" placeholder="https://github.com/user/custom-patches">
-            <button id="btn-wiz-add-custom-repo" class="btn btn-secondary btn-sm" type="button">Add</button>
+            <input type="url" id="wiz-custom-repo-input" class="form-control" style="flex: 1; min-width: 0;" placeholder="https://github.com/user/custom-patches">
+            <button id="btn-wiz-add-custom-repo" class="btn btn-secondary btn-sm" type="button" style="flex-shrink: 0;">Add</button>
           </div>
           <div class="form-subtext">Specify any GitHub or GitLab repository to apply universal or experimental patches.</div>
         </div>
@@ -1286,18 +1288,18 @@
     <div class="modal-card" style="max-width: 820px; max-height: 90vh; display: flex; flex-direction: column;">
       <!-- Modal Header -->
       <div class="modal-header">
-        <div style="display: flex; align-items: center; gap: 12px;">
-          <div id="edit-app-avatar" style="width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; background: var(--bg-surface-elevated); border-radius: var(--radius-md); overflow: hidden; border: 1px solid var(--border-subtle);">
+        <div style="display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1;">
+          <div id="edit-app-avatar" style="width: 40px; height: 40px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; background: var(--bg-surface-elevated); border-radius: var(--radius-md); overflow: hidden; border: 1px solid var(--border-subtle);">
             <span class="material-symbols-rounded">android</span>
           </div>
-          <div>
+          <div style="min-width: 0;">
             <div class="modal-title" style="margin-bottom: 2px;">
               <span id="edit-app-title">Configure Application</span>
             </div>
             <div id="edit-app-pkg" style="font-size: 0.8125rem; font-family: var(--font-mono); color: var(--primary-cyan);">com.example.app</div>
           </div>
         </div>
-        <button id="btn-edit-close" class="btn btn-secondary btn-sm btn-icon-only" title="Close">
+        <button id="btn-edit-close" class="btn btn-secondary btn-sm btn-icon-only" style="flex-shrink: 0;" title="Close">
           <span class="material-symbols-rounded">close</span>
         </button>
       </div>
@@ -1380,8 +1382,8 @@
           <div class="form-group" style="margin-top: 16px;">
             <label class="form-label">Add Custom Patch Repository</label>
             <div style="display: flex; gap: 8px;">
-              <input type="url" id="edit-custom-repo-input" class="form-control" placeholder="https://github.com/user/custom-patches">
-              <button id="btn-edit-add-custom-repo" class="btn btn-secondary btn-sm" type="button">Add</button>
+              <input type="url" id="edit-custom-repo-input" class="form-control" style="flex: 1; min-width: 0;" placeholder="https://github.com/user/custom-patches">
+              <button id="btn-edit-add-custom-repo" class="btn btn-secondary btn-sm" type="button" style="flex-shrink: 0;">Add</button>
             </div>
             <div class="form-subtext">Add any GitHub or GitLab repository to patch this app.</div>
           </div>
