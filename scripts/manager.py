@@ -315,9 +315,10 @@ class Cleaner:
             write_json(self.patched_results, self.patched_json)
         
 class Obtanium:
-    def __init__(self, base_url: str, patched_results: dict):
+    def __init__(self, base_url: str, patched_results: dict, non_patched_json: dict | list | None):
         self.patched_results = patched_results
         self.base_url = base_url
+        self.non_patched_sources = non_patched_json
 
     def add_package(self):
         clean_base = self.base_url.rstrip("/")
@@ -334,8 +335,10 @@ class Obtanium:
             patched_package_name = latest_details['package'].get('patched_package_name', package_name)
             additional_settings = {'appIdOrName': patched_package_name, 'versionExtractionRegEx': r'\d+(\.\d+)+'}
             relative_url = urlparse(latest_details['file']['url']).path.lstrip("/")
+
             if relative_url.startswith("repo/"):
                 relative_url = relative_url[len("repo/"):]
+            
             apk_url = f"{repo_base}/{relative_url}"
             apk_list = [[latest_details['file']['file_name'], apk_url]]
 
@@ -353,10 +356,19 @@ class Obtanium:
 
             ob_export['apps'].append(app)
 
+        if not isinstance(self.non_patched_sources, list):
+            return ob_export
+
+        patched_apps = {app['id'] for app in ob_export['apps']}
+        ob_export['apps'].extend(
+            app for app in self.non_patched_sources
+            if isinstance(app, dict) and app.get('id') and app['id'] not in patched_apps
+        )
+
         return ob_export
 
 class FDroid:
-    def __init__(self, base_url: str, patched_results: dict, indexv2: dict | None):
+    def __init__(self, base_url: str, patched_results: dict, indexv2: dict):
         self.time = int(time.time() * 1000)
         self.patched_results = patched_results
         self.base_url = base_url
@@ -487,17 +499,22 @@ def main(patched: dict, repo_details: dict, detailed_package_list, base_url: str
         if migrate_patched_json:
             migrate_patched_json(patched_json)
         patched_data = read_json(patched_json) or {}
-    
+
+    if not isinstance(patched_data, dict):
+        patched_data = {}
+
     p = Patched(repo_details, detailed_package_list, base_url, morphe_location, patched_data, enabled_patches_per_app)
     
     if not morphe_catalogue.is_file():
         apkpure_fetcher.get_morphe_catalog(force_refresh=True)
     
     catalogue = read_json(morphe_catalogue)
+    if not isinstance(catalogue, dict):
+        catalogue = {}
 
     for package_name, details in patched.items():
         try:
-            p.make_patched_data(package_name, details, catalogue or {})
+            p.make_patched_data(package_name, details, catalogue)
         except Exception as e:
             logger.error(
                 f"[!] Failed to generate metadata for {package_name} v{details.get('version_name')}: {e}", 
@@ -512,11 +529,17 @@ def remake_patched(project_root: Path, base_url: str, patched_json: Path, patche
     if not patched_dir.is_dir():
         return False
 
-    patched_data = read_json(patched_json) or {}
     recovered = 0
+    patched_data = read_json(patched_json)
+    if not isinstance(patched_data, dict):
+        patched_data = {}
 
     if morphe_log.is_file():
-        data = read_json(morphe_log) or {}
+        data = read_json(morphe_log)
+
+        if not isinstance(data, dict):
+            data = {}
+
         for rec in data.get("records", []):
             apk_path = Path(rec.get("outputApkPath", ""))
             if not apk_path.is_file():
@@ -585,6 +608,10 @@ def clean(max_original_packages: int, max_patched_packages:int, original_dir: Pa
     if migrate_patched_json and patched_json.is_file():
         migrate_patched_json(patched_json)
     patched_results = read_json(patched_json)
+
+    if not isinstance(patched_results, dict) and patched_results is not None:
+        patched_results = {}
+
     if patched_results is not None:
         cleaner = Cleaner(patched_results, patched_dir, original_dir, patched_json, max_original_packages, max_patched_packages)
 
@@ -604,25 +631,33 @@ def clear_logs(log_dir: Path, max_logs: int):
 def build_all_jsons(state_dir: Path, patched_json: Path, base_url: str) -> None:
     to_write = {}
     indexv2 = state_dir / "index-v2.json"
+    non_patched_sources = state_dir / "non_patched_sources.json"
 
     if migrate_patched_json and patched_json.is_file():
         migrate_patched_json(patched_json)
     patched_results = read_json(patched_json)
     existing_index = read_json(indexv2)
 
-    if patched_results is not None: 
-        fdroid = FDroid(base_url, patched_results, existing_index)
-        indexv2_data = fdroid.add_package()
-        to_write['index-v2_data'] = {'data': indexv2_data, 'file': indexv2}
+    if not isinstance(patched_results, dict):
+        patched_results = {}
 
-        obtanium = Obtanium(base_url, patched_results)
-        ob_export = obtanium.add_package()
-        to_write['ob_export'] = {'data': ob_export, 'file': state_dir / "obtainium-export.json"}
+    if not isinstance(existing_index, dict):
+        existing_index = {}
 
-        for i in to_write.values():
-            write_json(i['data'], i['file'])
+    non_patched_json = read_json(non_patched_sources)
 
-def read_json(file: Path) -> dict | None:
+    fdroid = FDroid(base_url, patched_results, existing_index)
+    indexv2_data = fdroid.add_package()
+    to_write['index-v2_data'] = {'data': indexv2_data, 'file': indexv2}
+
+    obtanium = Obtanium(base_url, patched_results, non_patched_json)
+    ob_export = obtanium.add_package()
+    to_write['ob_export'] = {'data': ob_export, 'file': state_dir / "obtainium-export.json"}
+
+    for i in to_write.values():
+        write_json(i['data'], i['file'])
+
+def read_json(file: Path) -> dict | list | None:
     try:
         with open(file, "r", encoding="utf-8") as r:
             results = json.load(r)
