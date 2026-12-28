@@ -493,7 +493,9 @@ async def get_version() -> dict[str, Any]:
 @app.get("/api/updates/check")
 async def check_updates(force: bool = False) -> dict[str, Any]:
     """
-    Checks GitHub Actions for published image updates on the container's active branch.
+    Checks for published image updates on the container's active branch:
+    - 'dev': completed successful docker-publish.yaml GitHub Actions runs on 'dev'.
+    - 'main': latest published stable GitHub Release.
     Includes ETag support and 60-second cooldown on force=True.
     """
     return await asyncio.to_thread(update_checker.check_for_updates, force=force)
