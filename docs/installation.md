@@ -80,7 +80,7 @@ Configure the sections relevant to your setup:
    > It was recommended to  use a secondary, disposable Google account.
 
 4. **Optional Extras**:
-   * `GITHUB_TOKEN`: Optional GitHub Personal Access Token (no special scopes required) to avoid GitHub's 60 req/hr anonymous API rate limit when checking patch repositories or GitHub-hosted app sources.
+   * `GITHUB_TOKEN`: Optional GitHub Personal Access Token to avoid GitHub's 60 req/hr anonymous API rate limit (no special permissions needed for public repos) and to access **private** GitHub patch repositories (requires a fine-grained PAT with **Contents: Read-only** on the repo(s), or a classic PAT with the `repo` scope). Recreate the container after changing `.env`.
    * `BASE_URL`: Optional fallback external or LAN URL (e.g. `http://192.168.1.100:8080` or `https://automorph.example.com`) embedded in Obtainium and F-Droid feeds when not using a tunnel.
 
 To save and exit in `nano`: press `Ctrl + O`, `Enter`, then `Ctrl + X`.

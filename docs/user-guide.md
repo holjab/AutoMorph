@@ -77,7 +77,7 @@ AutoMorph supports both global repositories (under the **Patch Repos** tab) and 
 * **Per-Repo Pre-Release Channels**: Each repository attached to an app has its own **Pre-release** checkbox (stored per repo in `config.yaml`), allowing you to track `pre-release` builds from one repository while keeping another on `latest` (stable).
 * **Patch Repos Tab**: View cached on-disk `.mpp` bundle versions side-by-side with live upstream GitHub/GitLab **Stable** and **Pre-release** releases. Click **Check Updates** to query upstream releases, **Update** on an individual channel row, or **Update All Repos** to download all available updates.
 * > [!TIP]
-  > If you track many repositories and hit GitHub's anonymous rate limit (60 requests/hour), set `GITHUB_TOKEN` in `.env`.
+  > If you use **private** GitHub patch repositories, or track many repositories and hit GitHub's anonymous rate limit (60 requests/hour), set `GITHUB_TOKEN` in `.env` and recreate the container. For private repos, use a fine-grained PAT with **Contents: Read-only** access (or a classic PAT with the `repo` scope); no special scopes are needed for public repos.
 
 ### 2.3 Target Architecture (Per-App or Global)
 Each app can target a specific architecture (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, or `all`):
