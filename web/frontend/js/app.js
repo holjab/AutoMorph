@@ -1016,9 +1016,13 @@ function renderUpdateModal(data) {
   if (branchBadge) branchBadge.textContent = data.branch || 'dev';
   if (typeBadge) {
     if (isDevBuild) {
-      typeBadge.textContent = data.build_in_progress ? 'Building…' : 'Dev Build';
-      typeBadge.className = 'badge badge-info';
-      typeBadge.classList.remove('hidden');
+      if (data.build_in_progress) {
+        typeBadge.textContent = 'Building…';
+        typeBadge.className = 'badge badge-warning';
+        typeBadge.classList.remove('hidden');
+      } else {
+        typeBadge.classList.add('hidden');
+      }
     } else if (data.is_prerelease) {
       typeBadge.textContent = 'Pre-release';
       typeBadge.className = 'badge badge-warning';
