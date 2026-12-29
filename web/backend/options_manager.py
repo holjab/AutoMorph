@@ -436,7 +436,7 @@ def download_repo_mpp(owner: str, repo_name: str, channel: str = "latest", log_f
         "User-Agent": "AutoMorphOptionsFetcher",
         "Accept": "application/vnd.github+json",
     }
-    token = os.getenv("GITHUB_TOKEN")
+    token = (os.getenv("GITHUB_TOKEN") or "").strip() or None
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
@@ -448,6 +448,7 @@ def download_repo_mpp(owner: str, repo_name: str, channel: str = "latest", log_f
     if log_fn:
         log_fn(f"[GitHub] Querying {safe_channel} release from {owner}/{repo_name}...")
 
+    tmp_dest: Path | None = None
     try:
         res = requests.get(api_url, headers=headers, timeout=12)
         if res.status_code != 200:
@@ -478,9 +479,26 @@ def download_repo_mpp(owner: str, repo_name: str, channel: str = "latest", log_f
                 log_fn(f"[GitHub] Warning: {msg} (found: {[a.get('name') for a in assets[:5]]})")
             return None
 
-        download_url = mpp_asset.get("browser_download_url")
+        if token and mpp_asset.get("url"):
+            download_url = mpp_asset.get("url")
+            download_headers = {
+                "User-Agent": "AutoMorphDownloader",
+                "Accept": "application/octet-stream",
+                "Authorization": f"Bearer {token}",
+            }
+        else:
+            download_url = mpp_asset.get("browser_download_url")
+            download_headers = {"User-Agent": "AutoMorphDownloader"}
+
         file_name = mpp_asset.get("name")
         asset_size = mpp_asset.get("size", 0)
+
+        if not download_url:
+            msg = f"No download URL found for asset '{file_name}' in release '{tag_name}' for {owner}/{repo_name}"
+            logger.warning(msg)
+            if log_fn:
+                log_fn(f"[GitHub] Warning: {msg}")
+            return None
 
         ver_digits = re.findall(r"\d+", str(tag_name))
         ver_id = ".".join(ver_digits) if ver_digits else str(tag_name).lstrip("v")
@@ -488,17 +506,18 @@ def download_repo_mpp(owner: str, repo_name: str, channel: str = "latest", log_f
         target_dir = PATCHES_CACHE_DIR / f"{owner}-{repo_name}"
         target_dir.mkdir(parents=True, exist_ok=True)
         dest_path = target_dir / f"{ver_id}_{safe_channel}_{file_name}"
+        tmp_dest = dest_path.with_suffix(".tmp")
 
         if log_fn:
             log_fn(f"[GitHub] Downloading '{file_name}' ({asset_size:,} bytes) from {tag_name} ({safe_channel})...")
 
-        with requests.get(download_url, headers={"User-Agent": "AutoMorphDownloader"}, stream=True, timeout=90) as r:
+        with requests.get(download_url, headers=download_headers, stream=True, timeout=90) as r:
             r.raise_for_status()
-            tmp_dest = dest_path.with_suffix(".tmp")
             with tmp_dest.open("wb") as f:
                 for chunk in r.iter_content(chunk_size=65536):
                     f.write(chunk)
             tmp_dest.replace(dest_path)
+            tmp_dest = None
 
         # Clear older files for this channel in cache dir (preserve the other channel)
         channel_pattern = re.compile(rf"^\d+(?:\.\d+)*_{re.escape(safe_channel)}_.+\.(?:mpp|jar)$")
@@ -513,6 +532,8 @@ def download_repo_mpp(owner: str, repo_name: str, channel: str = "latest", log_f
             log_fn(f"[GitHub] Successfully downloaded '{dest_path.name}' ({dest_path.stat().st_size:,} bytes)")
         return dest_path
     except Exception as e:
+        if tmp_dest is not None:
+            tmp_dest.unlink(missing_ok=True)
         msg = f"Failed downloading repo release for {owner}/{repo_name}: {e}"
         logger.warning(msg)
         if log_fn:

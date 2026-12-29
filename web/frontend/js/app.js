@@ -160,6 +160,7 @@ function setupEventListeners() {
   });
   document.getElementById('btn-obtainium-copy-json')?.addEventListener('click', copyObtainiumJson);
   document.getElementById('btn-obtainium-copy-repo')?.addEventListener('click', copyFdroidRepoUrl);
+  window.obtainiumExtras?.init();
 
   // Manual Base Package Upload Modal & Delete Modals Controls
   initUploadPackageModalListeners();
@@ -778,6 +779,9 @@ async function loadConfig() {
 
     renderConfiguredApps();
     renderGlobalRepos();
+    if (state.status) {
+      renderStatus(state.status);
+    }
   } catch (err) {
     console.error('Could not load config:', err);
     showToast('Failed to load config.yaml', 'error');
@@ -835,11 +839,20 @@ function renderStatus(data) {
     lastStatusEl.textContent = isSuccess ? 'Success' : 'Failed';
     lastStatusEl.style.color = isSuccess ? 'var(--color-success)' : 'var(--color-danger)';
     const durStr = lastRun.duration_formatted || formatDuration(lastRun.duration_seconds || lastRun.duration);
-    lastSubEl.textContent = `Duration: ${durStr} (${lastRun.source || 'pipeline'})`;
+    const rawSource = lastRun.source || 'pipeline';
+    const triggerInfo = getRunTriggerInfo(lastRun);
+    const sourceLabel = rawSource === 'cli'
+      ? 'CLI'
+      : (triggerInfo.package || rawSource === 'scheduler' || rawSource === 'manual'
+          ? triggerInfo.shortLabel
+          : rawSource);
+    lastSubEl.textContent = `Duration: ${durStr} · ${sourceLabel}`;
+    lastSubEl.title = `Duration: ${durStr} (${rawSource})`;
     lastIconWrap.style.color = isSuccess ? 'var(--color-success)' : 'var(--color-danger)';
   } else {
     lastStatusEl.textContent = 'None Yet';
     lastSubEl.textContent = 'Waiting for first execution';
+    lastSubEl.title = '';
   }
 
   // 4. Patched Storage card
@@ -913,12 +926,16 @@ async function checkAppUpdates(force = false) {
     const data = await res.json();
     state.updateInfo = data;
 
+    const isDevBuild = data.channel_type === 'dev_build';
     const currentLabel = data.current_version ? `v${data.current_version}` : null;
-    const latestLabel = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : 'newer release');
+    const latestLabel = isDevBuild
+      ? (data.latest_run_number ? `dev · #${data.latest_run_number}` : (data.latest_commit ? `dev · ${data.latest_commit}` : 'newer dev build'))
+      : (data.latest_tag || (data.latest_version ? `v${data.latest_version}` : 'newer release'));
     const hasUpdate = data.update_available === true;
+    const currentCommitSuffix = isDevBuild && data.current_commit ? ` · ${data.current_commit}` : '';
     const tooltip = hasUpdate
       ? `AutoMorph update available (${latestLabel}) — Click to view update details`
-      : `AutoMorph ${currentLabel || ''} (${data.branch || 'dev'}) — Click to view update details`;
+      : `AutoMorph ${currentLabel || ''} (${data.branch || 'dev'}${currentCommitSuffix}) — Click to view update details`;
 
     applyFooterPillUpdateState(
       'site-version-tag',
@@ -980,6 +997,7 @@ function renderUpdateModal(data) {
 
   const currentBuild = document.getElementById('update-modal-current-build');
   const currentSha = document.getElementById('update-modal-current-sha');
+  const latestLabelEl = document.getElementById('update-modal-latest-label');
   const latestBuild = document.getElementById('update-modal-latest-build');
   const latestSha = document.getElementById('update-modal-latest-sha');
 
@@ -992,10 +1010,20 @@ function renderUpdateModal(data) {
   const errorBox = document.getElementById('update-modal-error-box');
   const errorText = document.getElementById('update-modal-error-text');
 
+  const isDevBuild = data.channel_type === 'dev_build';
+
   // Branch & Type badge (textContent only)
   if (branchBadge) branchBadge.textContent = data.branch || 'dev';
   if (typeBadge) {
-    if (data.is_prerelease) {
+    if (isDevBuild) {
+      if (data.build_in_progress) {
+        typeBadge.textContent = 'Building…';
+        typeBadge.className = 'badge badge-warning';
+        typeBadge.classList.remove('hidden');
+      } else {
+        typeBadge.classList.add('hidden');
+      }
+    } else if (data.is_prerelease) {
       typeBadge.textContent = 'Pre-release';
       typeBadge.className = 'badge badge-warning';
       typeBadge.classList.remove('hidden');
@@ -1008,9 +1036,17 @@ function renderUpdateModal(data) {
     }
   }
 
+  if (latestLabelEl) {
+    latestLabelEl.textContent = isDevBuild ? 'Latest Published Build' : 'Latest Published Release';
+  }
+
   // Current build info
   if (currentBuild) {
-    currentBuild.textContent = data.current_tag || (data.current_version ? `v${data.current_version}` : '—');
+    if (isDevBuild && data.current_run_number != null) {
+      currentBuild.textContent = `${data.branch || 'dev'} · #${data.current_run_number}`;
+    } else {
+      currentBuild.textContent = data.current_tag || (data.current_version ? `v${data.current_version}` : '—');
+    }
   }
   if (currentSha) {
     currentSha.textContent = data.current_commit ? `sha: ${data.current_commit}` : (data.current_tag || '—');
@@ -1018,10 +1054,20 @@ function renderUpdateModal(data) {
 
   // Latest published info
   if (latestBuild) {
-    latestBuild.textContent = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : '—');
+    if (isDevBuild && data.latest_run_number != null) {
+      latestBuild.textContent = `dev · #${data.latest_run_number}`;
+    } else {
+      latestBuild.textContent = data.latest_tag || (data.latest_version ? `v${data.latest_version}` : '—');
+    }
   }
   if (latestSha) {
-    latestSha.textContent = data.is_prerelease ? 'Pre-release Channel' : 'Stable Channel';
+    if (isDevBuild && data.latest_commit) {
+      latestSha.textContent = `sha: ${data.latest_commit}`;
+    } else if (isDevBuild) {
+      latestSha.textContent = 'Dev Actions Build';
+    } else {
+      latestSha.textContent = data.is_prerelease ? 'Pre-release Channel' : 'Stable Channel';
+    }
   }
 
   // Release title and notes rendered strictly via textContent
@@ -1059,20 +1105,34 @@ function renderUpdateModal(data) {
       banner.style.borderColor = 'rgba(245, 158, 11, 0.3)';
       banner.style.color = 'var(--color-warning)';
       bannerIcon.textContent = 'new_releases';
-      const label = data.latest_tag || data.latest_version || 'new';
-      bannerText.textContent = `A new release (${label}) is published and ready to pull!`;
+      if (isDevBuild) {
+        const buildLabel = data.latest_run_number != null
+          ? `#${data.latest_run_number}`
+          : (data.latest_commit || 'new');
+        const shaPart = data.latest_run_number != null && data.latest_commit ? `, ${data.latest_commit}` : '';
+        bannerText.textContent = `A new dev build (${buildLabel}${shaPart}) is published and ready to pull!`;
+      } else {
+        const label = data.latest_tag || data.latest_version || 'new';
+        bannerText.textContent = `A new release (${label}) is published and ready to pull!`;
+      }
     } else if (data.update_available === false) {
       banner.style.background = 'rgba(16, 185, 129, 0.1)';
       banner.style.borderColor = 'rgba(16, 185, 129, 0.3)';
       banner.style.color = 'var(--color-success)';
       bannerIcon.textContent = 'check_circle';
-      bannerText.textContent = `Your container is running the latest release for the ${data.branch || 'active'} track.`;
+      if (isDevBuild && data.build_in_progress) {
+        bannerText.textContent = 'You are on the latest published dev build. A newer build is currently running on GitHub Actions.';
+      } else if (isDevBuild) {
+        bannerText.textContent = `Your container is running the latest build for the ${data.branch || 'dev'} track.`;
+      } else {
+        bannerText.textContent = `Your container is running the latest release for the ${data.branch || 'active'} track.`;
+      }
     } else {
       banner.style.background = 'rgba(56, 189, 248, 0.1)';
       banner.style.borderColor = 'rgba(56, 189, 248, 0.3)';
       banner.style.color = 'var(--primary-cyan)';
       bannerIcon.textContent = 'info';
-      bannerText.textContent = data.message || 'No release updates found.';
+      bannerText.textContent = data.message || (isDevBuild ? 'Could not check for dev build updates.' : 'No release updates found.');
     }
   }
 
@@ -3691,6 +3751,7 @@ function connectSseStream() {
     es.close();
     state.eventSource = null;
     loadAllData();
+    checkRepoVersions(false);
   });
 
   es.onerror = () => {
@@ -7769,7 +7830,13 @@ async function openObtainiumModal(specificPackage = null) {
   cachedObtainiumExport = null;
 
   try {
-    const res = await fetch('/api/obtainium/export');
+    const extrasPromise = window.obtainiumExtras?.onModalOpen
+      ? window.obtainiumExtras.onModalOpen()
+      : Promise.resolve();
+    const [res] = await Promise.all([
+      fetch('/api/obtainium/export'),
+      extrasPromise,
+    ]);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     cachedObtainiumExport = data;
@@ -7800,7 +7867,14 @@ async function openObtainiumModal(specificPackage = null) {
         countEl.textContent = `Syncs package: ${specificPackage}`;
       } else {
         const count = appsToSync.length;
-        countEl.textContent = `Syncs ${count} patched application${count === 1 ? '' : 's'}`;
+        const extraIds = window.obtainiumExtras?.getExtraIds ? window.obtainiumExtras.getExtraIds() : new Set();
+        const extraInExport = appsToSync.filter(a => extraIds.has(String(a.id || '').trim())).length;
+        const patchedCount = count - extraInExport;
+        if (extraInExport > 0) {
+          countEl.textContent = `Syncs ${patchedCount} patched + ${extraInExport} extra source${extraInExport === 1 ? '' : 's'}`;
+        } else {
+          countEl.textContent = `Syncs ${count} patched application${count === 1 ? '' : 's'}`;
+        }
       }
     }
 

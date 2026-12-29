@@ -82,7 +82,8 @@ class Morphe:
 #################################
 
     def scan_updates(self) -> dict[str, dict[str, set[str]]]:
-        new_repo_versions = self.find_repo_version()
+        token = (os.getenv("GITHUB_TOKEN") or "").strip() or None
+        new_repo_versions = self.find_repo_version(token)
 
         if new_repo_versions is None:
             return {}
@@ -90,7 +91,16 @@ class Morphe:
         updated_repos = self.check_repo_update(new_repo_versions)
 
         if updated_repos:
-            self.build_repo_cache(updated_repos)  
+            failed_repos = self.build_repo_cache(updated_repos, token)  
+            
+            for r, channels in failed_repos.items():
+                for c in channels:
+                    updated_repos.get(r, {}).pop(c, None)
+                    new_repo_versions.get(r, {}).pop(c, None)
+
+                if not updated_repos.get(r):
+                    updated_repos.pop(r, None)
+
             self.write_repo_versions_json(new_repo_versions)
         
         for repo, details in self.repo_details.items():
@@ -107,10 +117,9 @@ class Morphe:
         
         return self.check_options_change(updated_repos)
 
-    def find_repo_version(self) -> dict[str, dict[str, list[str]]] | None:
+    def find_repo_version(self, token: str | None) -> dict[str, dict[str, list[str]]] | None:
         repo_version = {}
-        token = os.getenv("GITHUB_TOKEN")
-
+        
         for repo in self.repo_details:
             owner = self.repo_details[repo]['owner']
             repo_name = self.repo_details[repo]['repo_name']
@@ -253,7 +262,9 @@ class Morphe:
 
         return repo_search
 
-    def build_repo_cache(self, updated_repos: dict[str, dict[str, set[str]]]) -> None:
+    def build_repo_cache(self, updated_repos: dict[str, dict[str, set[str]]], token: str | None) -> dict:
+        failed_repos = {}
+        
         for repo in updated_repos:
             owner = self.repo_details[repo]['owner']
             repo_name = self.repo_details[repo]['repo_name']
@@ -275,8 +286,10 @@ class Morphe:
                     status = getattr(getattr(e, "response", None), "status_code", None)
                     if status == 404:
                         logger.error(f" └── [!] Repo or release not found (404) for '{owner}/{repo_name}'. Skipping...")
+                        failed_repos.setdefault(repo, {})[channel] = "Repo or release not found (404)."
                     else:
                         logger.error(f" └── [!] Failed checking release for '{owner}/{repo_name}': {e}")
+                        failed_repos.setdefault(repo, {})[channel] = f"Failed checking release: {e}"
                     continue
 
                 if repo_type == 'github':
@@ -292,13 +305,26 @@ class Morphe:
                 mpp_asset = next((a for a in asset_list if a.get("name", "").endswith(".mpp")), None)
 
                 if mpp_asset:
+                    dl_headers = {"User-Agent": "MorpheDownloader"}
+
                     if repo_type == 'github':
-                        download_url = mpp_asset["browser_download_url"]
+                        if token:
+                            download_url = mpp_asset['url']
+                            dl_headers = {
+                                "User-Agent": "MorpheDownloader",
+                                'Accept': 'application/octet-stream',
+                                'Authorization': f"Bearer {token}"
+                            }
+                        else:
+                            download_url = mpp_asset["browser_download_url"]
+                        
                     elif repo_type == 'gitlab':
                         download_url = mpp_asset["direct_asset_url"]
+
                     file_name = mpp_asset["name"]
                 else:
                     logger.error("No .mpp asset found in release.")
+                    failed_repos.setdefault(repo, {})[channel] = "No .mpp asset found in release."
                     continue    
 
                 ver = self.repo_details[repo]['channels'].get(channel)
@@ -310,7 +336,6 @@ class Morphe:
                 dest = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}" / f"{id}_{channel}_{file_name}"
 
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dl_headers = {"User-Agent": "MorpheDownloader"}
 
                 try:
                     with requests.get(download_url, headers=dl_headers, stream=True, timeout=60) as r:
@@ -337,8 +362,10 @@ class Morphe:
                     
                     if "tmp_path" in locals() and tmp_path.exists():
                         tmp_path.unlink(missing_ok=True)
-                    
-                    continue
+
+                    failed_repos.setdefault(repo, {})[channel] = str(e)
+
+        return failed_repos
 
     def check_options_change(self, updated_repos: dict[str, dict[str, set[str]]]) -> dict[str, dict[str, set[str]]]:
         logger.info(f"\n[*] Checking for updates to options files...")

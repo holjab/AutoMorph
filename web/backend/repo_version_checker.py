@@ -483,10 +483,43 @@ def _build_channel_view(
     }
 
 
+def _disk_versions_ahead_of_cache(
+    parsed: dict[str, str],
+    cached_entry: dict[str, Any] | None,
+) -> tuple[bool, dict[str, str | None]]:
+    """
+    Returns (should_refresh, disk_snapshot) when a locally cached bundle version
+    is newer than the cached upstream release and we have not yet re-checked
+    upstream for this exact disk version snapshot.
+    """
+    disk_channels = get_disk_versions_for_repo(parsed["owner"], parsed["repo_name"])
+    disk_snapshot: dict[str, str | None] = {
+        "latest": disk_channels["latest"].get("version"),
+        "pre-release": disk_channels["pre-release"].get("version"),
+    }
+
+    if not cached_entry:
+        return True, disk_snapshot
+
+    if cached_entry.get("_checked_disk_versions") == disk_snapshot:
+        return False, disk_snapshot
+
+    for disk_ch, up_key in (("latest", "latest"), ("pre-release", "pre_release")):
+        disk_ver = disk_snapshot.get(disk_ch)
+        up_info = cached_entry.get(up_key)
+        up_ver = up_info.get("version") if isinstance(up_info, dict) else None
+        if disk_ver and up_ver and _compare_versions(up_ver, disk_ver) is True:
+            return True, disk_snapshot
+
+    return False, disk_snapshot
+
+
 def check_repo_versions(force: bool = False) -> dict[str, Any]:
     """
     Returns on-disk and upstream (stable + pre-release) versions for all configured
     patch repositories, using a 30-minute TTL cache and ETag validation.
+    Automatically re-fetches a repo if its on-disk bundle is ahead of the cached
+    upstream version (e.g., after a pipeline run or options fetch).
     """
     now = time.time()
     configured = _collect_configured_repos()
@@ -514,7 +547,16 @@ def check_repo_versions(force: bool = False) -> dict[str, Any]:
 
     cache_expired = (_cache["last_check_time"] == 0.0) or (time_since_last >= CACHE_TTL_SECONDS)
 
-    if not force and not cache_expired and all_present_in_cache:
+    stale_disk_ahead_keys: set[str] = set()
+    disk_snapshots: dict[str, dict[str, str | None]] = {}
+    for item in configured:
+        key = item["parsed"]["normalized_url"].lower()
+        should_refresh, snapshot = _disk_versions_ahead_of_cache(item["parsed"], cached_repos.get(key))
+        disk_snapshots[key] = snapshot
+        if should_refresh and key in cached_repos:
+            stale_disk_ahead_keys.add(key)
+
+    if not force and not cache_expired and all_present_in_cache and not stale_disk_ahead_keys:
         return _assemble_response(
             configured=configured,
             upstream_by_key=cached_repos,
@@ -524,11 +566,15 @@ def check_repo_versions(force: bool = False) -> dict[str, Any]:
             cooldown_remaining=0,
         )
 
-    # Fetch all configured repos if force or TTL expired; otherwise only fetch newly added repos.
+    # Fetch all configured repos if force or TTL expired; otherwise only fetch newly added
+    # repos or repos whose on-disk bundle is newer than the cached upstream version.
     to_fetch = (
         configured
         if (force or cache_expired)
-        else [item for item in configured if item["parsed"]["normalized_url"].lower() not in cached_repos]
+        else [
+            item for item in configured
+            if (k := item["parsed"]["normalized_url"].lower()) not in cached_repos or k in stale_disk_ahead_keys
+        ]
     )
 
     updated_upstream = dict(cached_repos)
@@ -545,15 +591,17 @@ def check_repo_versions(force: bool = False) -> dict[str, Any]:
             for fut in concurrent.futures.as_completed(future_map):
                 key = future_map[fut]
                 try:
-                    updated_upstream[key] = fut.result()
+                    fetched = fut.result()
                 except Exception as e:
-                    updated_upstream[key] = {
+                    fetched = {
                         "etag": None,
                         "latest": None,
                         "pre_release": None,
                         "error": str(e),
                         "checked_at": datetime.now(timezone.utc).isoformat(),
                     }
+                fetched["_checked_disk_versions"] = disk_snapshots.get(key, {})
+                updated_upstream[key] = fetched
 
     now_iso = datetime.now(timezone.utc).isoformat()
     with _cache_lock:
@@ -749,6 +797,8 @@ def download_repo_bundle(repo_url: str, channel: str = "latest") -> dict[str, An
 
     ver_id = dest_path.name.split("_", 1)[0]
     _update_repo_versions_state(repo_url.strip(), norm_channel, re.findall(r"\d+", ver_id))
+    with _cache_lock:
+        _cache["repos"].pop(parsed["normalized_url"].lower(), None)
     return {
         "success": True,
         "repo_url": repo_url.strip(),
