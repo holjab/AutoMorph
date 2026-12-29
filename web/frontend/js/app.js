@@ -3751,6 +3751,7 @@ function connectSseStream() {
     es.close();
     state.eventSource = null;
     loadAllData();
+    checkRepoVersions(false);
   });
 
   es.onerror = () => {

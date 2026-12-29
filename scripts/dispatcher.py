@@ -249,6 +249,39 @@ def _extract_applied_repos(raw_repos: Any) -> list[str]:
     return applied
 
 
+def _extract_applied_repo_details(raw_repos: Any) -> list[dict[str, str]]:
+    """Returns applied repository metadata dicts (url, channel, version) from patch.repos."""
+    details_list: list[dict[str, str]] = []
+    if isinstance(raw_repos, dict):
+        for repo, channels in raw_repos.items():
+            if not isinstance(channels, dict):
+                ch = channels.strip() if isinstance(channels, str) else ""
+                details_list.append({"url": str(repo), "channel": ch, "version": ""})
+                continue
+            for ch, details in channels.items():
+                if not isinstance(details, dict):
+                    details_list.append({"url": str(repo), "channel": str(ch or ""), "version": ""})
+                elif details.get("applied", True):
+                    ver = str(details.get("version") or "").strip()
+                    details_list.append({"url": str(repo), "channel": str(ch or ""), "version": ver})
+        return details_list
+
+    if isinstance(raw_repos, (list, tuple, set)):
+        for item in raw_repos:
+            if isinstance(item, dict):
+                url = str(item.get("url") or item.get("repo") or "").strip()
+                if url:
+                    details_list.append({
+                        "url": url,
+                        "channel": str(item.get("channel") or "").strip(),
+                        "version": str(item.get("version") or "").strip(),
+                    })
+            elif item:
+                details_list.append({"url": str(item), "channel": "", "version": ""})
+
+    return details_list
+
+
 def build_app_success_record(
     pkg_name: str,
     raw_val: Any,
@@ -302,6 +335,7 @@ def build_app_success_record(
     # Repositories & Patches
     raw_repos = patch_meta.get("repos") or reg_ver_info.get("repos") or raw_dict.get("applied_repos") or raw_dict.get("scanned_repos") or []
     repos = _extract_applied_repos(raw_repos)
+    repo_details = _extract_applied_repo_details(raw_repos)
     applied_patches_raw = patch_meta.get("applied_patches") or reg_ver_info.get("applied_patches") or {}
     applied_patches = []
     if isinstance(applied_patches_raw, dict):
@@ -353,6 +387,7 @@ def build_app_success_record(
         "file_size": file_size_str,
         "checksum": checksum_str,
         "applied_repos": repos,
+        "applied_repo_details": repo_details,
         "winning_badge": winning_badge,
         "winning_full": winning_full,
         "download_urls": download_urls,
