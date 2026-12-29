@@ -37,7 +37,13 @@ from .security import SecurityMiddleware
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("automorph.api")
 
-app = FastAPI(title="AutoMorph Management API", version="2.1.0")
+app = FastAPI(
+    title="AutoMorph Management API",
+    version="2.1.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 # Enable gzip compression for responses >= 1000 bytes (e.g. 3.6MB catalog -> ~250KB),
 # but exclude Android APKs and binary streams so they stream uncompressed with Content-Length intact.
