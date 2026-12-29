@@ -80,6 +80,8 @@ Configure the sections relevant to your setup:
    > It was recommended to  use a secondary, disposable Google account.
 
 4. **Optional Extras**:
+   * `AUTOMORPH_PASSWORD` (and optionally `AUTOMORPH_USERNAME`, default `admin`): Enables a login for the dashboard and API. The Obtainium/F-Droid feed under `/repo` stays public so your devices can still update. Strongly recommended, and required whenever AutoMorph is reachable from the internet.
+   * `PUID` / `PGID`: User and group ID the container runs as (default `1000`/`1000`, Unraid: `99`/`100`). On start, AutoMorph changes ownership of `apps/` and `tools/` to this user once and then drops root privileges.
    * `GITHUB_TOKEN`: Optional GitHub Personal Access Token to avoid GitHub's 60 req/hr anonymous API rate limit (no special permissions needed for public repos) and to access **private** GitHub patch repositories (requires a fine-grained PAT with **Contents: Read-only** on the repo(s), or a classic PAT with the `repo` scope). Recreate the container after changing `.env`.
    * `BASE_URL`: Optional fallback external or LAN URL (e.g. `http://192.168.1.100:8080` or `https://automorph.example.com`) embedded in Obtainium and F-Droid feeds when not using a tunnel.
 

@@ -1,5 +1,6 @@
 import subprocess
 import apkpure_fetcher
+import apk_signature
 import json
 import shutil
 import requests
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 class Downloader:
     def __init__(self, org_path: Path, project_root: Path) -> None:
         self.org_path = org_path
+        self.project_root = project_root
         self.sources_file = (project_root / "tools" / "automorph-data" / "app_sources.yaml") if (project_root / "tools" / "automorph-data" / "app_sources.yaml").is_file() else (project_root / "tools" / "app_sources.yaml")
         self.android = "{http://schemas.android.com/apk/res/android}"
 
@@ -482,6 +484,10 @@ class Downloader:
                 if not self.check_splits_exist(summary):
                     return False, "missing splits"
                 
+            sig_result, sig_reason = self.check_signature(package, package_name)
+            if not sig_result:
+                return False, sig_reason
+
             abi_result, abi_reason = self.check_abi_libs(summary, arch)
 
             if abi_result:
@@ -498,6 +504,27 @@ class Downloader:
                     
         except (BadZipFile, OSError):
                 return False, "no_xapk"
+
+    def check_signature(self, package: Path, package_name: str) -> tuple[bool, str]:
+        pinned = None
+        try:
+            pkg_conf = apkpure_fetcher.load_app_sources(self.sources_file, self.project_root).get(package_name)
+            if isinstance(pkg_conf, dict):
+                pinned = pkg_conf.get("signer_sha256")
+        except Exception as e:
+            logger.warning(f" ├── [!] Could not read signer_sha256 for {package_name}: {e}")
+
+        result, reason = apk_signature.verify_package(package, package_name, self.project_root, pinned)
+        if not result:
+            logger.error(f" ├── [✗] Signature check failed for {package.name}: {reason}")
+            rejected = package.with_name(package.name + ".rejected")
+            try:
+                package.replace(rejected)
+                logger.error(f" ├── [✗] Moved to {rejected.name}, it will not be patched.")
+            except OSError as e:
+                logger.error(f" ├── [!] Could not move rejected package: {e}")
+            return False, f"signature_check_failed: {reason}"
+        return True, reason
 
     def inspect_apk(self, apk_obj: APK, summary: dict, file: str, version_name: str, version_code: int | str | None) -> tuple[bool, str | int | None]:
         ver_reason = None
