@@ -22,7 +22,6 @@ import uuid
 from zipfile import BadZipFile, ZipFile
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response, status
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from pyaxmlparser import APK
@@ -32,12 +31,19 @@ from pydantic import BaseModel
 
 from . import config_manager, morphe_updater, mutex, obtainium_extras, options_manager, repo_version_checker, update_checker
 from .runner import runner
+from .security import SecurityMiddleware, log_security_startup_warning
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("automorph.api")
 
-app = FastAPI(title="AutoMorph Management API", version="2.1.0")
+app = FastAPI(
+    title="AutoMorph Management API",
+    version="2.1.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 # Enable gzip compression for responses >= 1000 bytes (e.g. 3.6MB catalog -> ~250KB),
 # but exclude Android APKs and binary streams so they stream uncompressed with Content-Length intact.
@@ -49,15 +55,6 @@ app.add_middleware(
     GZipMiddleware,
     minimum_size=1000,
     exclude_content_types=EXCLUDED_COMPRESSION_TYPES,
-)
-
-# Allow CORS for development or external ingress
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
 )
 
 class NoCacheHeadersMiddleware:
@@ -100,6 +97,10 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(os.getenv("AUTOMORPH_ROOT", Path(__file__).resolve().parent.parent.parent))
 if (PROJECT_ROOT / ".env").is_file():
     load_dotenv(PROJECT_ROOT / ".env")
+
+# Added last so it runs first: auth + CSRF check before anything else
+# (reads AUTOMORPH_PASSWORD, so it must come after load_dotenv).
+app.add_middleware(SecurityMiddleware)
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +403,7 @@ async def scheduler_background_loop() -> None:
 @app.on_event("startup")
 async def startup_event() -> None:
     logger.info("Initializing AutoMorph backend...")
+    log_security_startup_warning()
 
     # Ensure required apps and data directories exist
     apps_dir = PROJECT_ROOT / "apps"

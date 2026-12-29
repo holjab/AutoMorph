@@ -6,6 +6,12 @@
 #   tools/automorph-data/custom_sources.yaml (or app_sources.yaml)
 # Custom configurations automatically overlay on top of these defaults at runtime.
 #
+# Signature check: before patching, AutoMorph verifies the original APK's
+# signature and compares its signing certificate with the one recorded the
+# first time the app was downloaded (tools/automorph-data/state/signers.json).
+# To pin a certificate explicitly, add its SHA-256 to the app's entry:
+#   signer_sha256: "<sha256 of the signing certificate>"   (string or list)
+#
 # Want to contribute a source upstream? Open an issue/ticket on GitHub and we will
 # add it to the default list if appropriate!
 # ==============================================================================

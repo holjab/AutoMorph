@@ -6,6 +6,8 @@ services:
     ports:
       - "8080:8080"
     environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
       - TAILSCALE_FUNNEL_URL=${TAILSCALE_FUNNEL_URL:-}
       - BASE_URL=${BASE_URL:-}
     env_file:
