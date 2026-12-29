@@ -142,6 +142,35 @@ def clean_repo_name(repo_url_or_name: str) -> str:
     return cleaned
 
 
+def _normalize_repo_entries(app: dict[str, Any]) -> list[dict[str, str]]:
+    """Normalizes applied repo entries (dicts with version/channel or plain strings)."""
+    raw_list = app.get("applied_repo_details") or app.get("applied_repos") or app.get("repos") or []
+    entries: list[dict[str, str]] = []
+    for r in raw_list:
+        if not r:
+            continue
+        if isinstance(r, dict):
+            name = clean_repo_name(str(r.get("url") or r.get("repo") or ""))
+            if name:
+                entries.append({
+                    "name": name,
+                    "version": str(r.get("version") or "").strip(),
+                    "channel": str(r.get("channel") or "").strip(),
+                })
+        else:
+            name = clean_repo_name(str(r))
+            if name:
+                entries.append({"name": name, "version": "", "channel": ""})
+    return entries
+
+
+def _format_repo_version(version: str) -> str:
+    ver = str(version or "").strip()
+    if not ver:
+        return ""
+    return ver if ver.startswith("v") else f"v{ver}"
+
+
 # ---------------------------------------------------------------------------
 # Button Builders
 # ---------------------------------------------------------------------------
@@ -278,15 +307,28 @@ def render_success_app_card(app: dict[str, Any]) -> str:
 
     # Repository Tags
     repos_html = ""
-    repos_list = app.get("applied_repos") or app.get("repos") or []
-    if repos_list:
-        repo_chips = "".join([
-            f'<span style="display: inline-block; background-color: #1a1e2b; border: 1px solid #2a334a; border-radius: 4px; padding: 2px 7px; margin: 2px 3px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; color: #7dd3fc;">📦 {clean_repo_name(r)}</span>'
-            for r in repos_list if r
-        ])
+    repo_entries = _normalize_repo_entries(app)
+    if repo_entries:
+        chips = []
+        for entry in repo_entries:
+            ver_display = _format_repo_version(entry["version"])
+            ver_html = (
+                f' <span style="color: #94a3b8;">{html.escape(ver_display)}</span>'
+                if ver_display
+                else ""
+            )
+            ch_html = (
+                ' <span style="color: #fbbf24; font-size: 10px;">(pre-release)</span>'
+                if entry["channel"] == "pre-release"
+                else ""
+            )
+            chips.append(
+                f'<span style="display: inline-block; background-color: #1a1e2b; border: 1px solid #2a334a; border-radius: 4px; padding: 2px 7px; margin: 2px 3px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; color: #7dd3fc;">'
+                f'📦 {html.escape(entry["name"])}{ver_html}{ch_html}</span>'
+            )
         repos_html = f"""
         <div style="margin-top: 10px; font-size: 11px; color: #94a3b8;">
-          <strong style="color: #cbd5e1;">Patch Repositories:</strong> {repo_chips}
+          <strong style="color: #cbd5e1;">Patch Repositories:</strong> {''.join(chips)}
         </div>
         """
 
@@ -963,6 +1005,18 @@ def assemble_plain_text(
             text_lines.append(f"    File            : {app.get('filename', '')} ({app.get('file_size', '')})")
             if app.get("checksum"):
                 text_lines.append(f"    SHA-256         : {app['checksum']}")
+            repo_entries = _normalize_repo_entries(app)
+            if repo_entries:
+                formatted_repos = []
+                for entry in repo_entries:
+                    label = entry["name"]
+                    ver_display = _format_repo_version(entry["version"])
+                    if ver_display:
+                        label = f"{label} {ver_display}"
+                    if entry["channel"] == "pre-release":
+                        label = f"{label} (pre-release)"
+                    formatted_repos.append(label)
+                text_lines.append(f"    Patch Repos     : {', '.join(formatted_repos)}")
             dl_urls = app.get("download_urls") or {}
             for ep_id, ep_info in dl_urls.items():
                 text_lines.append(f"    Download ({ep_info['label']}): {ep_info['url']}")
