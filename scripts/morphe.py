@@ -253,6 +253,26 @@ class Morphe:
 
         return repo_search
 
+    @staticmethod
+    def repo_asset_download(mpp_asset: dict, repo_type: str, headers: dict | None) -> tuple[str, dict]:
+        """Returns the URL and headers for downloading a release asset.
+
+        GitHub's browser_download_url answers 404 for private repositories even
+        when an Authorization header is sent. Authenticated downloads have to go
+        through the API asset endpoint with Accept: application/octet-stream.
+        requests drops the Authorization header on the redirect to the signed
+        storage URL, so the token does not leak to the asset host.
+        """
+        headers = headers or {}
+        if repo_type == "github" and headers.get("Authorization") and mpp_asset.get("url"):
+            download_headers = dict(headers)
+            download_headers["Accept"] = "application/octet-stream"
+            download_headers["User-Agent"] = "MorpheDownloader"
+            return mpp_asset["url"], download_headers
+        if repo_type == "gitlab":
+            return mpp_asset["direct_asset_url"], {"User-Agent": "MorpheDownloader"}
+        return mpp_asset["browser_download_url"], {"User-Agent": "MorpheDownloader"}
+
     def build_repo_cache(self, updated_repos: dict[str, dict[str, set[str]]]) -> None:
         for repo in updated_repos:
             owner = self.repo_details[repo]['owner']
@@ -274,10 +294,13 @@ class Morphe:
                 except requests.exceptions.RequestException as e:
                     status = getattr(getattr(e, "response", None), "status_code", None)
                     if status == 404:
-                        logger.error(f" └── [!] Repo or release not found (404) for '{owner}/{repo_name}'. Skipping...")
+                        logger.error(f" └── [!] Repo or release not found (404) for '{owner}/{repo_name}'.")
                     else:
                         logger.error(f" └── [!] Failed checking release for '{owner}/{repo_name}': {e}")
-                    continue
+                    raise RuntimeError(
+                        f"Failed to load release metadata for '{owner}/{repo_name}' ({channel}): {e}; "
+                        "refusing to patch with a stale cached bundle."
+                    ) from e
 
                 if repo_type == 'github':
                     if channel == 'pre-release':
@@ -292,14 +315,18 @@ class Morphe:
                 mpp_asset = next((a for a in asset_list if a.get("name", "").endswith(".mpp")), None)
 
                 if mpp_asset:
-                    if repo_type == 'github':
-                        download_url = mpp_asset["browser_download_url"]
-                    elif repo_type == 'gitlab':
-                        download_url = mpp_asset["direct_asset_url"]
+                    try:
+                        download_url, dl_headers = self.repo_asset_download(mpp_asset, repo_type, headers)
+                    except KeyError as e:
+                        raise RuntimeError(
+                            f"Release asset metadata for '{owner}/{repo_name}' ({channel}) is missing {e}; "
+                            "refusing to patch with a stale cached bundle."
+                        ) from e
                     file_name = mpp_asset["name"]
                 else:
-                    logger.error("No .mpp asset found in release.")
-                    continue    
+                    message = f"No .mpp asset found in release of '{owner}/{repo_name}' ({channel}); refusing to patch with a stale cached bundle."
+                    logger.error(f" └── [!] {message}")
+                    raise RuntimeError(message)
 
                 ver = self.repo_details[repo]['channels'].get(channel)
 
@@ -310,12 +337,11 @@ class Morphe:
                 dest = self.project_root / "tools" / "morphe-data" / "patches" / f"{owner}-{repo_name}" / f"{id}_{channel}_{file_name}"
 
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dl_headers = {"User-Agent": "MorpheDownloader"}
+                tmp_path = dest.with_suffix(".tmp")
 
                 try:
                     with requests.get(download_url, headers=dl_headers, stream=True, timeout=60) as r:
                         r.raise_for_status()
-                        tmp_path = dest.with_suffix(".tmp")
                         with open(tmp_path, "wb") as f:
                             for chunk in r.iter_content(chunk_size=128 * 1024):
                                 if chunk:
@@ -333,12 +359,16 @@ class Morphe:
                         logger.info(f" └── [✓] Download complete for '{owner}': {dest.name}")
                 
                 except requests.exceptions.RequestException as e:
-                    logger.error(f" └── [!] Download failed for '{file_name}': {e}")
+                    message = (
+                        f"Download failed for '{owner}/{repo_name}' ({channel}) asset '{file_name}': {e}; "
+                        "refusing to patch with a stale cached bundle."
+                    )
+                    logger.error(f" └── [!] {message}")
                     
-                    if "tmp_path" in locals() and tmp_path.exists():
+                    if tmp_path.exists():
                         tmp_path.unlink(missing_ok=True)
                     
-                    continue
+                    raise RuntimeError(message) from e
 
     def check_options_change(self, updated_repos: dict[str, dict[str, set[str]]]) -> dict[str, dict[str, set[str]]]:
         logger.info(f"\n[*] Checking for updates to options files...")

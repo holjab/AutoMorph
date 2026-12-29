@@ -478,7 +478,18 @@ def download_repo_mpp(owner: str, repo_name: str, channel: str = "latest", log_f
                 log_fn(f"[GitHub] Warning: {msg} (found: {[a.get('name') for a in assets[:5]]})")
             return None
 
-        download_url = mpp_asset.get("browser_download_url")
+        # GitHub's browser_download_url returns 404 for private repositories.
+        # Authenticated downloads go through the API asset endpoint instead.
+        if token and mpp_asset.get("url"):
+            download_url = mpp_asset.get("url")
+            download_headers = {
+                "User-Agent": "AutoMorphDownloader",
+                "Accept": "application/octet-stream",
+                "Authorization": f"Bearer {token}",
+            }
+        else:
+            download_url = mpp_asset.get("browser_download_url")
+            download_headers = {"User-Agent": "AutoMorphDownloader"}
         file_name = mpp_asset.get("name")
         asset_size = mpp_asset.get("size", 0)
 
@@ -492,7 +503,7 @@ def download_repo_mpp(owner: str, repo_name: str, channel: str = "latest", log_f
         if log_fn:
             log_fn(f"[GitHub] Downloading '{file_name}' ({asset_size:,} bytes) from {tag_name} ({safe_channel})...")
 
-        with requests.get(download_url, headers={"User-Agent": "AutoMorphDownloader"}, stream=True, timeout=90) as r:
+        with requests.get(download_url, headers=download_headers, stream=True, timeout=90) as r:
             r.raise_for_status()
             tmp_dest = dest_path.with_suffix(".tmp")
             with tmp_dest.open("wb") as f:
