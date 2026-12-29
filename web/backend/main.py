@@ -31,7 +31,7 @@ from pydantic import BaseModel
 
 from . import config_manager, morphe_updater, mutex, obtainium_extras, options_manager, repo_version_checker, update_checker
 from .runner import runner
-from .security import SecurityMiddleware
+from .security import SecurityMiddleware, log_security_startup_warning
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -403,6 +403,7 @@ async def scheduler_background_loop() -> None:
 @app.on_event("startup")
 async def startup_event() -> None:
     logger.info("Initializing AutoMorph backend...")
+    log_security_startup_warning()
 
     # Ensure required apps and data directories exist
     apps_dir = PROJECT_ROOT / "apps"

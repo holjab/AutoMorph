@@ -49,6 +49,15 @@ def is_same_origin(headers: Headers) -> bool:
     return urlsplit(origin).netloc.lower() == host.split(",")[0].strip().lower()
 
 
+def log_security_startup_warning() -> None:
+    """Logs a startup warning when dashboard login is disabled."""
+    if not os.getenv("AUTOMORPH_PASSWORD", ""):
+        logger.warning(
+            "[!] AUTOMORPH_PASSWORD is not set: the dashboard and API are reachable without login. "
+            "Set it before exposing AutoMorph beyond a trusted network."
+        )
+
+
 class SecurityMiddleware:
     """Pure ASGI middleware enforcing the CSRF check and optional Basic auth."""
 
@@ -56,11 +65,6 @@ class SecurityMiddleware:
         self.app = app
         self.username = os.getenv("AUTOMORPH_USERNAME", "admin")
         self.password = os.getenv("AUTOMORPH_PASSWORD", "")
-        if not self.password:
-            logger.warning(
-                "[!] AUTOMORPH_PASSWORD is not set: the dashboard and API are reachable without login. "
-                "Set it before exposing AutoMorph beyond a trusted network."
-            )
 
     def _authorized(self, headers: Headers) -> bool:
         header = headers.get("authorization", "")
