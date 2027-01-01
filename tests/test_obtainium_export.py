@@ -52,9 +52,14 @@ class ObtainiumExportTest(unittest.TestCase):
 
     def test_falls_back_to_app_version_without_patch_date(self):
         # Obtainium's update check fails in this mode if there is no release date.
-        app = export_app(None)
-        self.assertEqual(app["latestVersion"], "1.2.3")
-        self.assertNotIn("releaseDateAsVersion", json.loads(app["additionalSettings"]))
+        # migrate_patched_json stores 0 when the date is unknown.
+        for time_ms in (None, 0):
+            with self.subTest(time_ms=time_ms):
+                app = export_app(time_ms)
+                self.assertEqual(app["latestVersion"], "1.2.3")
+                self.assertNotIn(
+                    "releaseDateAsVersion", json.loads(app["additionalSettings"])
+                )
 
 
 if __name__ == "__main__":

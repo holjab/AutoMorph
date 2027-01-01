@@ -335,7 +335,7 @@ class Obtanium:
             additional_settings = {'appIdOrName': patched_package_name, 'versionExtractionRegEx': r'\d+(\.\d+)+'}
             obtainium_version = latest_version
             patched_at_ms = latest_details['metadata'].get('time_ms')
-            if patched_at_ms is not None:
+            if patched_at_ms:
                 # New patches don't bump the app version, so track the patch date instead.
                 # Obtainium derives this version from the index's 'added' date, in microseconds.
                 additional_settings['releaseDateAsVersion'] = True
