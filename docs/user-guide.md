@@ -389,6 +389,9 @@ If you'd like to import all your patched apps into Obtainium at once:
    * **From Mobile (1-Tap Direct Link)**: If you are viewing the dashboard on your phone, tap **"1-Tap Add All to Obtainium"**.
    * **Manual JSON File Import**: Click **Download JSON File** to save `automorph-obtainium.json` and import it in Obtainium via **Settings** › **Import / Export** › **Import** › **From JSON file**.
 
+> [!NOTE]
+> Imported apps use the **patch date as their version** (Obtainium's *Use release date as version* option), so Obtainium also detects rebuilds with new patches when the app version itself hasn't changed. Obtainium therefore shows a numeric timestamp instead of the app version, and may offer one update right after importing. Apps imported before this option was added must be imported again, or have the option enabled manually in Obtainium. The same applies to apps added manually through the repo URL ([Section 9.3](#93-adding-automorph-as-an-f-droid-repository-obtainium--neo-store)).
+
 > [!TIP]
 > If your server is running on `localhost:8080` without any tunnel configured, mobile devices won't be able to reach download links. Simply select your tunnel or LAN URL under **Settings & Tunnels** › **Repository Ingress & Base URL**.
 

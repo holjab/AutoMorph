@@ -333,6 +333,13 @@ class Obtanium:
             latest_details = details[latest_version]
             patched_package_name = latest_details['package'].get('patched_package_name', package_name)
             additional_settings = {'appIdOrName': patched_package_name, 'versionExtractionRegEx': r'\d+(\.\d+)+'}
+            obtainium_version = latest_version
+            patched_at_ms = latest_details['metadata'].get('time_ms')
+            if patched_at_ms is not None:
+                # New patches don't bump the app version, so track the patch date instead.
+                # Obtainium derives this version from the index's 'added' date, in microseconds.
+                additional_settings['releaseDateAsVersion'] = True
+                obtainium_version = str(patched_at_ms * 1000)
             relative_url = urlparse(latest_details['file']['url']).path.lstrip("/")
             if relative_url.startswith("repo/"):
                 relative_url = relative_url[len("repo/"):]
@@ -344,7 +351,7 @@ class Obtanium:
                 'name': latest_details['package'].get('clean_name', package_name),
                 'author': 'AutoMorph',
                 'url': f"{repo_base}?appId={patched_package_name}",
-                'latestVersion': latest_version,
+                'latestVersion': obtainium_version,
                 'preferredApkIndex': 0,
                 'overrideSource': 'FDroidRepo',
                 'additionalSettings': json.dumps(additional_settings),
