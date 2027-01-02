@@ -1,3 +1,15 @@
+# ==============================================================================
+# UPSTREAM BUILT-IN APP SOURCES (AutoMorph Defaults)
+# ==============================================================================
+# These sources ship with AutoMorph and are automatically updated with new releases.
+# To override settings or add private/custom apps, create or edit:
+#   tools/automorph-data/custom_sources.yaml (or app_sources.yaml)
+# Custom configurations automatically overlay on top of these defaults at runtime.
+#
+# Want to contribute a source upstream? Open an issue/ticket on GitHub and we will
+# add it to the default list if appropriate!
+# ==============================================================================
+
 # Infinity+
 ml.docilealligator.infinityforreddit.plus:
   type: github
@@ -54,7 +66,14 @@ LocalDream_armv8a_3.0.0-alpha.3.apk:
   repo: xororz/local-dream
   asset_pattern: 'LocalDream_armv8a_.*\.apk$'
 
-  org.cygnusx1.continuum:
-    type: github
-    repo: cygnusx-1-org/continuum
-    asset_pattern: 'continuum-arm64-v8a-.*\.apk$'
+org.cygnusx1.continuum:
+  type: github
+  repo: cygnusx-1-org/continuum
+  asset_pattern: 'continuum-arm64-v8a-.*\.apk$'
+
+#tasker
+net.dinglisch.android.taskerm:
+  type: html
+  target_url: https://tasker.joaoapps.com/releases/playstore/
+  asset_pattern: '^Tasker\.(?P<version>\d+(\.\d+)+[a-zA-Z0-9_-]*)\.apk$'
+

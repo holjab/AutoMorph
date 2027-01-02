@@ -15,8 +15,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import threading
 import time
-import zipfile
+from zipfile import BadZipFile, ZipFile, is_zipfile
 from typing import Any
 
 import requests
@@ -28,7 +30,68 @@ TOOLS_DIR = PROJECT_ROOT / "tools"
 STATE_DIR = PROJECT_ROOT / "tools" / "automorph-data" / "state"
 CLI_STATE_FILE = STATE_DIR / "morphe_cli.json"
 MORPHE_REPO = "MorpheApp/morphe-desktop"
-DEFAULT_FALLBACK_VERSION = "2.0.0"
+DEFAULT_FALLBACK_VERSION = "2.9.0"
+CACHE_TTL_SECONDS = 1800.0
+_CACHE_LOCK = threading.Lock()
+_INSTALL_LOCK = threading.Lock()
+_RELEASE_CACHE: dict[str, Any] = {
+    "data": None,
+    "etag": None,
+    "last_check_time": 0.0,
+}
+
+
+def reset_cache() -> None:
+    """Clears the in-memory Morphe CLI release cache."""
+    with _CACHE_LOCK:
+        _RELEASE_CACHE["data"] = None
+        _RELEASE_CACHE["etag"] = None
+        _RELEASE_CACHE["last_check_time"] = 0.0
+
+
+def _is_pipeline_locked() -> bool:
+    """Returns True if a patching pipeline run currently holds the active lock."""
+    try:
+        from web.backend import mutex
+        return mutex.get_active_lock() is not None
+    except Exception:
+        return False
+
+
+def _verify_jar_candidate(jar_path: Path) -> None:
+    """Validates JAR ZIP integrity and runs `java -jar <jar> --version` smoke check."""
+    if not jar_path.is_file() or jar_path.stat().st_size < 1000:
+        raise RuntimeError("Downloaded Morphe CLI file is missing or unexpectedly small.")
+
+    if not is_zipfile(jar_path):
+        raise RuntimeError("Downloaded Morphe CLI file is not a valid JAR/ZIP archive.")
+
+    try:
+        with ZipFile(jar_path, "r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                raise RuntimeError(f"Downloaded Morphe CLI JAR failed integrity check at '{bad_member}'.")
+    except BadZipFile as e:
+        raise RuntimeError(f"Downloaded Morphe CLI JAR is corrupted: {e}") from e
+
+    try:
+        proc = subprocess.run(
+            ["java", "-jar", str(jar_path), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("Downloaded Morphe CLI JAR timed out during --version verification.") from e
+    except FileNotFoundError as e:
+        raise RuntimeError("Java runtime not found; cannot verify Morphe CLI JAR.") from e
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"Downloaded Morphe CLI JAR failed verification: {detail}")
 
 
 def parse_semver(ver_str: str | None) -> tuple[int, int, int]:
@@ -111,7 +174,7 @@ def get_installed_cli_version(project_root: Path | None = None) -> str | None:
     # 4. Check jar manifest if morphe_jar exists
     if morphe_jar.is_file():
         try:
-            with zipfile.ZipFile(morphe_jar, "r") as z:
+            with ZipFile(morphe_jar, "r") as z:
                 if "META-INF/MANIFEST.MF" in z.namelist():
                     manifest_content = z.read("META-INF/MANIFEST.MF").decode("utf-8", errors="ignore")
                     m = re.search(r"Implementation-Version:\s*([^\r\n]+)", manifest_content)
@@ -141,8 +204,22 @@ def get_latest_release_info() -> dict[str, Any] | None:
     except Exception:
         pass
 
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached_data = _RELEASE_CACHE.get("data")
+        cached_etag = _RELEASE_CACHE.get("etag")
+        last_check = float(_RELEASE_CACHE.get("last_check_time") or 0.0)
+        if cached_data and (now - last_check) < CACHE_TTL_SECONDS:
+            return dict(cached_data)
+        if cached_etag:
+            headers["If-None-Match"] = str(cached_etag)
+
     try:
         res = requests.get(api_url, headers=headers, timeout=15)
+        if res.status_code == 304 and cached_data:
+            with _CACHE_LOCK:
+                _RELEASE_CACHE["last_check_time"] = time.monotonic()
+            return dict(cached_data)
         if res.status_code == 200:
             data = res.json()
             tag_name = data.get("tag_name", "").strip()
@@ -170,7 +247,7 @@ def get_latest_release_info() -> dict[str, Any] | None:
                         break
 
             if target_asset:
-                return {
+                info = {
                     "tag_name": tag_name,
                     "version": clean_ver,
                     "asset_name": target_asset["name"],
@@ -178,6 +255,11 @@ def get_latest_release_info() -> dict[str, Any] | None:
                     "size": target_asset.get("size", 0),
                     "published_at": data.get("published_at"),
                 }
+                with _CACHE_LOCK:
+                    _RELEASE_CACHE["data"] = dict(info)
+                    _RELEASE_CACHE["etag"] = res.headers.get("ETag")
+                    _RELEASE_CACHE["last_check_time"] = time.monotonic()
+                return info
             logger.warning(f"No suitable jar asset found in {MORPHE_REPO} release {tag_name}")
             return None
         elif res.status_code == 403:
@@ -191,35 +273,54 @@ def get_latest_release_info() -> dict[str, Any] | None:
         return None
 
 
-def download_and_install_cli(release_info: dict[str, Any], project_root: Path | None = None) -> bool:
+def download_and_install_cli(
+    release_info: dict[str, Any],
+    project_root: Path | None = None,
+    skip_lock_check: bool = False,
+) -> bool:
     """
-    Downloads the specified release asset, creates tools/morphe.jar symlink/copy,
-    cleans older jars, and persists version metadata.
+    Downloads the specified release asset, verifies ZIP integrity and `--version`,
+    atomically swaps tools/morphe.jar symlink, prunes older jars, and persists metadata.
     """
-    root = project_root or PROJECT_ROOT
-    tools_dir = root / "tools"
-    state_dir = root / "tools" / "automorph-data" / "state"
-    tools_dir.mkdir(parents=True, exist_ok=True)
-    state_dir.mkdir(parents=True, exist_ok=True)
+    if not _INSTALL_LOCK.acquire(blocking=False):
+        logger.warning("[!] Another Morphe CLI update is already in progress.")
+        return False
 
-    asset_name = release_info["asset_name"]
-    download_url = release_info["download_url"]
-    dest_path = tools_dir / asset_name
-    tmp_path = tools_dir / f"{asset_name}.{os.getpid()}_{int(time.time() * 1000)}.tmp"
-
-    dl_headers = {"User-Agent": "AutoMorphDownloader"}
-    token = os.getenv("GITHUB_TOKEN")
-    if token:
-        dl_headers["Authorization"] = f"Bearer {token.strip()}"
-
+    tmp_path: Path | None = None
+    tmp_symlink: Path | None = None
     try:
-        import proxy_utils
-        proxy_utils.setup_proxy()
-    except Exception:
-        pass
+        if not skip_lock_check and _is_pipeline_locked():
+            logger.warning("[!] Skipping Morphe CLI update because a pipeline run is active.")
+            return False
 
-    logger.info(f"[*] Downloading Morphe CLI from {download_url}...")
-    try:
+        root = project_root or PROJECT_ROOT
+        tools_dir = root / "tools"
+        state_dir = root / "tools" / "automorph-data" / "state"
+        tools_dir.mkdir(parents=True, exist_ok=True)
+        state_dir.mkdir(parents=True, exist_ok=True)
+
+        asset_name = Path(str(release_info["asset_name"])).name
+        if not asset_name.lower().endswith(".jar"):
+            logger.error(f"Unexpected Morphe CLI asset filename: {asset_name}")
+            return False
+
+        download_url = release_info["download_url"]
+        dest_path = tools_dir / asset_name
+        tmp_path = tools_dir / f".{asset_name}.{os.getpid()}_{int(time.time() * 1000)}.tmp"
+        tmp_symlink = tools_dir / f".morphe.jar.{os.getpid()}.tmp"
+
+        dl_headers = {"User-Agent": "AutoMorphDownloader"}
+        token = os.getenv("GITHUB_TOKEN")
+        if token:
+            dl_headers["Authorization"] = f"Bearer {token.strip()}"
+
+        try:
+            import proxy_utils
+            proxy_utils.setup_proxy()
+        except Exception:
+            pass
+
+        logger.info(f"[*] Downloading Morphe CLI from {download_url}...")
         with requests.get(download_url, headers=dl_headers, stream=True, timeout=120) as r:
             r.raise_for_status()
             with open(tmp_path, "wb") as f:
@@ -227,60 +328,83 @@ def download_and_install_cli(release_info: dict[str, Any], project_root: Path | 
                     if chunk:
                         f.write(chunk)
 
-        if not tmp_path.is_file() or tmp_path.stat().st_size < 1000:
-            logger.error("Morphe CLI download produced an invalid or empty file.")
-            tmp_path.unlink(missing_ok=True)
+        _verify_jar_candidate(tmp_path)
+
+        if not skip_lock_check and _is_pipeline_locked():
+            logger.warning("[!] Aborting Morphe CLI swap because a pipeline run started.")
             return False
 
         tmp_path.replace(dest_path)
-        logger.info(f" └── [✓] Download complete: {dest_path.name} ({dest_path.stat().st_size:,} bytes)")
-    except Exception as e:
-        logger.error(f"Failed to download Morphe CLI ({asset_name}): {e}")
-        tmp_path.unlink(missing_ok=True)
-        return False
+        tmp_path = None
+        logger.info(f" └── [✓] Verified and installed: {dest_path.name} ({dest_path.stat().st_size:,} bytes)")
 
-    # Link / copy to tools/morphe.jar
-    morphe_jar = tools_dir / "morphe.jar"
-    morphe_jar.unlink(missing_ok=True)
-    try:
-        # Relative symlink inside tools/ directory
-        morphe_jar.symlink_to(dest_path.name)
-        logger.info(f" └── [✓] Symlinked {morphe_jar.name} -> {dest_path.name}")
-    except OSError:
+        # Atomically swap tools/morphe.jar symlink (fallback to copy only if symlinks unsupported)
+        morphe_jar = tools_dir / "morphe.jar"
         try:
-            shutil.copy2(dest_path, morphe_jar)
-            logger.info(f" └── [✓] Copied {dest_path.name} -> {morphe_jar.name}")
-        except Exception as e:
-            logger.error(f"Failed to link/copy to {morphe_jar.name}: {e}")
-            return False
-
-    # Clean up older jars in tools/
-    for old_jar in tools_dir.glob("morphe-desktop*.jar"):
-        if old_jar != dest_path and old_jar.is_file():
+            tmp_symlink.unlink(missing_ok=True)
+            tmp_symlink.symlink_to(dest_path.name)
+            os.replace(tmp_symlink, morphe_jar)
+            tmp_symlink = None
+            logger.info(f" └── [✓] Atomically linked {morphe_jar.name} -> {dest_path.name}")
+        except OSError:
+            tmp_symlink.unlink(missing_ok=True)
+            tmp_symlink = None
             try:
+                tmp_copy = tools_dir / f".morphe.jar.copy.{os.getpid()}.tmp"
+                shutil.copy2(dest_path, tmp_copy)
+                os.replace(tmp_copy, morphe_jar)
+                logger.info(f" └── [✓] Copied {dest_path.name} -> {morphe_jar.name}")
+            except Exception as e:
+                logger.error(f"Failed to link/copy to {morphe_jar.name}: {e}")
+                return False
+
+        # Clean up older jars in tools/
+        keep_resolved = dest_path.resolve()
+        for old_jar in tools_dir.glob("morphe-desktop*.jar"):
+            if not old_jar.is_file():
+                continue
+            try:
+                if old_jar.resolve() == keep_resolved:
+                    continue
                 old_jar.unlink(missing_ok=True)
                 logger.info(f" └── Removed older Morphe CLI jar: {old_jar.name}")
             except Exception as e:
                 logger.warning(f"Could not remove old jar {old_jar.name}: {e}")
 
-    # Write state file
-    state_file = state_dir / "morphe_cli.json"
-    state_data = {
-        "version": release_info["version"],
-        "tag_name": release_info.get("tag_name") or f"v{release_info['version']}",
-        "asset_name": asset_name,
-        "updated_at": datetime.now().isoformat(),
-    }
-    try:
-        with state_file.open("w", encoding="utf-8") as f:
-            json.dump(state_data, f, indent=2)
+        # Write state file
+        state_file = state_dir / "morphe_cli.json"
+        state_data = {
+            "version": release_info["version"],
+            "tag_name": release_info.get("tag_name") or f"v{release_info['version']}",
+            "asset_name": asset_name,
+            "updated_at": datetime.now().isoformat(),
+        }
+        try:
+            with state_file.open("w", encoding="utf-8") as f:
+                json.dump(state_data, f, indent=2)
+        except Exception as e:
+            logger.warning(f"Could not write {state_file.name}: {e}")
+
+        reset_cache()
+        try:
+            from web.backend import morphe_updater
+            morphe_updater.reset_cache()
+        except Exception:
+            pass
+
+        return True
     except Exception as e:
-        logger.warning(f"Could not write {state_file.name}: {e}")
+        logger.error(f"Failed to download/verify Morphe CLI ({release_info.get('asset_name')}): {e}")
+        return False
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        if tmp_symlink is not None:
+            tmp_symlink.unlink(missing_ok=True)
+        _INSTALL_LOCK.release()
 
-    return True
 
-
-def update_morphe_cli(project_root: Path | None = None, force: bool = False) -> dict[str, Any]:
+def update_morphe_cli(project_root: Path | None = None, force: bool = False, skip_lock_check: bool = False) -> dict[str, Any]:
     """
     Checks GitHub for the latest Morphe CLI release and updates if a newer version is available
     or if the CLI jar is missing.
@@ -290,6 +414,8 @@ def update_morphe_cli(project_root: Path | None = None, force: bool = False) -> 
     morphe_jar = (root / "tools" / "morphe.jar")
     jar_missing = not morphe_jar.is_file()
 
+    if force:
+        reset_cache()
     latest_info = get_latest_release_info()
 
     if not latest_info:
@@ -310,7 +436,7 @@ def update_morphe_cli(project_root: Path | None = None, force: bool = False) -> 
                 "asset_name": f"morphe-desktop-{DEFAULT_FALLBACK_VERSION}-all.jar",
                 "download_url": fallback_url,
             }
-            if download_and_install_cli(fallback_info, root):
+            if download_and_install_cli(fallback_info, root, skip_lock_check=skip_lock_check):
                 return {
                     "updated": True,
                     "status": "installed_fallback",
@@ -334,7 +460,7 @@ def update_morphe_cli(project_root: Path | None = None, force: bool = False) -> 
 
     if needs_update:
         logger.info(f"[*] Updating Morphe CLI: current={current_ver or 'none'}, latest={latest_tag}")
-        success = download_and_install_cli(latest_info, root)
+        success = download_and_install_cli(latest_info, root, skip_lock_check=skip_lock_check)
         if success:
             logger.info(f"[✓] Morphe CLI successfully updated to {latest_tag}")
             return {

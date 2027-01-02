@@ -199,22 +199,20 @@ To allow mobile app updates without compromising your server's security, use one
 
 ### 1. Path Bypass Rules for an Authenticated Delivery Host
 
-If you require login on the delivery hostname, allow the paths your apps use through your tunnel provider:
+If you require login on the delivery hostname, add a **Bypass** policy in your tunnel or reverse proxy provider for `/repo/*`:
 
-* **Paths to Bypass**:
-  * `/files/*` (the APK downloads)
-  * `/index-v2.json` (the repository index that tells your phone when an update is available)
-  * `/repo/index-v2.json` and `/fdroid/repo/index-v2.json` (alternate feed paths)
-  * `/api/obtainium/open` and `/automorph-obtainium.json` (QR scanning and manual import)
-* The delivery listener returns an error for requests to list directories. The repository index publishes APK URLs.
+* **Repository Bypass Rule (for Obtainium & F-Droid / Neo Store)**:
+  * `/repo/*` (covers the repository index `/repo/index-v2.json`, APK downloads `/repo/files/*`, Obtainium export `/repo/automorph-obtainium.json`, and QR redirect `/repo/open`)
+* **What stays protected**: Your dashboard (`8080`), admin APIs (`/api/*`), build triggers, settings, and live console remain separated on the dashboard listener and protected behind your SSO login screen.
+* **Is `/repo/files/*` open to directory browsing?**: **No.** The delivery listener returns an error for directory listing requests. The repository index publishes APK URLs.
 
 ### 2. Extra Protection via Cloudflare WAF
 
-If you use Cloudflare and want extra protection on the bypassed `/files/*` path without breaking mobile updates, you can use Cloudflare's **WAF (Web Application Firewall)**:
+If you use Cloudflare and want extra protection on the bypassed `/repo/*` path without breaking mobile updates, you can use Cloudflare's **WAF (Web Application Firewall)**:
 
 * In your Cloudflare Dashboard, go to **Security** › **WAF** › **Custom Rules**.
-* Create a rule targeting the download path:
-  * **Country Restriction**: Restrict downloads to your own country (e.g. `(http.request.uri.path contains "/files/" and ip.geoip.country ne "GB") -> Block`).
+* Create a rule targeting the repository path:
+  * **Country Restriction**: Restrict downloads to your own country (e.g. `(http.request.uri.path contains "/repo/" and ip.geoip.country ne "GB") -> Block`).
   * **Rate Limiting**: Add a rate-limiting rule to block any IP address making more than 15–20 requests per minute.
   * **Bot Fight Mode**: Enable Cloudflare's automated bot protection to block automated web crawlers.
 
@@ -234,7 +232,7 @@ AutoMorph automatically detects active tunnels configured in your `.env` (Pangol
 If you want to customize or switch which address is used, you can do so in the web portal under **Settings** › **Repository Ingress & Base URL**:
 
 * **Multiple Tunnels**: If you run more than one tunnel simultaneously (such as both Cloudflare and Pangolin), you can choose which tunnel address is embedded into your Obtainium export and F-Droid repository feeds for downloads.
-* **Custom Outside URL**: If you host AutoMorph behind your own reverse proxy or port forward without an automated tunnel, select this option to enter your custom domain or LAN address.
+* **Custom Outside URL**: If you host AutoMorph behind your own reverse proxy or port forward without an automated tunnel, select this option to enter your custom domain or LAN address (or set `BASE_URL` in `.env` as a default).
 * **Configured Tunnels Only**: The dropdown automatically filters the list to only display tunnels that have active credentials or profiles in `.env`, keeping unconfigured options hidden.
 * **Local Testing**: Select the local delivery URL, which defaults to `http://localhost:8081` with Compose.
 
@@ -249,7 +247,7 @@ Yes! AutoMorph's dispatcher script and notification system support multiple acti
 ```dotenv
 COMPOSE_PROFILES=cloudflare,pangolin
 ```
-Both tunnel links will appear in your notification emails with dedicated badges, and you can switch between them anytime in **Settings** › **External URL / Access Mode**!
+Both tunnel links will appear in your notification emails with dedicated badges, and you can switch between them anytime in **Settings** › **Repository Ingress & Base URL**!
 </details>
 
 <details>
@@ -275,4 +273,4 @@ A 502 can indicate the tunnel cannot reach the delivery service.
 
 ---
 
-[← Previous: Oracle Setup](oracle-setup.md) | [Documentation Hub](README.md) | [Next: User Guide →](user-guide.md)
+[← Previous: Oracle Setup](oracle-setup.md) | [Documentation Hub](README.md) | [Next: Installation & `.env` Guide →](installation.md)
